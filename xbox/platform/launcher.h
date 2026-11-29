@@ -106,7 +106,7 @@ struct LauncherModel {
     // logged so a bug report says which build was actually run.
     bool mods_present = false;
     bool mods_enabled = true;
-    bool modded_eboot_ok = false;
+    bool modded_eboot_ok = true;
 
     std::vector<Item> items;
     std::size_t selected = 0;

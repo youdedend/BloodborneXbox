@@ -157,9 +157,9 @@ TEST(NoModsFolderNoModsItems) {
     model.mods_present = false;
     model.Rebuild();
     CHECK(!Has(model, Action::kToggleMods));
-    // Alternate/modded eboot toggle stays reachable even without a mods/ folder
-    // (e.g. regional/GOTY/unwrapped fSELF eboots).
-    CHECK(Has(model, Action::kToggleModdedEboot));
+    // Modded eboots are allowed by default and hidden from the settings menu.
+    CHECK(model.modded_eboot_ok);
+    CHECK(!Has(model, Action::kToggleModdedEboot));
 }
 
 TEST(ModsFolderAddsTheOverlaySwitchOnByDefault) {
@@ -174,35 +174,19 @@ TEST(ModsFolderAddsTheOverlaySwitchOnByDefault) {
         if (item.action == Action::kToggleMods) on = item.label.find("on") != std::string::npos;
     }
     CHECK(on);
-    CHECK(Has(model, Action::kToggleModdedEboot));
+    CHECK(model.modded_eboot_ok);
+    CHECK(!Has(model, Action::kToggleModdedEboot));
 }
 
-TEST(OverlayOffKeepsTheModdedEbootSwitchAccessible) {
+TEST(OverlayOffKeepsModdedEbootEnabledByDefault) {
     LauncherModel model;
     model.layout = ReadyLayout();
     model.mods_present = true;
     model.mods_enabled = false;
     model.Rebuild();
     CHECK(Has(model, Action::kToggleMods));
-    CHECK(Has(model, Action::kToggleModdedEboot));
-}
-
-TEST(ModdedEbootSwitchSaysAllowedWhenOn) {
-    LauncherModel model;
-    model.layout = ReadyLayout();
-    model.mods_present = true;
-    model.mods_enabled = true;
-    model.modded_eboot_ok = true;
-    model.Rebuild();
-    bool allowed = false;
-    for (const Item& item : model.items) {
-        if (item.action == Action::kToggleModdedEboot) allowed = item.label.find("on") != std::string::npos;
-    }
-    CHECK(allowed);
-    // Dangerous: it runs a build whose digest the port does not pin.
-    for (const Item& item : model.items) {
-        if (item.action == Action::kToggleModdedEboot) CHECK(item.dangerous);
-    }
+    CHECK(model.modded_eboot_ok);
+    CHECK(!Has(model, Action::kToggleModdedEboot));
 }
 
 TEST(VideoTogglesUsbSaveActionsAndStatusBanner) {

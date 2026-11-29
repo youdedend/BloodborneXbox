@@ -73,12 +73,6 @@ void LauncherModel::Rebuild() {
                              "Load loose files from dump\\mods ahead of dvdroot_ps4",
                              true, false});
     }
-    if (ready) {
-        items.push_back(Item{Action::kToggleModdedEboot,
-                             modded_eboot_ok ? "Allow Modded eboot: on" : "Allow Modded eboot: off",
-                             "Allow booting an eboot whose SHA-256 differs from pinned v1.09",
-                             !precompiling, true});
-    }
     items.push_back(Item{Action::kToggleFpsCap,
                          fps_cap >= 60 ? "Frame Rate: 60 FPS" : "Frame Rate: 30 FPS",
                          "Toggle native 30 FPS or 60 FPS timestep patching (adjustable in-game)",

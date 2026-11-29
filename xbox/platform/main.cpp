@@ -2119,11 +2119,10 @@ void LoadSettings() {
     }
     g_session.ini_text = text;
     g_session.ini = bbx::platform::ParseIni(text);
-    // The two overlay switches the launcher offers. The overlay defaults to on
-    // (a player who put files in `mods\` meant them); a modded eboot defaults
-    // to off, because it is the one that steps outside the verified digests.
+    // Modded/localized eboots are allowed by default (v1.09 anchor verification
+    // still runs automatically and enables full patches whenever anchors match).
     g_session.model.mods_enabled = bbx::platform::IniFlag(g_session.ini, "dump.mods", true);
-    g_session.model.modded_eboot_ok = bbx::platform::IniFlag(g_session.ini, "dump.modded_eboot", false);
+    g_session.model.modded_eboot_ok = bbx::platform::IniFlag(g_session.ini, "dump.modded_eboot", true);
 
     // Video & overlay settings persisted across launches.
     const std::string fps_str = bbx::platform::IniGet(g_session.ini, "video.fps_cap", "60");

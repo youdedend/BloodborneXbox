@@ -27,7 +27,7 @@ struct GuestRequest {
     std::string mods;
     // The launcher's "Allow modded v1.09 eboot" switch: without it an eboot whose
     // sha256 is not 1.09's is refused before anything is patched.
-    bool modded_eboot_ok = false;
+    bool modded_eboot_ok = true;
     // Preferred Hunter name from LocalState\hunter-name.txt; pre-fills the
     // character creation IME and offline online-ID when non-empty.
     std::string hunter_name;
