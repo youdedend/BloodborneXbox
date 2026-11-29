@@ -177,10 +177,9 @@ Status PipelineSet::CreateRootSignature(PassKind kind) {
     samplers[0].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     samplers[0].MinLOD = 0.0f;
     samplers[0].MaxLOD = 0.0f;  // no mips in the port's own passes
-    // present.hlsl samples the frame image bilinearly; overlay.hlsl samples the
-    // glyph atlas point-wise or glyphs blur.
-    samplers[0].Filter = kind == PassKind::kPresent ? D3D12_FILTER_MIN_MAG_MIP_LINEAR
-                                                    : D3D12_FILTER_MIN_MAG_MIP_POINT;
+    // Both present.hlsl and overlay.hlsl sample smoothly with bilinear filtering
+    // (overlay uses a 512x512 anti-aliased R8_UNORM sans-serif glyph atlas).
+    samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 
     D3D12_ROOT_SIGNATURE_DESC desc{};
     desc.NumParameters = count;

@@ -28,6 +28,7 @@
 #include "xbox/platform/guest_frames.h"
 #include "xbox/platform/guest_graphics.h"
 #include "xbox/platform/log.h"
+#include "xbox/platform/ui_font_atlas.h"
 
 namespace bbx::platform {
 namespace {
@@ -419,6 +420,18 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
         return impl.report.status;
     }
 
+    // Upload the smooth 512x512 anti-aliased R8_UNORM UI font atlas once at boot
+    // (top-left 8x8 texels are solid white for rounded panels and UI chrome).
+    {
+        const std::vector<std::uint8_t> atlas = DecodeUiFontAtlas();
+        const d3d12::Status atlas_status =
+            impl.replay.UploadGlyphAtlas(atlas.data(), kUiFontAtlasW, kUiFontAtlasH);
+        if (atlas_status != d3d12::Status::kOk) {
+            LogMessage(Level::kWarn, "d3d12: UI font atlas upload failed (%s)",
+                       d3d12::StatusName(atlas_status));
+        }
+    }
+
     impl.ready = true;
     // The guest's memory: the console's own windows (5 GiB of RAM and the GPU's
     // 4 GiB alias over it) in 256 MiB slabs, and the two tables the shaders walk
@@ -683,11 +696,16 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     LogCrumb("replay: overlay");
     impl.replay.ResetOverlay();
     for (const HudQuad& quad : hud.Quads()) {
-        // The HUD is all solid rectangles, which is the white 1x1 texture: the UVs
-        // in the quad are already 0..1.
         const float rgba[4] = {quad.r, quad.g, quad.b, quad.a};
-        impl.replay.AddOverlayQuad(quad.x, quad.y, quad.width, quad.height, quad.u0, quad.v0,
-                                  quad.u1, quad.v1, rgba);
+        const bool is_solid = (quad.u0 == 0.0f && quad.v0 == 0.0f && quad.u1 == 1.0f && quad.v1 == 1.0f);
+        if (is_solid) {
+            impl.replay.AddOverlayQuad(quad.x, quad.y, quad.width, quad.height,
+                                       kUiFontWhiteU0, kUiFontWhiteV0, kUiFontWhiteU1, kUiFontWhiteV1,
+                                       rgba);
+        } else {
+            impl.replay.AddOverlayQuad(quad.x, quad.y, quad.width, quad.height,
+                                       quad.u0, quad.v0, quad.u1, quad.v1, rgba);
+        }
     }
     status = impl.replay.DrawOverlay();
     if (status != d3d12::Status::kOk) {
