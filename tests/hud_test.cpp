@@ -160,3 +160,29 @@ TEST(HudGothicFrameDividerAndHuntersMark) {
     hud.HuntersMark(100.0f, 80.0f, 3u);
     CHECK(hud.Quads().size() > after_divider + 10u);
 }
+
+TEST(HudAppleUiPrimitivesAndMixedCaseFont) {
+    Hud hud(1920.0f, 1080.0f);
+    CHECK(Hud::UiTextWidth("Bloodborne", 3.0f) > 0.0f);
+    CHECK(Hud::UiTextWidth("iii", 3.0f) < Hud::UiTextWidth("MMM", 3.0f));
+    CHECK(Hud::UiTextHeight(3.0f) == 21.0f);
+
+    hud.GlassCard(100.0f, 100.0f, 800.0f, 500.0f, 20.0f);
+    const std::size_t after_card = hud.Quads().size();
+    CHECK(after_card > 20u);
+
+    hud.ToggleSwitch(700.0f, 200.0f, 24.0f, true, true);
+    hud.ToggleSwitch(700.0f, 250.0f, 24.0f, false, false);
+    const std::size_t after_toggles = hud.Quads().size();
+    CHECK(after_toggles > after_card + 10u);
+
+    const float pw = hud.PillBadge(200.0f, 140.0f, 28.0f, "v1.09", 2.0f,
+                                   HudColor::AppleBlueFill(), HudColor::AppleBlue());
+    CHECK(pw > Hud::UiTextWidth("v1.09", 2.0f));
+
+    hud.ProgressBar(200.0f, 300.0f, 400.0f, 10.0f, 0.5f);
+    hud.IndeterminateBar(200.0f, 330.0f, 400.0f, 10.0f, 0.25f);
+    hud.ChevronRight(840.0f, 200.0f, 12.0f, HudColor::AppleSecondary());
+    hud.UiText(200.0f, 360.0f, 2.5f, "Play Bloodborne", HudColor::AppleLabel());
+    CHECK(hud.Quads().size() > after_toggles + 30u);
+}

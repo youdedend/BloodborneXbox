@@ -1258,7 +1258,10 @@ void OnAction(PadAction action) {
         }
     }
     case PadAction::kCancel:
-        g_session.model.Move(-1);
+        if (g_session.launcher_tab != 0) {
+            g_session.launcher_tab = 0;
+            SwitchTab(0);
+        }
         return;
     default: return;
     }
@@ -1308,18 +1311,118 @@ std::string TruncateLabel(const std::string& s, std::size_t max_chars) {
     return s.substr(0, max_chars - 3) + "...";
 }
 
+bool IsOnValue(const std::string& v) {
+    return v == "on" || v == "ON" || v == "On";
+}
+
+bool IsOffValue(const std::string& v) {
+    return v == "off" || v == "OFF" || v == "Off";
+}
+
+void DrawAppleKeyboard(bbx::platform::Hud& hud, float x, float y, float inner_w, float u,
+                       const bbx::platform::VirtualKeyboard& kb, const std::string& title,
+                       const std::string& displayed_text, const std::string& footer_hint) {
+    using bbx::platform::Hud;
+    using bbx::platform::HudColor;
+    const float title_s = u * 3.4f;
+    const float body_s = u * 2.5f;
+    const float small_s = u * 2.0f;
+
+    hud.UiText(x, y, title_s, title, HudColor::AppleLabel());
+    y += Hud::UiTextHeight(title_s) + u * 10.0f;
+
+    // Rounded text input well.
+    const float field_h = Hud::UiTextHeight(body_s) + u * 16.0f;
+    hud.RoundedPanel(x, y, inner_w, field_h, u * 8.0f, HudColor::AppleSegmentTrack());
+    hud.Hairline(x + u * 8.0f, y, inner_w - u * 16.0f, HudColor::AppleHairline());
+    const std::string field_str = displayed_text + "_";
+    hud.UiText(x + u * 12.0f, y + (field_h - Hud::UiTextHeight(body_s)) * 0.5f, body_s, field_str,
+               HudColor::AppleLabel());
+    y += field_h + u * 12.0f;
+
+    const float key_gap = u * 4.0f;
+    const float key_h = Hud::UiTextHeight(body_s) + u * 11.0f;
+    for (std::size_t row = 0; row < kb.RowCount(); ++row) {
+        const std::string raw = kb.Row(row);
+        if (row < 8 && !raw.empty()) {
+            const float cols = static_cast<float>(raw.size());
+            const float key_w = (inner_w - key_gap * (cols - 1.0f)) / cols;
+            for (std::size_t col = 0; col < raw.size(); ++col) {
+                const bool cur = (row == kb.CursorRow() && col == kb.CursorColumn());
+                const float kx = x + static_cast<float>(col) * (key_w + key_gap);
+                hud.RoundedPanel(kx, y, key_w, key_h, u * 5.0f,
+                                 cur ? HudColor::AppleBlue() : HudColor::AppleSurfaceElevated());
+                const std::string ch(1, raw[col]);
+                const float cw = Hud::UiTextWidth(ch, body_s);
+                hud.UiText(kx + (key_w - cw) * 0.5f,
+                           y + (key_h - Hud::UiTextHeight(body_s)) * 0.5f, body_s, ch,
+                           HudColor::AppleLabel());
+            }
+        } else {
+            const bool cur = (row == kb.CursorRow());
+            hud.RoundedPanel(x, y, inner_w, key_h, u * 6.0f,
+                             cur ? HudColor::AppleBlue() : HudColor::AppleSurfaceElevated());
+            const float tw = Hud::UiTextWidth(raw, body_s);
+            hud.UiText(x + (inner_w - tw) * 0.5f, y + (key_h - Hud::UiTextHeight(body_s)) * 0.5f,
+                       body_s, raw, HudColor::AppleLabel());
+        }
+        y += key_h + key_gap;
+    }
+    y += u * 6.0f;
+    hud.UiText(x, y, small_s, footer_hint, HudColor::AppleSecondary());
+}
+
 void AppendLauncherToHud(bbx::platform::Hud& hud) {
+    using bbx::platform::Hud;
+    using bbx::platform::HudColor;
     if (bbx::bridge::Flips() != 0) return;
+
     const float width = hud.Width();
     const float height = hud.Height();
-    const std::uint32_t scale = width >= 3000.0f ? 5u : (height >= 950.0f ? 3u : 2u);
-    const std::uint32_t small_scale = scale > 2u ? (scale - 1u) : scale;
-    const float px = static_cast<float>(scale);
-    const float pad_x = px * 11.0f;
-    const float pad_y = px * 8.0f;
-    const float row_h = bbx::platform::Hud::TextHeight(scale) + px * 3.6f;
+    // Resolution-independent Apple layout unit (1.0 at 1080p, 2.0 at 4K, 0.72 at 720p).
+    const float u = std::clamp(height / 1080.0f, 0.65f, 2.2f);
+    const float title_s = u * 4.2f;
+    const float body_s = u * 2.75f;
+    const float sub_s = u * 2.15f;
+    const float pill_s = u * 2.0f;
 
-    // Collect items for the active tab (PLAY / SETTINGS / STORAGE).
+    // 1. Live "Launching Bloodborne" Apple glass sheet while guest initializes before first flip.
+    if (bbx::bridge::Running()) {
+        const float card_w = std::min(width * 0.52f, u * 680.0f);
+        const float pad = u * 34.0f;
+        const float inner_w = card_w - pad * 2.0f;
+        const float card_h = u * 230.0f;
+        const float cx = (width - card_w) * 0.5f;
+        const float cy = (height - card_h) * 0.5f;
+
+        hud.GlassCard(cx, cy, card_w, card_h, u * 22.0f);
+
+        float y = cy + pad;
+        const float x = cx + pad;
+        hud.UiText(x, y, title_s, "Launching Bloodborne", HudColor::AppleLabel());
+        y += Hud::UiTextHeight(title_s) + u * 10.0f;
+
+        std::string phase = bbx::bridge::BootPhaseText();
+        if (phase.empty()) phase = "Initializing guest runtime and Direct3D 12...";
+        hud.UiText(x, y, sub_s, phase, HudColor::AppleSecondary());
+        y += Hud::UiTextHeight(sub_s) + u * 22.0f;
+
+        const float anim_phase =
+            static_cast<float>(::GetTickCount64() % 2200ull) / 2200.0f;
+        hud.IndeterminateBar(x, y, inner_w, u * 10.0f, anim_phase, HudColor::AppleBlue(),
+                             HudColor::AppleSegmentTrack());
+        y += u * 28.0f;
+
+        const bbx::platform::TelemetrySample mem = QueryTelemetrySample();
+        char mem_line[128];
+        std::snprintf(mem_line, sizeof(mem_line), "Memory: %llu / %llu MiB   |   Hold View + Menu for 3s to exit",
+                      static_cast<unsigned long long>(mem.used_mib),
+                      static_cast<unsigned long long>(mem.limit_mib));
+        hud.UiText(x, y, pill_s, mem_line, HudColor::AppleTertiary());
+        return;
+    }
+
+    // Collect items for the active tab (Play / Settings / Storage).
     std::vector<std::size_t> tab_items;
     if (!g_session.baking && !g_session.keyboard_open) {
         if (const bbx::platform::Item* cur = g_session.model.Current()) {
@@ -1341,378 +1444,389 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         }
     }
 
-    const std::size_t body_rows =
-        g_session.baking
-            ? 7u
-            : (g_session.keyboard_open ? (1u + g_session.keyboard.RowCount()) : std::max<std::size_t>(1u, tab_items.size()));
+    const float pad_x = u * 34.0f;
+    const float pad_y = u * 28.0f;
+    const float card_w = std::min(width * 0.68f, u * 960.0f);
+    const float inner_w = card_w - pad_x * 2.0f;
 
-    const float panel_w = std::min(width * 0.72f, px * 420.0f);
-    const float inner_w = panel_w - pad_x * 2.0f;
-    const std::size_t max_chars = std::max<std::size_t>(
-        32u, static_cast<std::size_t>(inner_w / static_cast<float>(bbx::platform::HudFont::kColumns * small_scale)));
-
-    std::vector<std::string> status_lines;
-    if (!g_session.model.status_banner.empty()) {
-        status_lines = WrapLines(g_session.model.status_banner, max_chars);
-        if (status_lines.size() > 2u) status_lines.resize(2u);
-    }
-    std::vector<std::string> hint_lines;
-    if (!g_session.baking && !g_session.keyboard_open) {
-        if (const bbx::platform::Item* cur = g_session.model.Current(); cur && !cur->hint.empty()) {
-            hint_lines = WrapLines(cur->hint, max_chars);
-            if (hint_lines.size() > 2u) hint_lines.resize(2u);
-        }
-    }
-    const std::size_t footer_rows = status_lines.size() + hint_lines.size() + 1u;
-
-    const float header_h = row_h * 1.45f;
-    const float tab_h = (!g_session.baking && !g_session.keyboard_open) ? (row_h * 1.25f) : 0.0f;
-    const float body_h = row_h * static_cast<float>(body_rows);
-    const float footer_h = (bbx::platform::Hud::TextHeight(small_scale) + px * 2.2f) * static_cast<float>(footer_rows);
-    const float panel_h = std::min(height - px * 16.0f, pad_y * 2.0f + header_h + tab_h + body_h + footer_h + px * 6.0f);
-
-    const float panel_x = (width - panel_w) * 0.5f;
-    const float panel_y = (height - panel_h) * 0.5f;
-
-    // Apple-style deep obsidian glass card with Bloodborne hairline gold border & crimson top accent.
-    const bbx::platform::HudColor card_bg{0.055f, 0.048f, 0.060f, 0.94f};
-    const bbx::platform::HudColor hairline{0.62f, 0.48f, 0.24f, 0.45f};
-    const bbx::platform::HudColor divider{0.62f, 0.48f, 0.24f, 0.22f};
-    const bbx::platform::HudColor crimson_bar{0.58f, 0.10f, 0.16f, 0.95f};
-    const float border_t = std::max(1.5f, px * 0.5f);
-
-    hud.Panel(panel_x, panel_y, panel_w, panel_h, card_bg);
-    hud.Panel(panel_x, panel_y, panel_w, border_t, hairline);
-    hud.Panel(panel_x, panel_y + panel_h - border_t, panel_w, border_t, hairline);
-    hud.Panel(panel_x, panel_y, border_t, panel_h, hairline);
-    hud.Panel(panel_x + panel_w - border_t, panel_y, border_t, panel_h, hairline);
-    hud.Panel(panel_x, panel_y, panel_w, px * 1.1f, crimson_bar);
-
-    const float x = panel_x + pad_x;
-    float y = panel_y + pad_y;
-
-    // Clean Header: Hunter's Mark + Title on left, compact version/cache pill on right.
-    const float rune_cx = x + px * 3.5f;
-    const float rune_cy = y + bbx::platform::Hud::TextHeight(scale) * 0.55f;
-    hud.HuntersMark(rune_cx, rune_cy, scale, bbx::platform::HudColor::TarnishedGold(),
-                    bbx::platform::HudColor::BloodCrimson());
-    hud.Text(x + px * 10.5f, y, scale, "BLOODBORNE", bbx::platform::HudColor::BoneIvory());
-
-    std::string badge = "NO DUMP";
-    bbx::platform::HudColor badge_col = bbx::platform::HudColor::AshSilver();
-    if (!g_session.layout.base_path.empty()) {
-        const std::string ver = g_session.layout.EffectiveVersion();
-        badge = ver.empty() ? "DUMP READY" : ("V" + ver);
-        if (g_session.model.stages > 0) {
-            badge += "  |  " + std::to_string(g_session.model.stages) + " SHADERS";
-        }
-        badge_col = bbx::platform::HudColor::TarnishedGold();
-    }
-    const float badge_w = bbx::platform::Hud::TextWidth(badge, small_scale);
-    hud.Text(x + inner_w - badge_w, y + px * 0.6f, small_scale, badge, badge_col);
-    y += row_h * 1.15f;
-
-    // Apple-style Segmented Control for tabs: PLAY | SETTINGS | STORAGE
-    if (!g_session.baking && !g_session.keyboard_open) {
-        static constexpr const char* kTabs[3] = {"PLAY", "SETTINGS", "STORAGE"};
-        const float seg_h = bbx::platform::Hud::TextHeight(small_scale) + px * 2.6f;
-        const float seg_w = inner_w / 3.0f;
-        hud.Panel(x, y, inner_w, seg_h, bbx::platform::HudColor{0.032f, 0.028f, 0.036f, 0.96f});
-        for (int t = 0; t < 3; ++t) {
-            const float sx = x + seg_w * static_cast<float>(t);
-            const bool active = (t == g_session.launcher_tab);
-            if (active) {
-                hud.Panel(sx + px * 0.6f, y + px * 0.6f, seg_w - px * 1.2f, seg_h - px * 1.2f,
-                          bbx::platform::HudColor{0.46f, 0.09f, 0.14f, 0.90f});
-                hud.Panel(sx + px * 0.6f, y + seg_h - px * 1.1f, seg_w - px * 1.2f, px * 0.7f,
-                          bbx::platform::HudColor::TarnishedGold());
-            }
-            const float tw = bbx::platform::Hud::TextWidth(kTabs[t], small_scale);
-            const float ty = y + (seg_h - bbx::platform::Hud::TextHeight(small_scale)) * 0.5f;
-            hud.Text(sx + (seg_w - tw) * 0.5f, ty, small_scale, kTabs[t],
-                     active ? bbx::platform::HudColor::BoneIvory() : bbx::platform::HudColor::AshSilver());
-        }
-        y += seg_h + px * 3.5f;
-    } else {
-        hud.Panel(x, y, inner_w, 1.0f, divider);
-        y += px * 3.5f;
+    // 2. Virtual keyboard modal sheet (Hunter Name).
+    if (g_session.keyboard_open) {
+        const float key_h = Hud::UiTextHeight(u * 2.5f) + u * 11.0f + u * 4.0f;
+        const float card_h = std::min(
+            height - u * 110.0f,
+            pad_y * 2.0f + u * 100.0f + key_h * static_cast<float>(g_session.keyboard.RowCount()));
+        const float cx = (width - card_w) * 0.5f;
+        const float cy = (height - card_h) * 0.5f - u * 14.0f;
+        hud.GlassCard(cx, cy, card_w, card_h, u * 22.0f);
+        DrawAppleKeyboard(hud, cx + pad_x, cy + pad_y, inner_w, u, g_session.keyboard,
+                          "Hunter Name", g_session.keyboard.Text(),
+                          "A Select   |   B Delete   |   Menu Save   |   View Cancel");
+        return;
     }
 
+    // 3. Shader Precompiler Apple glass sheet.
     if (g_session.baking) {
         const bbx::d3d12::BakeProgressSnapshot snap = g_session.bake_progress.Snapshot();
-        const std::string headline = bbx::d3d12::FormatBakeHudLine(snap);
-        hud.Text(x, y, scale, headline, bbx::platform::HudColor::TarnishedGold());
-        y += row_h * 1.1f;
+        const float card_h = u * 320.0f;
+        const float cx = (width - card_w) * 0.5f;
+        const float cy = (height - card_h) * 0.5f - u * 14.0f;
+        hud.GlassCard(cx, cy, card_w, card_h, u * 22.0f);
 
-        const float bar_w = inner_w;
-        const float bar_h = px * 4.5f;
-        hud.Panel(x, y, bar_w, bar_h, bbx::platform::HudColor{0.08f, 0.05f, 0.07f, 0.96f});
+        const float x = cx + pad_x;
+        float y = cy + pad_y;
+        hud.UiText(x, y, title_s, "Compiling Shaders", HudColor::AppleLabel());
+
+        const float badge_h = Hud::UiTextHeight(pill_s) + u * 12.0f;
+        const float badge_w = Hud::UiTextWidth("DXIL 6.4", pill_s) + u * 20.0f;
+        hud.PillBadge(x + inner_w - badge_w, y + u * 2.0f, badge_h, "DXIL 6.4", pill_s,
+                      HudColor::AppleBlueFill(), HudColor::AppleBlue());
+        y += Hud::UiTextHeight(title_s) + u * 14.0f;
+
+        const std::string headline = bbx::d3d12::FormatBakeHudLine(snap);
+        hud.UiText(x, y, body_s, headline, HudColor::AppleLabel());
+        y += Hud::UiTextHeight(body_s) + u * 18.0f;
+
         float frac = 0.0f;
         if (snap.total > 0) {
             frac = std::min(1.0f, static_cast<float>(snap.done) / static_cast<float>(snap.total));
         } else if (snap.phase == bbx::d3d12::BakePhase::kDone) {
             frac = 1.0f;
         }
-        if (frac > 0.0f) {
-            const float fill_w = bar_w * frac;
-            hud.Panel(x, y, fill_w, bar_h, bbx::platform::HudColor::BloodCrimson());
-            const float tip_w = std::min(fill_w, px * 2.5f);
-            hud.Panel(x + fill_w - tip_w, y, tip_w, bar_h, bbx::platform::HudColor::TarnishedGold());
-        }
-        y += bar_h + px * 3.5f;
+        hud.ProgressBar(x, y, inner_w, u * 12.0f, frac, HudColor::AppleBlue(),
+                        HudColor::AppleSegmentTrack());
+        y += u * 30.0f;
 
         char stats[160];
         std::snprintf(stats, sizeof(stats),
-                      "WORKERS: %u  |  RESUMED: %u  |  REFUSED: %u  |  QUARANTINED: %u",
+                      "Workers: %u   |   Resumed: %u   |   Skipped: %u   |   Quarantined: %u",
                       static_cast<unsigned>(snap.workers),
                       static_cast<unsigned>(snap.resumed_count),
                       static_cast<unsigned>(snap.refused_count),
                       static_cast<unsigned>(snap.quarantined_count));
-        hud.Text(x, y, small_scale, stats, bbx::platform::HudColor::BoneIvory());
-        y += row_h;
+        hud.UiText(x, y, sub_s, stats, HudColor::AppleSecondary());
+        y += Hud::UiTextHeight(sub_s) + u * 12.0f;
 
-        if (!snap.current_name.empty()) {
-            hud.Text(x, y, small_scale, "SHADER: " + TruncateLabel(snap.current_name, 54),
-                     bbx::platform::HudColor::AshSilver());
-        } else {
-            hud.Text(x, y, small_scale, "COMPILING PS4 GCN SHADERS TO DXIL 6.4...",
-                     bbx::platform::HudColor::AshSilver());
-        }
-        y += row_h;
+        const std::string cur_shader =
+            !snap.current_name.empty() ? ("Shader: " + TruncateLabel(snap.current_name, 56))
+                                       : std::string("Translating PS4 GCN shaders to native Xbox DXIL...");
+        hud.UiText(x, y, sub_s, cur_shader, HudColor::AppleTertiary());
+        y += Hud::UiTextHeight(sub_s) + u * 22.0f;
 
+        hud.Hairline(x, y, inner_w, HudColor::AppleSeparator());
+        y += u * 14.0f;
         const bool cancelling = g_session.bake_progress.CancelRequested();
-        hud.Text(x, y, small_scale,
-                 cancelling ? "SAVING CHECKPOINT..." : "PRESS B TO PAUSE (CHECKPOINT SAVED)",
-                 bbx::platform::HudColor::TarnishedGold());
-        y += row_h;
-    } else if (g_session.keyboard_open) {
-        hud.Text(x, y, scale, "HUNTER NAME: " + g_session.keyboard.Text(),
-                 bbx::platform::HudColor::TarnishedGold());
-        y += row_h;
-        for (std::size_t row = 0; row < g_session.keyboard.RowCount(); ++row) {
-            const std::string raw = g_session.keyboard.Row(row);
-            std::string label;
-            if (row < 8) {
-                for (std::size_t col = 0; col < raw.size(); ++col) {
-                    const bool cur =
-                        (row == g_session.keyboard.CursorRow() && col == g_session.keyboard.CursorColumn());
-                    label.push_back(cur ? '[' : ' ');
-                    label.push_back(raw[col]);
-                    label.push_back(cur ? ']' : ' ');
-                }
-            } else {
-                label = (row == g_session.keyboard.CursorRow() ? "> " : "  ") + raw;
-            }
-            hud.Text(x + px * 3.0f, y, scale, label,
-                     row == g_session.keyboard.CursorRow() ? bbx::platform::HudColor::TarnishedGold()
-                                                           : bbx::platform::HudColor::BoneIvory());
-            y += row_h;
-        }
-    } else {
-        for (const std::size_t idx : tab_items) {
-            const bbx::platform::Item& item = g_session.model.items[idx];
-            const bool selected = (idx == g_session.model.selected);
-            const float text_y = y + (row_h - bbx::platform::Hud::TextHeight(scale)) * 0.5f;
-
-            if (selected) {
-                hud.Panel(x, y + px * 0.4f, inner_w, row_h - px * 0.8f,
-                          bbx::platform::HudColor{0.38f, 0.08f, 0.12f, 0.55f});
-                hud.Panel(x, y + px * 0.4f, px * 1.2f, row_h - px * 0.8f,
-                          bbx::platform::HudColor::TarnishedGold());
-            }
-
-            bbx::platform::HudColor label_col = bbx::platform::HudColor::AshSilver();
-            if (item.enabled) {
-                if (item.dangerous) {
-                    label_col = bbx::platform::HudColor::PalebloodEmber();
-                } else if (selected) {
-                    label_col = bbx::platform::HudColor::TarnishedGold();
-                } else {
-                    label_col = bbx::platform::HudColor::BoneIvory();
-                }
-            }
-
-            const std::size_t colon = item.label.find(": ");
-            const float rx = x + px * 3.5f;
-            if (colon != std::string::npos) {
-                const std::string left = item.label.substr(0, colon);
-                const std::string right = item.label.substr(colon + 2);
-                bbx::platform::HudColor val_col = bbx::platform::HudColor::AshSilver();
-                if (right == "off" || right == "OFF") {
-                    val_col = bbx::platform::HudColor::AshSilver();
-                } else if (item.dangerous) {
-                    val_col = bbx::platform::HudColor::PalebloodEmber();
-                } else {
-                    val_col = bbx::platform::HudColor::TarnishedGold();
-                }
-                hud.Text(rx, text_y, scale, left, label_col);
-                const float vw = bbx::platform::Hud::TextWidth(right, scale);
-                hud.Text(x + inner_w - vw - px * 2.5f, text_y, scale, right, val_col);
-            } else {
-                hud.Text(rx, text_y, scale, item.label, label_col);
-            }
-            y += row_h;
-        }
+        hud.UiText(x, y, sub_s,
+                   cancelling ? "Saving checkpoint..." : "Press B to pause (checkpoint is saved automatically)",
+                   cancelling ? HudColor::AppleOrange() : HudColor::AppleSecondary());
+        return;
     }
 
-    // Minimal Apple-style bottom footer: optional status pill, 1-2 line hint, and control legend.
-    y += px * 2.0f;
-    hud.Panel(x, y, inner_w, 1.0f, divider);
-    y += px * 2.5f;
-    const float small_line = bbx::platform::Hud::TextHeight(small_scale) + px * 1.8f;
+    // 4. Main Apple-style Launcher Card (Play | Settings | Storage).
+    constexpr std::size_t kMaxVisibleRows = 8u;
+    const std::size_t total_rows = tab_items.size();
+    const bool scrolling = total_rows > kMaxVisibleRows;
+    const std::size_t visible_rows = std::max<std::size_t>(1u, scrolling ? kMaxVisibleRows : total_rows);
 
-    for (const std::string& sl : status_lines) {
-        hud.Text(x, y, small_scale, sl, bbx::platform::HudColor::PalebloodEmber());
-        y += small_line;
+    std::size_t selected_pos = 0;
+    for (std::size_t i = 0; i < total_rows; ++i) {
+        if (tab_items[i] == g_session.model.selected) {
+            selected_pos = i;
+            break;
+        }
     }
+    std::size_t first_row = 0;
+    if (scrolling) {
+        const std::size_t half = visible_rows / 2u;
+        if (selected_pos > half) first_row = selected_pos - half;
+        if (first_row + visible_rows > total_rows) first_row = total_rows - visible_rows;
+    }
+    const std::size_t end_row = std::min(total_rows, first_row + visible_rows);
+
+    const std::size_t max_chars =
+        std::max<std::size_t>(44u, static_cast<std::size_t>(inner_w / (u * 11.5f)));
+    std::vector<std::string> status_lines;
+    if (!g_session.model.status_banner.empty()) {
+        status_lines = WrapLines(g_session.model.status_banner, max_chars);
+        if (status_lines.size() > 2u) status_lines.resize(2u);
+    }
+    std::vector<std::string> hint_lines;
+    if (const bbx::platform::Item* cur = g_session.model.Current(); cur && !cur->hint.empty()) {
+        hint_lines = WrapLines(cur->hint, max_chars);
+        if (hint_lines.size() > 2u) hint_lines.resize(2u);
+    }
+
+    const float header_h = Hud::UiTextHeight(title_s) + u * 22.0f;
+    const float seg_h = Hud::UiTextHeight(sub_s) + u * 20.0f;
+    const float row_h = Hud::UiTextHeight(body_s) + u * 26.0f;
+    const float list_h = row_h * static_cast<float>(visible_rows) + u * 8.0f;
+    const float small_line = Hud::UiTextHeight(sub_s) + u * 8.0f;
+    const float status_h = status_lines.empty() ? 0.0f : (small_line * static_cast<float>(status_lines.size()) + u * 16.0f);
+    const float hint_h = small_line * static_cast<float>(hint_lines.size());
+    const float legend_h = Hud::UiTextHeight(pill_s) + u * 8.0f;
+    const float card_h = std::min(
+        height - u * 110.0f,
+        pad_y * 2.0f + header_h + seg_h + u * 18.0f + list_h + u * 18.0f + status_h + hint_h + legend_h + u * 12.0f);
+
+    const float cx = (width - card_w) * 0.5f;
+    const float cy = (height - card_h) * 0.5f - u * 18.0f;
+
+    hud.GlassCard(cx, cy, card_w, card_h, u * 22.0f);
+
+    const float x = cx + pad_x;
+    float y = cy + pad_y;
+
+    // Header: Clean title on left, status capsule pills on right.
+    hud.UiText(x, y, title_s, "Bloodborne", HudColor::AppleLabel());
+
+    const float pill_h = Hud::UiTextHeight(pill_s) + u * 12.0f;
+    float pill_right = x + inner_w;
+    if (g_session.model.stages > 0) {
+        const std::string sh_text = std::to_string(g_session.model.stages) + " Shaders";
+        const float sw = Hud::UiTextWidth(sh_text, pill_s) + std::max(8.0f, pill_h * 0.42f) * 2.0f;
+        pill_right -= sw;
+        hud.PillBadge(pill_right, y + u * 3.0f, pill_h, sh_text, pill_s,
+                      HudColor{0.188f, 0.820f, 0.345f, 0.18f}, HudColor::AppleGreen());
+        pill_right -= u * 10.0f;
+    }
+    {
+        std::string ver_text = "No Game Folder";
+        HudColor ver_bg{1.0f, 0.624f, 0.039f, 0.18f};
+        HudColor ver_fg = HudColor::AppleOrange();
+        if (!g_session.layout.base_path.empty() && g_session.layout.layout_ok()) {
+            const std::string ver = g_session.layout.EffectiveVersion();
+            ver_text = ver.empty() ? "Ready" : ("v" + ver);
+            ver_bg = HudColor::AppleBlueFill();
+            ver_fg = HudColor::AppleBlue();
+        }
+        const float vw = Hud::UiTextWidth(ver_text, pill_s) + std::max(8.0f, pill_h * 0.42f) * 2.0f;
+        pill_right -= vw;
+        hud.PillBadge(pill_right, y + u * 3.0f, pill_h, ver_text, pill_s, ver_bg, ver_fg);
+    }
+    y += header_h;
+
+    // Apple Segmented Control: Play | Settings | Storage
+    static constexpr const char* kTabs[3] = {"Play", "Settings", "Storage"};
+    hud.RoundedPanel(x, y, inner_w, seg_h, u * 10.0f, HudColor::AppleSegmentTrack());
+    const float seg_pad = u * 3.5f;
+    const float seg_w = (inner_w - seg_pad * 2.0f) / 3.0f;
+    for (int t = 0; t < 3; ++t) {
+        const float sx = x + seg_pad + seg_w * static_cast<float>(t);
+        const bool active = (t == g_session.launcher_tab);
+        if (active) {
+            hud.RoundedPanel(sx, y + seg_pad, seg_w, seg_h - seg_pad * 2.0f, u * 7.5f,
+                             HudColor::AppleSegmentActive());
+        }
+        const float tw = Hud::UiTextWidth(kTabs[t], sub_s);
+        const float ty = y + (seg_h - Hud::UiTextHeight(sub_s)) * 0.5f;
+        hud.UiText(sx + (seg_w - tw) * 0.5f, ty, sub_s, kTabs[t],
+                   active ? HudColor::AppleLabel() : HudColor::AppleSecondary());
+    }
+    y += seg_h + u * 18.0f;
+
+    // Inset Apple Grouped List Container
+    hud.RoundedPanel(x, y, inner_w, list_h, u * 14.0f, HudColor::AppleSurfaceElevated());
+    float ry = y + u * 4.0f;
+    for (std::size_t row_idx = first_row; row_idx < end_row; ++row_idx) {
+        const std::size_t idx = tab_items[row_idx];
+        const bbx::platform::Item& item = g_session.model.items[idx];
+        const bool selected = (idx == g_session.model.selected);
+        const bool is_primary_play = (item.action == bbx::platform::Action::kStartGame);
+        const float text_y = ry + (row_h - Hud::UiTextHeight(body_s)) * 0.5f;
+
+        if (selected) {
+            const HudColor sel_bg = is_primary_play
+                                        ? HudColor::AppleBlue()
+                                        : (item.dangerous ? HudColor{1.0f, 0.271f, 0.227f, 0.24f}
+                                                          : HudColor::AppleBlueFill());
+            hud.RoundedPanel(x + u * 5.0f, ry + u * 2.0f, inner_w - u * 10.0f, row_h - u * 4.0f,
+                             u * 10.0f, sel_bg);
+        } else if (row_idx > first_row) {
+            hud.Hairline(x + u * 20.0f, ry, inner_w - u * 40.0f, HudColor::AppleSeparator());
+        }
+
+        HudColor label_col = HudColor::AppleTertiary();
+        if (item.enabled) {
+            if (is_primary_play && selected) {
+                label_col = HudColor::White();
+            } else if (item.dangerous) {
+                label_col = HudColor::AppleOrange();
+            } else if (item.action == bbx::platform::Action::kQuit && selected) {
+                label_col = HudColor::AppleRed();
+            } else {
+                label_col = HudColor::AppleLabel();
+            }
+        }
+
+        const float rx = x + u * 20.0f;
+        const float right_edge = x + inner_w - u * 20.0f;
+        const std::size_t colon = item.label.find(": ");
+        if (colon != std::string::npos) {
+            const std::string left = item.label.substr(0, colon);
+            const std::string right = item.label.substr(colon + 2);
+            hud.UiText(rx, text_y, body_s, left, label_col);
+            if (IsOnValue(right) || IsOffValue(right)) {
+                const float sw_h = u * 24.0f;
+                const float sw_w = sw_h * 1.75f;
+                hud.ToggleSwitch(right_edge - sw_w, ry + (row_h - sw_h) * 0.5f, sw_h,
+                                 IsOnValue(right), selected);
+            } else {
+                const float chev_s = u * 12.0f;
+                const float vw = Hud::UiTextWidth(right, body_s);
+                hud.UiText(right_edge - chev_s - u * 10.0f - vw, text_y, body_s, right,
+                           selected ? HudColor::AppleLabel() : HudColor::AppleSecondary());
+                hud.ChevronRight(right_edge - chev_s, ry + (row_h - chev_s) * 0.5f, chev_s,
+                                 selected ? HudColor::AppleLabel() : HudColor::AppleTertiary());
+            }
+        } else {
+            hud.UiText(rx, text_y, body_s, item.label, label_col);
+            const float chev_s = u * 12.0f;
+            hud.ChevronRight(right_edge - chev_s, ry + (row_h - chev_s) * 0.5f, chev_s,
+                             (is_primary_play && selected) ? HudColor::White()
+                                                           : (selected ? HudColor::AppleBlue()
+                                                                       : HudColor::AppleTertiary()));
+        }
+        ry += row_h;
+    }
+    y += list_h + u * 14.0f;
+
+    // Optional alert banner pill.
+    if (!status_lines.empty()) {
+        const float alert_h = small_line * static_cast<float>(status_lines.size()) + u * 10.0f;
+        hud.RoundedPanel(x, y, inner_w, alert_h, u * 10.0f,
+                         HudColor{1.0f, 0.624f, 0.039f, 0.14f});
+        float sy = y + u * 6.0f;
+        for (const std::string& sl : status_lines) {
+            hud.UiText(x + u * 14.0f, sy, sub_s, sl, HudColor::AppleOrange());
+            sy += small_line;
+        }
+        y += alert_h + u * 10.0f;
+    }
+
+    // Selected option description.
     for (const std::string& hl : hint_lines) {
-        hud.Text(x, y, small_scale, hl, bbx::platform::HudColor::AshSilver());
+        hud.UiText(x + u * 4.0f, y, sub_s, hl, HudColor::AppleSecondary());
         y += small_line;
     }
-    hud.Text(x, y, small_scale,
-             g_session.keyboard_open
-                 ? "A: TYPE   B: BACKSPACE   MENU: SAVE   VIEW: CANCEL"
-                 : "A: SELECT   LEFT/RIGHT: TAB   MENU: HUNTER NAME",
-             bbx::platform::HudColor::TarnishedGold());
+
+    // Bottom legend + optional scroll position.
+    y += u * 4.0f;
+    hud.Hairline(x, y, inner_w, HudColor::AppleSeparator());
+    y += u * 10.0f;
+    hud.UiText(x + u * 4.0f, y, pill_s,
+               "A Select   |   LB / RB or Left / Right: Tabs   |   Menu: Hunter Name",
+               HudColor::AppleTertiary());
+    if (scrolling) {
+        char sc[48];
+        std::snprintf(sc, sizeof(sc), "%zu-%zu of %zu", first_row + 1u, end_row, total_rows);
+        const float sw = Hud::UiTextWidth(sc, pill_s);
+        hud.UiText(x + inner_w - sw - u * 4.0f, y, pill_s, sc, HudColor::AppleSecondary());
+    }
 }
 
 void AppendInGameOverlays(bbx::platform::Hud& hud) {
+    using bbx::platform::Hud;
+    using bbx::platform::HudColor;
     if (!bbx::bridge::Running() && bbx::bridge::Flips() == 0) return;
 
     const float width = hud.Width();
     const float height = hud.Height();
-    const std::uint32_t scale = width >= 3000.0f ? 5u : 3u;
-    const std::uint32_t small_scale = width >= 3000.0f ? 4u : 2u;
-    const float margin = static_cast<float>(scale) * 6.0f;
+    const float u = std::clamp(height / 1080.0f, 0.65f, 2.2f);
+    const float title_s = u * 3.6f;
+    const float body_s = u * 2.55f;
+    const float sub_s = u * 2.0f;
+    const float margin = u * 24.0f;
 
-    // 1. Compact corner Performance HUD (toggleable via launcher or L3+R3 Quick Menu).
+    // 1. Compact Apple-style floating Performance HUD pill (top-left).
     if (g_session.model.perf_hud) {
         const bbx::bridge::PerfSnapshot perf = bbx::bridge::SnapshotPerf();
         const bbx::platform::TelemetrySample mem = QueryTelemetrySample();
-        const float line =
-            bbx::platform::Hud::TextHeight(small_scale) + static_cast<float>(small_scale) * 2.5f;
-        char line1[160];
-        std::snprintf(line1, sizeof(line1), "FPS %4.1f (%4.1f MS) | %s | CAP %d | VSYNC %s | RCAS %s",
+        char stats[192];
+        std::snprintf(stats, sizeof(stats),
+                      "%.1f FPS (%.1f ms)  |  %s  |  RAM %llu/%llu MiB  |  L3+R3 Menu",
                       static_cast<double>(perf.fps), static_cast<double>(perf.frame_ms),
                       RenderResShortLabel(g_session.model.render_res_mode),
-                      g_session.model.fps_cap,
-                      bbx::bridge::VsyncEnabled() ? "ON" : "OFF",
-                      g_session.model.sharp_upscale ? "ON" : "OFF");
-        char line2[128];
-        std::snprintf(line2, sizeof(line2), "RAM %llu/%llu MIB | FLIPS %llu | L3+R3 DREAM MENU",
                       static_cast<unsigned long long>(mem.used_mib),
-                      static_cast<unsigned long long>(mem.limit_mib),
-                      static_cast<unsigned long long>(perf.flips));
-        const float box_w =
-            std::max(bbx::platform::Hud::TextWidth(line1, small_scale),
-                     bbx::platform::Hud::TextWidth(line2, small_scale)) +
-            margin;
-        const float box_h = line * 2.0f + static_cast<float>(small_scale) * 5.0f;
-        hud.GothicPanel(margin * 0.5f, margin * 0.5f, box_w, box_h);
-        const float tx = margin * 0.5f + static_cast<float>(small_scale) * 3.2f;
-        const float ty = margin * 0.5f + static_cast<float>(small_scale) * 2.6f;
-        hud.Text(tx, ty, small_scale, line1, bbx::platform::HudColor::TarnishedGold());
-        hud.Text(tx, ty + line, small_scale, line2, bbx::platform::HudColor::BoneIvory());
+                      static_cast<unsigned long long>(mem.limit_mib));
+        const float pill_h = Hud::UiTextHeight(sub_s) + u * 14.0f;
+        const float pill_w = Hud::UiTextWidth(stats, sub_s) + u * 28.0f;
+        hud.GlassCard(margin, margin, pill_w, pill_h, pill_h * 0.5f,
+                      HudColor{0.09f, 0.09f, 0.10f, 0.84f});
+        hud.UiText(margin + u * 14.0f, margin + (pill_h - Hud::UiTextHeight(sub_s)) * 0.5f,
+                   sub_s, stats, HudColor::AppleLabel());
     }
 
-    // 2. Toast banner from host_message_show / host_text_show.
+    // 2. Floating Apple notification toast pill (top-center).
     const std::string toast = bbx::bridge::ActiveToastMessage();
     if (!toast.empty()) {
         const std::string clipped = TruncateLabel(toast, 64);
-        const float tw = bbx::platform::Hud::TextWidth(clipped, scale);
-        const float th = bbx::platform::Hud::TextHeight(scale);
-        const float pad = static_cast<float>(scale) * 4.0f;
-        const float bx = (width - (tw + pad * 2.0f)) * 0.5f;
-        const float by = margin;
-        hud.GothicPanel(bx, by, tw + pad * 2.0f, th + pad * 2.0f);
-        hud.Text(bx + pad, by + pad, scale, clipped, bbx::platform::HudColor::TarnishedGold());
+        const float tw = Hud::UiTextWidth(clipped, body_s);
+        const float th = Hud::UiTextHeight(body_s);
+        const float pill_h = th + u * 18.0f;
+        const float pill_w = tw + u * 36.0f;
+        const float bx = (width - pill_w) * 0.5f;
+        hud.GlassCard(bx, margin, pill_w, pill_h, pill_h * 0.5f,
+                      HudColor{0.11f, 0.11f, 0.12f, 0.92f});
+        hud.UiText(bx + u * 18.0f, margin + (pill_h - th) * 0.5f, body_s, clipped,
+                   HudColor::AppleLabel());
     }
 
-    // 3. In-game Virtual Keyboard IME overlay (when guest calls host_text_entry_begin).
+    // 3. In-game Apple Virtual Keyboard IME sheet.
     if (g_session.ime_open) {
-        const float line = bbx::platform::Hud::TextHeight(scale) + static_cast<float>(scale) * 3.0f;
-        const float panel_w = width * 0.72f;
-        const float panel_h = line * static_cast<float>(5 + g_session.ime_keyboard.RowCount()) + margin;
-        const float px = (width - panel_w) * 0.5f;
-        const float py = (height - panel_h) * 0.5f;
-        hud.GothicPanel(px, py, panel_w, panel_h);
-
-        float y = py + margin * 0.65f;
-        const float tx = px + margin * 0.9f;
-        const float inner_w = panel_w - margin * 1.8f;
-        hud.Text(tx, y, scale, "HUNTER'S CONTRACT  |  " + TruncateLabel(g_session.ime_label, 38),
-                 bbx::platform::HudColor::TarnishedGold());
-        y += line * 1.0f;
-        hud.GothicDivider(tx, y, inner_w, scale);
-        y += line * 0.45f;
+        const float card_w = std::min(width * 0.68f, u * 900.0f);
+        const float pad = u * 30.0f;
+        const float key_h = Hud::UiTextHeight(u * 2.5f) + u * 11.0f + u * 4.0f;
+        const float card_h = std::min(
+            height - u * 90.0f,
+            pad * 2.0f + u * 100.0f + key_h * static_cast<float>(g_session.ime_keyboard.RowCount()));
+        const float px = (width - card_w) * 0.5f;
+        const float py = (height - card_h) * 0.5f;
+        hud.GlassCard(px, py, card_w, card_h, u * 22.0f);
 
         std::string shown = g_session.ime_keyboard.Text();
         if (g_session.ime_hidden) shown.assign(shown.size(), '*');
-        hud.Text(tx, y, scale, "INSCRIPTION: " + shown + "_",
-                 bbx::platform::HudColor::BoneIvory());
-        y += line * 1.2f;
-
-        for (std::size_t row = 0; row < g_session.ime_keyboard.RowCount(); ++row) {
-            std::string label = g_session.ime_keyboard.Row(row);
-            if (row == g_session.ime_keyboard.CursorRow()) {
-                const std::size_t column = g_session.ime_keyboard.CursorColumn() * 2;
-                if (column < label.size()) label[column] = '>';
-            }
-            hud.Text(tx + margin * 0.4f, y, scale, label, bbx::platform::HudColor::BoneIvory());
-            y += line;
-        }
-        y += line * 0.3f;
-        hud.Text(tx, y, small_scale, "A: INSCRIBE  B: ERASE  MENU: SEAL CONTRACT  VIEW: CANCEL",
-                 bbx::platform::HudColor::AshSilver());
+        DrawAppleKeyboard(hud, px + pad, py + pad, card_w - pad * 2.0f, u, g_session.ime_keyboard,
+                          TruncateLabel(g_session.ime_label, 40), shown,
+                          "A Select   |   B Delete   |   Menu Confirm   |   View Cancel");
         return;
     }
 
-    // 4. In-game L3+R3 Hunter's Dream Quick Menu overlay (live engine/graphics/camera/controls).
+    // 4. In-game L3+R3 Apple Control Center Quick Menu Sheet.
     if (g_session.quick_menu_open) {
-        const std::uint32_t menu_scale = width >= 3000.0f ? 5u : (height >= 950.0f ? 3u : 2u);
-        const std::uint32_t hint_scale = menu_scale > 2u ? (menu_scale - 1u) : menu_scale;
-        const float menu_margin = static_cast<float>(menu_scale) * 6.0f;
-        const float line =
-            bbx::platform::Hud::TextHeight(menu_scale) + static_cast<float>(menu_scale) * 2.6f;
-        const std::vector<std::string> rows = {
-            "RETURN TO THE HUNT (RESUME)",
-            std::string("FRAME RATE CAP: ") +
-                (g_session.model.fps_cap >= 60 ? "60 FPS++" : "30 FPS"),
-            std::string("RENDER RESOLUTION: ") +
-                RenderResShortLabel(g_session.model.render_res_mode),
-            std::string("VSYNC: ") +
-                (bbx::bridge::VsyncEnabled() ? "ON" : "OFF (VRR / FREESYNC)"),
-            std::string("SHARP UPSCALE (FSR RCAS): ") +
-                (g_session.model.sharp_upscale ? "ON" : "OFF"),
-            std::string("PERFORMANCE MODE (YEBIS OFF): ") +
-                (g_session.model.performance_mode ? "ON" : "OFF"),
-            std::string("SHADOW RESOLUTION: ") +
-                ShadowResLabel(g_session.model.shadow_resolution),
-            std::string("DYNAMIC SHADOWS: ") +
-                (g_session.model.dynamic_shadows ? "ON" : "OFF"),
-            std::string("AMBIENT OCCLUSION (SSAO): ") +
-                (g_session.model.ssao ? "ON" : "OFF"),
-            std::string("ANTI-ALIASING: ") +
-                (g_session.model.anti_alias ? "ON" : "OFF"),
-            "MODEL LOD BIAS: " + LodBiasLabel(g_session.model.lod_bias),
-            std::string("CHROMATIC ABERRATION: ") +
-                (g_session.model.chromatic_aberration ? "ON" : "OFF"),
-            std::string("MOTION BLUR: ") + (g_session.model.motion_blur ? "ON" : "OFF"),
-            std::string("DEPTH OF FIELD: ") + (g_session.model.depth_of_field ? "ON" : "OFF"),
-            std::string("VIGNETTE: ") + (g_session.model.vignette ? "ON" : "OFF"),
-            "CAMERA FOV: " + std::to_string(g_session.model.fov_percent) + "%",
-            "CAMERA DISTANCE: " + std::to_string(g_session.model.camera_distance_percent) + "%",
-            "STICK DEADZONE: " + std::to_string(g_session.model.stick_deadzone_percent) + "%",
-            std::string("PERFORMANCE HUD: ") + (g_session.model.perf_hud ? "ON" : "OFF"),
-            g_session.model.auto_backup_saves ? "AWAKEN FROM THE DREAM (EXIT & SYNC SAVES)"
-                                              : "AWAKEN FROM THE DREAM (EXIT GAME)",
+        struct QuickRow {
+            std::string label;
+            std::string value;
+            bool is_toggle = false;
+            bool toggle_on = false;
+            bool is_primary = false;
+            bool is_destructive = false;
+        };
+        const std::vector<QuickRow> rows = {
+            {"Resume Game", "", false, false, true, false},
+            {"Frame Rate", g_session.model.fps_cap >= 60 ? "60 FPS" : "30 FPS", false, false, false, false},
+            {"Render Resolution", RenderResShortLabel(g_session.model.render_res_mode), false, false, false, false},
+            {"VSync", "", true, bbx::bridge::VsyncEnabled(), false, false},
+            {"FSR Sharp Upscaling", "", true, g_session.model.sharp_upscale, false, false},
+            {"Performance Mode", "", true, g_session.model.performance_mode, false, false},
+            {"Shadow Quality", ShadowResLabel(g_session.model.shadow_resolution), false, false, false, false},
+            {"Dynamic Shadows", "", true, g_session.model.dynamic_shadows, false, false},
+            {"Ambient Occlusion", "", true, g_session.model.ssao, false, false},
+            {"Anti-Aliasing", "", true, g_session.model.anti_alias, false, false},
+            {"Model LOD Bias", LodBiasLabel(g_session.model.lod_bias), false, false, false, false},
+            {"Chromatic Aberration", "", true, g_session.model.chromatic_aberration, false, false},
+            {"Motion Blur", "", true, g_session.model.motion_blur, false, false},
+            {"Depth of Field", "", true, g_session.model.depth_of_field, false, false},
+            {"Vignette", "", true, g_session.model.vignette, false, false},
+            {"Camera FOV", std::to_string(g_session.model.fov_percent) + "%", false, false, false, false},
+            {"Camera Distance", std::to_string(g_session.model.camera_distance_percent) + "%", false, false, false, false},
+            {"Stick Deadzone", std::to_string(g_session.model.stick_deadzone_percent) + "%", false, false, false, false},
+            {"Performance HUD", "", true, g_session.model.perf_hud, false, false},
+            {g_session.model.auto_backup_saves ? "Exit & Backup Saves" : "Exit Game", "", false, false, false, true},
         };
         const std::size_t total_rows = rows.size();
-        const std::size_t max_visible_rows = 12u;
-        const bool scrolling = total_rows > max_visible_rows;
-        const std::size_t visible_rows = scrolling ? max_visible_rows : total_rows;
+        constexpr std::size_t kMaxVisible = 10u;
+        const std::size_t visible_rows = std::min(total_rows, kMaxVisible);
         std::size_t first_row = 0;
-        if (scrolling) {
+        if (total_rows > visible_rows) {
             const std::size_t half = visible_rows / 2u;
             if (g_session.quick_menu_selected > half) {
                 first_row = g_session.quick_menu_selected - half;
@@ -1723,58 +1837,83 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
         }
         const std::size_t end_row = std::min(total_rows, first_row + visible_rows);
 
-        const float panel_w = width * 0.72f;
-        const float panel_h =
-            line * static_cast<float>(visible_rows + (scrolling ? 5u : 4u)) + menu_margin;
-        const float px = (width - panel_w) * 0.5f;
-        const float py = (height - panel_h) * 0.5f;
-        hud.GothicPanel(px, py, panel_w, panel_h);
+        const float pad_x = u * 30.0f;
+        const float pad_y = u * 24.0f;
+        const float card_w = std::min(width * 0.60f, u * 820.0f);
+        const float inner_w = card_w - pad_x * 2.0f;
+        const float row_h = Hud::UiTextHeight(body_s) + u * 24.0f;
+        const float list_h = row_h * static_cast<float>(visible_rows) + u * 8.0f;
+        const float header_h = Hud::UiTextHeight(title_s) + u * 20.0f;
+        const float footer_h = Hud::UiTextHeight(sub_s) + u * 24.0f;
+        const float card_h = std::min(height - u * 80.0f, pad_y * 2.0f + header_h + list_h + footer_h);
+        const float px = (width - card_w) * 0.5f;
+        const float py = (height - card_h) * 0.5f;
 
-        float y = py + menu_margin * 0.65f;
-        const float tx = px + menu_margin * 0.9f;
-        const float inner_w = panel_w - menu_margin * 1.8f;
-        hud.HuntersMark(tx + static_cast<float>(menu_scale) * 3.5f, y + line * 0.35f, menu_scale,
-                        bbx::platform::HudColor::TarnishedGold(),
-                        bbx::platform::HudColor::BloodCrimson());
-        hud.Text(tx + static_cast<float>(menu_scale) * 10.0f, y, menu_scale,
-                 "HUNTER'S DREAM  |  MESSENGER QUICK MENU",
-                 bbx::platform::HudColor::TarnishedGold());
-        y += line * 1.15f;
-        hud.GothicDivider(tx, y, inner_w, menu_scale);
-        y += line * 0.5f;
+        hud.GlassCard(px, py, card_w, card_h, u * 22.0f, HudColor{0.10f, 0.10f, 0.11f, 0.94f});
 
+        const float x = px + pad_x;
+        float y = py + pad_y;
+        hud.UiText(x, y, title_s, "Quick Menu", HudColor::AppleLabel());
+
+        const bbx::bridge::PerfSnapshot perf = bbx::bridge::SnapshotPerf();
+        char badge_buf[64];
+        std::snprintf(badge_buf, sizeof(badge_buf), "%.0f FPS  |  %s",
+                      static_cast<double>(perf.fps),
+                      RenderResShortLabel(g_session.model.render_res_mode));
+        const float pill_h = Hud::UiTextHeight(sub_s) + u * 10.0f;
+        const float pill_w = Hud::UiTextWidth(badge_buf, sub_s) + std::max(8.0f, pill_h * 0.42f) * 2.0f;
+        hud.PillBadge(x + inner_w - pill_w, y + u * 2.0f, pill_h, badge_buf, sub_s,
+                      HudColor::AppleBlueFill(), HudColor::AppleBlue());
+        y += header_h;
+
+        hud.RoundedPanel(x, y, inner_w, list_h, u * 14.0f, HudColor::AppleSurfaceElevated());
+        float ry = y + u * 4.0f;
         for (std::size_t i = first_row; i < end_row; ++i) {
+            const QuickRow& row = rows[i];
             const bool sel = (i == g_session.quick_menu_selected);
+            const float text_y = ry + (row_h - Hud::UiTextHeight(body_s)) * 0.5f;
+
             if (sel) {
-                const float sel_pad = static_cast<float>(menu_scale) * 1.1f;
-                hud.Panel(tx - sel_pad, y - sel_pad * 0.5f, inner_w + sel_pad * 2.0f,
-                          line - sel_pad * 0.3f, bbx::platform::HudColor::CrimsonSelection());
-                hud.Panel(tx - sel_pad, y - sel_pad * 0.5f, static_cast<float>(menu_scale) * 1.4f,
-                          line - sel_pad * 0.3f, bbx::platform::HudColor::TarnishedGold());
+                const HudColor bg = row.is_primary
+                                        ? HudColor::AppleBlue()
+                                        : (row.is_destructive ? HudColor{1.0f, 0.271f, 0.227f, 0.24f}
+                                                              : HudColor::AppleBlueFill());
+                hud.RoundedPanel(x + u * 5.0f, ry + u * 2.0f, inner_w - u * 10.0f, row_h - u * 4.0f,
+                                 u * 10.0f, bg);
+            } else if (i > first_row) {
+                hud.Hairline(x + u * 18.0f, ry, inner_w - u * 36.0f, HudColor::AppleSeparator());
             }
-            const bbx::platform::HudColor col =
-                sel ? (i == total_rows - 1 ? bbx::platform::HudColor::PalebloodEmber()
-                                           : bbx::platform::HudColor::TarnishedGold())
-                    : bbx::platform::HudColor::BoneIvory();
-            hud.Text(tx + static_cast<float>(menu_scale) * 1.5f, y, menu_scale,
-                     std::string(sel ? "<> " : "   ") + rows[i], col);
-            y += line;
+
+            const HudColor lcol = row.is_destructive
+                                      ? HudColor::AppleRed()
+                                      : (row.is_primary && sel ? HudColor::White() : HudColor::AppleLabel());
+            hud.UiText(x + u * 18.0f, text_y, body_s, row.label, lcol);
+
+            const float right_edge = x + inner_w - u * 18.0f;
+            if (row.is_toggle) {
+                const float sw_h = u * 22.0f;
+                const float sw_w = sw_h * 1.75f;
+                hud.ToggleSwitch(right_edge - sw_w, ry + (row_h - sw_h) * 0.5f, sw_h, row.toggle_on, sel);
+            } else if (!row.value.empty()) {
+                const std::string val_str = sel ? ("< " + row.value + " >") : row.value;
+                const float vw = Hud::UiTextWidth(val_str, body_s);
+                hud.UiText(right_edge - vw, text_y, body_s, val_str,
+                           sel ? HudColor::AppleBlue() : HudColor::AppleSecondary());
+            } else if (row.is_primary) {
+                const float chev_s = u * 11.0f;
+                hud.ChevronRight(right_edge - chev_s, ry + (row_h - chev_s) * 0.5f, chev_s,
+                                 sel ? HudColor::White() : HudColor::AppleTertiary());
+            }
+            ry += row_h;
         }
-        if (scrolling) {
-            char scroll_hint[96];
-            std::snprintf(scroll_hint, sizeof(scroll_hint),
-                          "%s OPTIONS %zu-%zu OF %zu  |  D-PAD UP/DOWN TO SCROLL %s",
-                          first_row > 0u ? "[^]" : "   ", first_row + 1u, end_row, total_rows,
-                          end_row < total_rows ? "[v]" : "   ");
-            hud.Text(tx + static_cast<float>(menu_scale) * 1.5f, y, hint_scale, scroll_hint,
-                     bbx::platform::HudColor::AshSilver());
-            y += line;
-        }
-        y += line * 0.35f;
-        hud.GothicDivider(tx, y, inner_w, menu_scale);
-        y += line * 0.4f;
-        hud.Text(tx, y, hint_scale, "A / LEFT-RIGHT: ADJUST   B OR L3+R3: RETURN TO THE HUNT",
-                 bbx::platform::HudColor::AshSilver());
+        y += list_h + u * 14.0f;
+
+        hud.UiText(x + u * 4.0f, y, sub_s, "A / Left-Right: Adjust   |   B or L3+R3: Resume",
+                   HudColor::AppleTertiary());
+        char sc[48];
+        std::snprintf(sc, sizeof(sc), "%zu-%zu of %zu", first_row + 1u, end_row, total_rows);
+        const float sw = Hud::UiTextWidth(sc, sub_s);
+        hud.UiText(x + inner_w - sw - u * 4.0f, y, sub_s, sc, HudColor::AppleSecondary());
     }
 }
 
@@ -2990,13 +3129,19 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                         g_session.bake_result.ok ? "ok" : "incomplete",
                         g_session.bake_result.summary.c_str());
                     RefreshLauncher(/*probe_storage=*/true);
-                    if (g_session.start_after_bake && g_session.bake_result.ok &&
-                        !g_session.bake_result.cancelled) {
+                    if (g_session.start_after_bake && !g_session.bake_result.cancelled) {
                         g_session.start_after_bake = false;
+                        if (!g_session.bake_result.ok) {
+                            bbx::platform::LogMirroredMessage(
+                                bbx::platform::Level::kWarn,
+                                "launcher: shader bake incomplete (%s); attempting to launch Bloodborne anyway",
+                                g_session.bake_result.summary.c_str());
+                        }
                         SyncBridgeSettings();
+                        if (g_session.gpu) g_session.gpu->PrewarmShaders();
                         if (bbx::bridge::StartGuest(g_session.pending_guest_req)) {
                             guest_ever_started = true;
-                            if (g_session.gpu) g_session.gpu->PrewarmShaders();
+                            if (g_session.bake_result.ok) g_session.model.status_banner.clear();
                         } else {
                             const std::string err = bbx::bridge::LastStartError();
                             g_session.model.status_banner =
@@ -3013,6 +3158,12 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                 }
             } else {
                 emergency_holding = false;
+                if (guest_ever_started && bbx::bridge::GuestExitedEarly() &&
+                    g_session.model.status_banner.empty()) {
+                    g_session.model.status_banner =
+                        "Bloodborne exited during startup. Check bbxbox_logs\\loader.log and crash.log.";
+                    RefreshLauncher();
+                }
                 if (g_session.keyboard_open) {
                     for (char ch : typed_chars) {
                         g_session.keyboard.Append(ch);
@@ -3032,6 +3183,12 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                     } else if (key_esc) {
                         g_session.keyboard_open = false;
                         RefreshLauncher();
+                    }
+                } else {
+                    if (pressed & bbx::platform::Bit(Pad::kLeftBumper)) {
+                        SwitchTab(-1);
+                    } else if (pressed & bbx::platform::Bit(Pad::kRightBumper)) {
+                        SwitchTab(1);
                     }
                 }
                 bbx::platform::PadEdges edges;
@@ -3084,12 +3241,12 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                     bbx::platform::LogF(
                         "launcher: valid DXIL 6.4 cache found in %s (%s); skipping DXC load",
                         found_cache_dir.c_str(), found_cache_report.c_str());
+                    if (g_session.gpu) g_session.gpu->PrewarmShaders();
                     if (bbx::bridge::StartGuest(req)) {
                         guest_ever_started = true;
                         g_session.model.status_banner.clear();
-                        if (g_session.gpu) g_session.gpu->PrewarmShaders();
                         bbx::platform::LogMirroredMessage(bbx::platform::Level::kInfo,
-                                                          "launcher: guest started and prewarm queued");
+                                                          "launcher: guest started cleanly");
                     } else {
                         const std::string err = bbx::bridge::LastStartError();
                         g_session.model.status_banner =

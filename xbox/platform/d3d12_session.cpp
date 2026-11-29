@@ -10,6 +10,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <cstring>
@@ -533,61 +534,32 @@ Hud D3d12Session::BuildReportHud() const {
     }
     const float width = hud.Width();
     const float height = hud.Height();
-    // A compact gothic hardware telemetry panel across the lower edge, scaled off
-    // the swapchain so the same layout works at 1080p and at 2160p.
-    const float scale = width >= 3000.0f ? 6.0f : 3.0f;
-    const float margin = static_cast<float>(scale) * 7.0f;
-    const float line = Hud::TextHeight(static_cast<std::uint32_t>(scale)) +
-                       static_cast<float>(scale) * 2.5f;
+    const float ui_scale = width >= 3000.0f ? 4.0f : (height >= 950.0f ? 2.25f : 1.75f);
 
-    const std::uint32_t lines = 8;
-    const float panel_height = line * static_cast<float>(lines) + margin;
-    const float panel_y = height - panel_height - margin * 0.7f;
-    hud.GothicPanel(margin, panel_y, width - margin * 2.0f, panel_height);
+    // Subtle Apple-style deep space-black canvas with soft top ambient glow
+    // so the centered glass card floats cleanly with zero overlapping text.
+    hud.Panel(0.0f, 0.0f, width, height, HudColor::AppleBg());
+    hud.RoundedPanel(width * 0.14f, -height * 0.22f, width * 0.72f, height * 0.44f, height * 0.22f,
+                     HudColor{0.05f, 0.14f, 0.28f, 0.14f});
+    hud.RoundedPanel(width * 0.24f, -height * 0.16f, width * 0.52f, height * 0.30f, height * 0.15f,
+                     HudColor{0.10f, 0.24f, 0.46f, 0.08f});
 
-    float y = panel_y + margin * 0.45f;
-    const float x = margin * 1.6f;
-    const float row_width = width - margin * 3.2f;
-    const auto s = static_cast<std::uint32_t>(scale);
-    hud.Text(x, y, s, "YHARNAM CHALICE ALTAR", HudColor::TarnishedGold());
-    hud.Text(x + Hud::TextWidth("YHARNAM CHALICE ALTAR   ", s), y, s,
-             "DIRECT3D 12  |  SHADER MODEL 6.4", HudColor::BloodCrimson());
-    y += line * 1.05f;
-    hud.GothicDivider(x, y - line * 0.22f, row_width, s);
-    hud.Row(x, y, row_width, s, "ADAPTER", impl.report.adapter, HudColor::BoneIvory());
-    y += line;
-    hud.Row(x, y, row_width, s, "FEATURE LEVEL", impl.report.feature_level, HudColor::BoneIvory());
-    y += line;
-    std::string memory_hud = impl.report.memory;
-    if (const std::size_t semi1 = memory_hud.find(';'); semi1 != std::string::npos) {
-        std::string head = memory_hud.substr(0, semi1);
-        const std::size_t semi2 = memory_hud.rfind(';');
-        if (semi2 != std::string::npos && semi2 > semi1) {
-            head += memory_hud.substr(semi2);
-        }
-        memory_hud = std::move(head);
+    // Ultra-clean single-line hardware status bar anchored cleanly at the bottom edge.
+    const float bar_h = Hud::UiTextHeight(ui_scale) + ui_scale * 10.0f;
+    const float bar_y = height - bar_h - ui_scale * 7.0f;
+    std::string status = impl.report.console + "  |  D3D12 SM 6.4  |  " + impl.report.swapchain;
+    if (!impl.report.selftest_ok) {
+        status += "  |  GPU Self-Test Failed";
     }
-    const float max_val_w = std::max(0.0f, row_width - Hud::TextWidth("MEMORY  ", s));
-    while (!memory_hud.empty() && Hud::TextWidth(memory_hud, s) > max_val_w) {
-        if (memory_hud.size() <= 4) {
-            memory_hud.clear();
-            break;
-        }
-        memory_hud.resize(memory_hud.size() - 4);
-        memory_hud += "...";
-    }
-    hud.Row(x, y, row_width, s, "MEMORY", memory_hud, HudColor::BoneIvory());
-    y += line;
-    hud.Row(x, y, row_width, s, "SWAPCHAIN", impl.report.swapchain, HudColor::BoneIvory());
-    y += line;
-    hud.Status(x, y, s, impl.report.selftest_ok, impl.report.selftest);
-    y += line;
-    hud.Row(x, y, row_width, s, "CARYLL SHADER CACHE", bridge::ShaderCacheLine(),
-            HudColor::TarnishedGold());
-    y += line;
-    hud.Text(x, y, s,
-             "FEAR THE OLD BLOOD  |  L3+R3 IN-GAME OPENS HUNTER'S DREAM QUICK MENU",
-             HudColor::AshSilver());
+    const float text_w = Hud::UiTextWidth(status, ui_scale);
+    const float text_h = Hud::UiTextHeight(ui_scale);
+    const float pill_pad = ui_scale * 10.0f;
+    const float pill_w = std::min(width * 0.88f, text_w + pill_pad * 2.0f);
+    const float pill_x = (width - pill_w) * 0.5f;
+    hud.RoundedPanel(pill_x, bar_y, pill_w, bar_h, bar_h * 0.5f,
+                     HudColor{0.10f, 0.10f, 0.11f, 0.72f});
+    hud.UiText(pill_x + (pill_w - text_w) * 0.5f, bar_y + (bar_h - text_h) * 0.5f, ui_scale, status,
+               impl.report.selftest_ok ? HudColor::AppleSecondary() : HudColor::AppleOrange());
     return hud;
 }
 

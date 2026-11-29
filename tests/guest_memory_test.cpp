@@ -108,3 +108,12 @@ TEST(ProtectRefusesRangesOutsideTheArena) {
     CHECK(!Protect(arena, 0x500000000ull, 0, kR));
     Free(arena);
 }
+
+TEST(SealExecutablePagesSkipsKeptWritablePages) {
+    Arena arena;
+    CHECK(Alloc(arena, 0x300000000ull, 1u << 20));
+    MarkExecutableRange(arena, 0x300000000ull, 0x4000);  // 4 pages
+    KeepWritable(arena, 0x300001000ull);                 // 1 kept-writable page
+    CHECK_EQ(SealExecutablePages(arena), static_cast<std::size_t>(3));
+    Free(arena);
+}

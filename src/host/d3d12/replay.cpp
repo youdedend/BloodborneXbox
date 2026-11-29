@@ -17,7 +17,7 @@ namespace {
 constexpr std::uint64_t kUploadRingBytes = 4ull << 20;  // 4 MiB a frame
 // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT: a texture upload's source rows land on it,
 // which is now the plan's own dst_row_pitch (bbx_untile aligns it when it plans).
-constexpr std::uint64_t kOverlayBytes = 1ull << 20;     // 32,768 vertices (~5,461 6-vertex quads)
+constexpr std::uint64_t kOverlayBytes = 4ull << 20;     // 131,072 vertices (~21,845 6-vertex quads)
 constexpr std::uint32_t kFrameImageSize = 256;  // the placeholder final image
 
 // The CPU's copy of stream_selftest.hlsl's Pattern(). Both must agree; the

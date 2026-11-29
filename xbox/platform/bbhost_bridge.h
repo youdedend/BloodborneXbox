@@ -42,6 +42,12 @@ bool StartGuest(const GuestRequest& req);
 // True between StartGuest's success and the guest's `_start` returning.
 bool Running();
 
+// Current human-readable boot stage while the guest initializes before its first flip.
+[[nodiscard]] std::string BootPhaseText();
+
+// True if the guest thread returned before presenting a single frame.
+[[nodiscard]] bool GuestExitedEarly();
+
 // Frames the guest has asked to present (host_present), for the launcher's HUD.
 std::uint64_t Flips();
 

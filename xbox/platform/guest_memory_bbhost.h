@@ -21,6 +21,7 @@ bool guest_protect_rw(GuestMemory* mem, std::uint64_t va, std::size_t size);
 bool guest_protect_rwx(GuestMemory* mem, std::uint64_t va, std::size_t size);
 void guest_keep_writable(GuestMemory* mem, std::uint64_t va);
 void guest_mark_executable(GuestMemory* mem, std::uint64_t va, std::size_t size);
+std::size_t guest_seal_executable(GuestMemory* mem);
 }
 
 inline void* guest_ptr(const GuestMemory& mem, std::uint64_t va) {

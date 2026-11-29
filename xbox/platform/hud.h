@@ -38,6 +38,24 @@ struct HudColor {
     static constexpr HudColor ObsidianPanel() { return {0.032f, 0.020f, 0.030f, 0.82f}; }
     static constexpr HudColor GothicBorder() { return {0.58f, 0.43f, 0.24f, 0.90f}; }
     static constexpr HudColor CrimsonSelection() { return {0.34f, 0.05f, 0.07f, 0.84f}; }
+
+    // Apple HIG Dark Mode (tvOS / macOS Sonoma / visionOS) palette
+    static constexpr HudColor AppleBg() { return {0.035f, 0.035f, 0.043f, 1.0f}; }
+    static constexpr HudColor AppleSurface() { return {0.110f, 0.110f, 0.118f, 0.94f}; }
+    static constexpr HudColor AppleSurfaceElevated() { return {0.165f, 0.165f, 0.176f, 0.88f}; }
+    static constexpr HudColor AppleSegmentTrack() { return {0.075f, 0.075f, 0.084f, 0.94f}; }
+    static constexpr HudColor AppleSegmentActive() { return {0.235f, 0.235f, 0.250f, 0.96f}; }
+    static constexpr HudColor AppleBlue() { return {0.039f, 0.518f, 1.000f, 1.0f}; }
+    static constexpr HudColor AppleBlueFill() { return {0.039f, 0.518f, 1.000f, 0.24f}; }
+    static constexpr HudColor AppleGreen() { return {0.188f, 0.820f, 0.345f, 1.0f}; }
+    static constexpr HudColor AppleOrange() { return {1.000f, 0.624f, 0.039f, 1.0f}; }
+    static constexpr HudColor AppleRed() { return {1.000f, 0.271f, 0.227f, 1.0f}; }
+    static constexpr HudColor AppleLabel() { return {0.961f, 0.961f, 0.969f, 1.0f}; }
+    static constexpr HudColor AppleSecondary() { return {0.600f, 0.600f, 0.624f, 1.0f}; }
+    static constexpr HudColor AppleTertiary() { return {0.420f, 0.420f, 0.445f, 1.0f}; }
+    static constexpr HudColor AppleHairline() { return {1.0f, 1.0f, 1.0f, 0.13f}; }
+    static constexpr HudColor AppleSeparator() { return {1.0f, 1.0f, 1.0f, 0.08f}; }
+    static constexpr HudColor AppleSpecHighlight() { return {1.0f, 1.0f, 1.0f, 0.20f}; }
 };
 
 // One quad: a position, its UV rect (always the whole white texture) and its
@@ -76,6 +94,30 @@ public:
     [[nodiscard]] const std::vector<HudQuad>& Quads() const { return quads_; }
 
     void Panel(float x, float y, float width, float height, HudColor colour);
+    // Smooth rounded rectangle approximated with crisp horizontal strips.
+    void RoundedPanel(float x, float y, float width, float height, float radius, HudColor colour);
+    // Apple dark-mode translucent glass sheet with soft shadow, hairline border, and top highlight.
+    void GlassCard(float x, float y, float width, float height, float radius,
+                   HudColor fill = HudColor::AppleSurface(),
+                   HudColor border = HudColor::AppleHairline());
+    // Authentic iOS/tvOS capsule toggle switch.
+    void ToggleSwitch(float x, float y, float height, bool on, bool focused = false);
+    // Capsule pill badge with centered UiText; returns rendered width.
+    float PillBadge(float x, float y, float height, std::string_view text, float scale,
+                    HudColor bg, HudColor fg);
+    // Rounded capsule progress bar (fraction in 0..1).
+    void ProgressBar(float x, float y, float width, float height, float fraction,
+                     HudColor fill = HudColor::AppleBlue(),
+                     HudColor track = HudColor::AppleSegmentTrack());
+    // Animated indeterminate sliding capsule bar (phase in 0..1).
+    void IndeterminateBar(float x, float y, float width, float height, float phase,
+                          HudColor fill = HudColor::AppleBlue(),
+                          HudColor track = HudColor::AppleSegmentTrack());
+    // Crisp 1px horizontal separator.
+    void Hairline(float x, float y, float width, HudColor colour = HudColor::AppleSeparator());
+    // Clean disclosure chevron '>'.
+    void ChevronRight(float x, float y, float size, HudColor colour);
+
     // Victorian gothic double-bordered frame with corner finials and crimson trim.
     void GothicPanel(float x, float y, float width, float height,
                      HudColor fill = HudColor::ObsidianPanel(),
@@ -93,6 +135,8 @@ public:
     // `scale` is the size of one glyph pixel: 4 gives a 12x20 glyph, readable
     // across a room at 1080p.
     void Text(float x, float y, std::uint32_t scale, std::string_view text, HudColor colour);
+    // Crisp 5x7 mixed-case proportional geometric sans-serif UI text.
+    void UiText(float x, float y, float scale, std::string_view text, HudColor colour);
     // A label at `x` and its value right-aligned at `x + width`.
     void Row(float x, float y, float width, std::uint32_t scale, std::string_view label,
              std::string_view value, HudColor value_colour);
@@ -101,6 +145,8 @@ public:
 
     [[nodiscard]] static float TextWidth(std::string_view text, std::uint32_t scale);
     [[nodiscard]] static float TextHeight(std::uint32_t scale);
+    [[nodiscard]] static float UiTextWidth(std::string_view text, float scale);
+    [[nodiscard]] static float UiTextHeight(float scale);
 
 private:
     void Rect(float x, float y, float width, float height, HudColor colour);

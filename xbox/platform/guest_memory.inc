@@ -176,6 +176,39 @@ inline void MarkExecutableRange(Arena& arena, std::uint64_t va, std::size_t size
     detail::MarkExecutable(arena, detail::PageOf(va), detail::PageOf(va + size - 1) + 0x1000);
 }
 
+// Re-seals every executable page (not in keep_writable) back to RX and flushes
+// the instruction cache. Under strict UWP W^X, patchers that call
+// guest_protect_rw() on pages inside the executable PT_LOAD segment leave them
+// PAGE_READWRITE; sealing once after all boot patches finish prevents DEP
+// faults on guest entry.
+[[nodiscard]] inline std::size_t SealExecutablePages(Arena& arena) {
+    if (arena.base == nullptr || arena.executable.empty()) return 0;
+    std::size_t sealed = 0;
+    for (const auto& [lo, len] : arena.executable) {
+        const std::uint64_t start = detail::PageOf(lo);
+        const std::uint64_t end = detail::PageOf(lo + len - 1) + 0x1000;
+        for (std::uint64_t page = start; page < end; page += 0x1000) {
+            if (!RangeIsGuest(arena, page, 0x1000)) continue;
+            if (KeptWritable(arena, page)) continue;
+#ifndef BBX_UNIT_TEST
+            DWORD old = 0;
+            if (VirtualProtectFromApp(Ptr(arena, page), 0x1000, PAGE_EXECUTE_READ, &old)) {
+                ++sealed;
+            }
+#else
+            ++sealed;
+#endif
+        }
+#ifndef BBX_UNIT_TEST
+        if (end > start && RangeIsGuest(arena, start, static_cast<std::size_t>(end - start))) {
+            FlushInstructionCache(GetCurrentProcess(), Ptr(arena, start),
+                                  static_cast<SIZE_T>(end - start));
+        }
+#endif
+    }
+    return sealed;
+}
+
 // The MiB the budget's guest owner accounts for. A page-granular count of what
 // is committed, not the reservation.
 [[nodiscard]] inline std::uint64_t CommittedMib(const Arena& arena) {

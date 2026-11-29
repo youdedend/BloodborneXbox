@@ -1239,6 +1239,14 @@ std::string g_eboot_path;
 bbx::d3d12::ShaderCache g_shader_cache;
 alignas(16) std::uint64_t g_argv[4] = {0, 0, 0, 0};
 std::atomic<bool> g_running{false};
+std::atomic<bool> g_guest_exited_early{false};
+std::mutex g_boot_phase_mu;
+std::string g_boot_phase;
+
+void SetBootPhase(const char* text) {
+    std::lock_guard<std::mutex> lock(g_boot_phase_mu);
+    g_boot_phase = text != nullptr ? text : "";
+}
 
 // The guest's main thread. Eight MiB, reserved rather than committed (the
 // launcher's own stack budget), and entered through the thunk that puts the
@@ -1253,6 +1261,7 @@ struct GuestLaunch {
 void* GuestRunOnLowStack(void* p) {
     auto* launch = static_cast<GuestLaunch*>(p);
     void* tcb = hle_thread_enter_guest();
+    SetBootPhase("Initializing Bloodborne engine...");
     bbx::platform::LogMirroredMessage(bbx::platform::Level::kInfo, "guest: entering _start (tcb=%p)", tcb);
     launch->fn(launch->argv, nullptr);
     hle_thread_leave_guest(tcb);
@@ -1280,8 +1289,14 @@ DWORD WINAPI GuestMain(void* p) {
                                   "guest: <1 TiB main stack allocation failed; running on OS thread stack");
         GuestRunOnLowStack(p);
     }
+    if (g_flips.load(std::memory_order_relaxed) == 0) {
+        g_guest_exited_early.store(true, std::memory_order_release);
+    }
     g_running.store(false);
-    bbx::platform::LogF("guest: _start returned");
+    SetBootPhase("");
+    bbx::platform::LogMirroredMessage(bbx::platform::Level::kWarn,
+                                      "guest: _start returned (flips=%llu)",
+                                      static_cast<unsigned long long>(g_flips.load(std::memory_order_relaxed)));
     return 0;
 }
 
@@ -1559,6 +1574,17 @@ bool StartGuest(const GuestRequest& req) {
         }
     }
 
+    // Strict UWP W^X: several patchers call guest_protect_rw() on pages inside
+    // the executable PT_LOAD segment without restoring RX (desktop keeps RWX).
+    // Re-seal every executable page (except keep_writable data pages) to RX and
+    // flush the I-cache before any guest instruction runs.
+    SetBootPhase("Sealing executable memory...");
+    const std::size_t sealed_pages = guest_seal_executable(&g_image.mem);
+    bbx::platform::LogMirroredMessage(
+        bbx::platform::Level::kInfo,
+        "boot: sealed %zu executable page(s) to RX (strict UWP W^X, %zu keep-writable page(s))",
+        sealed_pages, g_image.mem.keep_writable.size());
+
     // The guest sees no host flags: argc = 1, argv[0] = the eboot's path, placed
     // below 1 TiB so 40-bit guest pointer packing never truncates argv or argv[0].
     void* low_argv_mem = host_guest_memalign(16, 4 * sizeof(std::uint64_t));
@@ -1580,6 +1606,8 @@ bool StartGuest(const GuestRequest& req) {
     bbx::platform::LogF("guest: calling _start 0x%llx (argv=%p, argv0=0x%llx)",
                         static_cast<unsigned long long>(g_image.entry), static_cast<void*>(argv_ptr),
                         static_cast<unsigned long long>(argv_ptr[1]));
+    g_guest_exited_early.store(false, std::memory_order_relaxed);
+    SetBootPhase("Starting Bloodborne...");
     g_running.store(true);
     // Commit 2 MiB of the 8 MiB stack upfront (flags = 0 -> dwStackSize is
     // initial commit while PE /STACK:8388608 sets reserve) so Bloodborne's
@@ -1588,6 +1616,7 @@ bool StartGuest(const GuestRequest& req) {
     const HANDLE thread = CreateThread(nullptr, kGuestInitialCommit, GuestMain, &launch, 0, nullptr);
     if (thread == nullptr) {
         g_running.store(false);
+        SetBootPhase("");
         const DWORD err = GetLastError();
         SetLastStartError("CreateThread for Bloodborne failed (win32=" + std::to_string(err) + ").");
         bbx::platform::LogMessage(bbx::platform::Level::kError,
@@ -1617,6 +1646,13 @@ bool ShaderCacheLookup(std::uint64_t key, const std::uint8_t** bytes, std::uint3
 
 bool Running() { return g_running.load(); }
 
+std::string BootPhaseText() {
+    std::lock_guard<std::mutex> lock(g_boot_phase_mu);
+    return g_boot_phase;
+}
+
+bool GuestExitedEarly() { return g_guest_exited_early.load(std::memory_order_acquire); }
+
 }  // namespace bbx::bridge
 #else
 // The link is off (xbox/CMakeLists.txt, BBX_GUEST_LINK): the archives are
@@ -1634,6 +1670,8 @@ bool StartGuest(const GuestRequest& req) {
     return false;
 }
 bool Running() { return false; }
+std::string BootPhaseText() { return {}; }
+bool GuestExitedEarly() { return false; }
 std::string ShaderCacheLine() { return "no cache: the guest runtime is not linked into this build"; }
 bool ShaderCacheLookup(std::uint64_t key, const std::uint8_t** bytes, std::uint32_t* size,
                        std::uint32_t* raw_size) {
