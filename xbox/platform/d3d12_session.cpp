@@ -28,6 +28,8 @@
 #include "xbox/platform/guest_frames.h"
 #include "xbox/platform/guest_graphics.h"
 #include "xbox/platform/log.h"
+#include "xbox/platform/png_decode.h"
+#include "xbox/platform/storage.h"
 #include "xbox/platform/ui_font_atlas.h"
 
 namespace bbx::platform {
@@ -57,6 +59,12 @@ struct D3d12Session::Impl {
     Hud hud{1920.0f, 1080.0f};
     GpuReport report;
     bool ready = false;
+
+    // Bundled 4K launcher background (Assets\LauncherBackground.png), uploaded
+    // once to Replay on the first Present() call before any guest frame arrives.
+    std::vector<std::uint8_t> launcher_bg_rgba;
+    std::uint32_t launcher_bg_w = 0, launcher_bg_h = 0;
+    bool launcher_bg_uploaded = false;
 
     // The guest's frame, triple buffered: the guest thread writes `frame_pixels`
     // (or hands over `frame_direct_va` for zero-copy GPU scanout), Present swaps
@@ -432,6 +440,24 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
         }
     }
 
+    // Load the bundled 4K launcher background artwork from the package Assets
+    // folder; it will be uploaded to the GPU on the first Present() call.
+    {
+        const std::string pkg_root = Paths().package;
+        const std::string bg_path =
+            pkg_root.empty() ? "Assets\\LauncherBackground.png" : (pkg_root + "\\Assets\\LauncherBackground.png");
+        std::vector<std::uint8_t> png_bytes;
+        if (ReadBinary(bg_path, png_bytes, 32u << 20)) {
+            if (DecodePngRgba(png_bytes.data(), png_bytes.size(), impl.launcher_bg_rgba,
+                              impl.launcher_bg_w, impl.launcher_bg_h)) {
+                LogMessage(Level::kInfo, "d3d12: loaded 4K launcher background (%ux%u)",
+                           impl.launcher_bg_w, impl.launcher_bg_h);
+            } else {
+                LogMessage(Level::kWarn, "d3d12: failed to decode %s", bg_path.c_str());
+            }
+        }
+    }
+
     impl.ready = true;
     // The guest's memory: the console's own windows (5 GiB of RAM and the GPU's
     // 4 GiB alias over it) in 256 MiB slabs, and the two tables the shaders walk
@@ -549,13 +575,17 @@ Hud D3d12Session::BuildReportHud() const {
     const float height = hud.Height();
     const float ui_scale = width >= 3000.0f ? 4.0f : (height >= 950.0f ? 2.25f : 1.75f);
 
-    // Subtle Apple-style deep space-black canvas with soft top ambient glow
-    // so the centered glass card floats cleanly with zero overlapping text.
-    hud.Panel(0.0f, 0.0f, width, height, HudColor::AppleBg());
-    hud.RoundedPanel(width * 0.14f, -height * 0.22f, width * 0.72f, height * 0.44f, height * 0.22f,
-                     HudColor{0.05f, 0.14f, 0.28f, 0.14f});
-    hud.RoundedPanel(width * 0.24f, -height * 0.16f, width * 0.52f, height * 0.30f, height * 0.15f,
-                     HudColor{0.10f, 0.24f, 0.46f, 0.08f});
+    // When the 4K launcher background artwork is loaded, apply only a subtle
+    // translucent scrim so the artwork shines behind the frosted Apple glass card.
+    if (impl.launcher_bg_uploaded || !impl.launcher_bg_rgba.empty()) {
+        hud.Panel(0.0f, 0.0f, width, height, HudColor{0.02f, 0.03f, 0.04f, 0.28f});
+    } else {
+        hud.Panel(0.0f, 0.0f, width, height, HudColor::AppleBg());
+        hud.RoundedPanel(width * 0.14f, -height * 0.22f, width * 0.72f, height * 0.44f, height * 0.22f,
+                         HudColor{0.05f, 0.14f, 0.28f, 0.14f});
+        hud.RoundedPanel(width * 0.24f, -height * 0.16f, width * 0.52f, height * 0.30f, height * 0.15f,
+                         HudColor{0.10f, 0.24f, 0.46f, 0.08f});
+    }
 
     // Ultra-clean single-line hardware status bar anchored cleanly at the bottom edge.
     const float bar_h = Hud::UiTextHeight(ui_scale) + ui_scale * 10.0f;
@@ -675,9 +705,27 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
             impl.frame_upload.swap(frame);
         }
     }
-    // Before the first guest flip, tint the placeholder quad near-black behind
-    // the launcher HUD. Once Bloodborne presents frames, draw at full 1.0
-    // brightness with optional HLSL SM 6.4 RCAS contrast-adaptive sharpening.
+    // Before the first guest flip, upload the 4K launcher background once and
+    // draw it gently dimmed behind the frosted Apple glass UI. Once Bloodborne
+    // presents frames, draw at full 1.0 brightness with optional RCAS sharpening.
+    if (!has_guest_frame && !impl.launcher_bg_uploaded && !impl.launcher_bg_rgba.empty()) {
+        d3d12::Status bg_status = d3d12::Status::kUnavailable;
+        {
+            std::lock_guard<std::mutex> glk(impl.gpu_mutex);
+            bg_status = impl.replay.UploadFrame(impl.launcher_bg_rgba.data(),
+                                                impl.launcher_bg_w, impl.launcher_bg_h);
+        }
+        if (bg_status == d3d12::Status::kOk) {
+            impl.launcher_bg_uploaded = true;
+            LogMessage(Level::kInfo, "d3d12: uploaded 4K launcher background (%ux%u)",
+                       impl.launcher_bg_w, impl.launcher_bg_h);
+        } else {
+            LogMessage(Level::kWarn, "d3d12: launcher background upload failed (%s)",
+                       d3d12::StatusName(bg_status));
+        }
+        std::vector<std::uint8_t>().swap(impl.launcher_bg_rgba);
+    }
+
     d3d12::ComPtr<ID3D12Resource> present_direct_rt;
     if (has_guest_frame && impl.last_frame_was_direct && impl.last_direct_rt != nullptr) {
         present_direct_rt = impl.last_direct_rt;
@@ -686,6 +734,8 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
                                                1.0f, 1.0f, 1.0f, sharp_upscale ? 0.75f : 0.0f);
     } else if (has_guest_frame) {
         status = impl.replay.DrawPresent(1.0f, 1.0f, 1.0f, sharp_upscale ? 0.75f : 0.0f);
+    } else if (impl.launcher_bg_uploaded) {
+        status = impl.replay.DrawPresent(0.76f, 0.78f, 0.82f, 0.20f);
     } else {
         status = impl.replay.DrawPresent(0.02f, 0.02f, 0.03f, 0.0f);
     }
