@@ -506,29 +506,21 @@ D3D12_GPU_DESCRIPTOR_HANDLE GuestMemory::VisibleHandle(std::uint32_t index) cons
 Status GuestMemory::EnsureSlab(std::uint32_t slab) {
     if (!device_ || slab >= kGuestSlabCount) return Status::kInvalidArgument;
     if (slab == kGuestGuardSlab || slabs_.count(slab) != 0) return Status::kOk;  // the guard buffer is slab 0's
-    const D3D12_RESOURCE_DESC desc = RawBuffer(kGuestSlabBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    // Note: Xbox Series S umd12ddi_arden.dll hits a driver DebugBreak (0x80000003)
+    // inside UpdateTileMappings on D3D12_RESOURCE_DIMENSION_BUFFER reserved
+    // resources, so slabs must use standard committed DEFAULT buffers.
+    if (!budget_->Allocate(Owner::kGuest, kGuestSlabBytes).ok) {
+        return Status::kOutOfMemory;
+    }
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     ComPtr<ID3D12Resource> buffer;
-    bool reserved = false;
-    // Prefer a 0-byte physical RAM sparse reserved resource backed on demand in
-    // 1 MiB tile chunks (Tier 3 tiled resources on Xbox Series X|S RDNA2). This
-    // cuts 4x256 MiB = 1,024 MiB of mostly-empty committed VRAM down to ~16-48 MiB.
-    if (SUCCEEDED(device_->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                                  IID_PPV_ARGS(buffer.GetAddressOf())))) {
-        reserved = true;
-    } else {
-        // Fallback for adapters without tiled buffers: commit the full 256 MiB slab.
-        if (!budget_->Allocate(Owner::kGuest, kGuestSlabBytes).ok) {
-            return Status::kOutOfMemory;
-        }
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-        if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                                    IID_PPV_ARGS(buffer.GetAddressOf())))) {
-            budget_->Free(Owner::kGuest, kGuestSlabBytes);
-            return Status::kOutOfMemory;
-        }
-        committed_bytes_ += kGuestSlabBytes;
+    const D3D12_RESOURCE_DESC desc = RawBuffer(kGuestSlabBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                IID_PPV_ARGS(buffer.GetAddressOf())))) {
+        budget_->Free(Owner::kGuest, kGuestSlabBytes);
+        return Status::kOutOfMemory;
     }
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
     uav.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -540,9 +532,10 @@ Status GuestMemory::EnsureSlab(std::uint32_t slab) {
     // buffer would read zeros where the guest wrote its data.
     device_->CopyDescriptorsSimple(1, VisibleCpu(1 + slab), SlabUav(slab), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     slabs_.emplace(slab, std::move(buffer));
-    slab_is_reserved_[slab] = reserved;
+    slab_is_reserved_[slab] = false;
     slab_chunk_bits_[slab].fill(0);
     slabs_resident_ = static_cast<std::uint32_t>(slabs_.size() + 1);
+    committed_bytes_ += kGuestSlabBytes;
     return Status::kOk;
 }
 
