@@ -272,6 +272,11 @@ jobs:
             build/appx/*.appx
             build/appx/*.cer
             build/appx/Dependencies/*.appx
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bbxbox-symbols
+          path: |
             build/xbox/**/bbxbox.map
             build/xbox/**/bbxbox.pdb
           if-no-files-found: error
