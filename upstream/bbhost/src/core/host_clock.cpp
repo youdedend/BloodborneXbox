@@ -164,6 +164,17 @@ void host_timing_init() {
 }
 
 void host_thread_set_class(HostThreadClass c, const char* who) {
+#if defined(BBX_UWP)
+    // On Xbox Series X|S Dev Mode (7 shared cores), boosting guest CP/pacing
+    // threads above normal starves the Xbox OS shell and the UWP D3D12 present
+    // thread under Bloodborne's 25+ worker threads. Keep them at normal priority.
+    static std::atomic<bool> said_uwp{false};
+    if (!said_uwp.exchange(true)) {
+        host_log("timing: %s and pacing threads kept at normal priority on Xbox UWP", who);
+    }
+    (void)c;
+    return;
+#else
     static const bool on = !env_off("BBHOST_THREAD_PRIO");
 #if defined(_WIN32)
     const char* const level = c == HostThreadClass::Pacing ? "highest" : "above-normal";
@@ -184,5 +195,6 @@ void host_thread_set_class(HostThreadClass c, const char* who) {
     (void)on;
     (void)c;
     (void)who;
+#endif
 #endif
 }

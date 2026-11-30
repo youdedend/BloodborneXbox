@@ -81,7 +81,7 @@ public:
     [[nodiscard]] ID3D12CommandAllocator* FrameAllocator() const { return frames_[frame_].Get(); }
     [[nodiscard]] std::uint32_t FrameIndex() const { return frame_; }
     void MarkFrameSubmitted(std::uint64_t fence) { frame_fences_[frame_] = fence; }
-    bool WaitForFrameSlot(std::uint32_t timeout_ms = 4000) {
+    bool WaitForFrameSlot(std::uint32_t timeout_ms = 8000) {
         const std::uint64_t fence = frame_fences_[frame_];
         return fence == 0 || WaitFor(fence, timeout_ms);
     }

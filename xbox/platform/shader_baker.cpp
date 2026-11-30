@@ -279,6 +279,12 @@ public:
 
     bool Compile(Stage stage, const std::string& source, std::vector<std::uint8_t>& object,
                  std::string& error) const {
+        // dxcompiler.dll v1.9 has internal LLVM global lock contention that can
+        // deadlock when 2+ threads call IDxcCompiler3::Compile concurrently on
+        // Xbox. Serializing only the DXC/DXIL COM call keeps GCN decode, lift,
+        // HLSL emission, and zlib compression parallel while guaranteeing zero
+        // DXC deadlocks.
+        std::lock_guard<std::mutex> dxc_lock(dxc_mu_);
         object.clear();
         error.clear();
         if (dxc_create_ == nullptr) {
@@ -382,6 +388,7 @@ public:
     }
 
 private:
+    mutable std::mutex dxc_mu_;
     HMODULE dxil_mod_ = nullptr;
     HMODULE dxc_mod_ = nullptr;
     dxc_com::CreateInstanceFn dxc_create_ = nullptr;

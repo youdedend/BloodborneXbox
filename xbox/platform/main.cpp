@@ -1987,11 +1987,15 @@ void DrawFrame() {
         SetDisplayFault(g_session.display_fault);
         bbx::platform::LogMirroredMessage(
             bbx::platform::Level::kError,
-            "d3d12: present failed (%s); the window stays up and the gate line keeps "
-            "reporting, with no SDL fallback",
+            "d3d12: present failed (%s); stopping to prevent console lockup",
             bbx::d3d12::StatusName(status));
-        // A removed device is not a renderer problem: drop the session, keep the
-        // window and the loop, and say why once per second from the gate line.
+        bbx::platform::LogFlush();
+        if (bbx::bridge::Running()) {
+            // Leaving 25+ guest threads spinning at 100% CPU after a GPU hang
+            // can lock up the Xbox Series S shell; exit immediately so the
+            // console returns cleanly to Dev Home.
+            ::TerminateProcess(::GetCurrentProcess(), 1u);
+        }
         g_session.gpu->Destroy();
         g_session.gpu.reset();
         SetUiBlocker("display down (no D3D12 device)");
@@ -2718,6 +2722,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         }
         SetUiBlocker("ReserveGuestWindows");
         (void)bbx::platform::ReserveGuestWindows();
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         bbx::platform::LogMessage(bbx::platform::Level::kInfo, "bbxbox launcher starting");
         {
             SetUiBlocker("hostfs::SelfTest");
