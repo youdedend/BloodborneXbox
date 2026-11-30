@@ -285,7 +285,7 @@ jobs:
         # One direct download link for the box: the appx, its certificate and the
         # Dependencies folder the title's CRT needs, in one zip, on a tag that says
         # which arena/** commit it came from. Prerelease, because nothing here is a boot.
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/arena/')
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/arena/'))
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -295,10 +295,6 @@ jobs:
           $zip = "build/bbxbox-XboxSeriesXS-UWP.zip"
           if (Test-Path $zip) { Remove-Item $zip -Force }
           Compress-Archive -Path build/appx/* -DestinationPath $zip -CompressionLevel Optimal
-          # The map goes in beside the appx: a fault offset from the TV log is only
-          # an address without it.
-          $map = Get-ChildItem -Path build/xbox -Recurse -Filter bbxbox.map -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($map) { Compress-Archive -Path $map.FullName -DestinationPath $zip -Update }
           $body = @"
           Unsigned-trust UWP build of bbxbox for Xbox Series X|S, made from ${{ github.sha }} (${{ github.ref_name }}).
 
