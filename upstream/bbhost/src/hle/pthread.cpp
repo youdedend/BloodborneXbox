@@ -389,6 +389,10 @@ void* thread_tramp(void* p) {
         host_thread_set_name(b->name);
     }
 #if defined(BBX_UWP)
+    // Keep guest worker threads below normal priority on Xbox Series X|S Dev
+    // Mode so 40+ Bloodborne threads can never starve the Xbox OS shell, Guide
+    // button, D3D12 UI thread, or stall watchdog on a 6-core UWP VM.
+    (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     if (b->low_stack != nullptr) {
         host_call_on_low_stack(thread_run_guest_body, t, b->low_stack, b->low_stack_bytes);
         host_low_stack_free(b->low_stack, b->low_stack_bytes);

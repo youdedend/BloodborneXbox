@@ -177,6 +177,12 @@ private:
     Slice white_srv_{};
     Slice untile_srv_{};
     Slice untile_uav_{};
+    ID3D12Resource* untile_srv_res_ = nullptr;
+    std::uint64_t untile_srv_bytes_ = 0;
+    ID3D12Resource* untile_uav_res_ = nullptr;
+    std::uint64_t untile_uav_bytes_ = 0;
+    std::uint64_t last_upload_fence_ = 0;
+    bool frame_uploaded_this_frame_ = false;
     std::array<Slice, 3> direct_frame_srvs_{};
 
     ComPtr<ID3D12Resource> overlay_vertices_;

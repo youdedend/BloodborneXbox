@@ -368,6 +368,7 @@ public:
               } catch (const winrt::hresult_error&) {
               }
               const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
+              (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
               (void)pthread_setname_np(pthread_self(), "telemetry");
               Steps().RegisterThread(tid, "telemetry");
 
@@ -381,12 +382,34 @@ public:
                   g_present_count.load(std::memory_order_relaxed),
                   /*threshold_samples=*/2);
 
+              std::uint64_t seconds_elapsed = 0;
               std::unique_lock<std::mutex> lock(mu_);
               while (!cv_.wait_for(
-                  lock, std::chrono::seconds(bbx::platform::kTelemetryPeriodSeconds),
+                  lock, std::chrono::seconds(1),
                   [this]() { return stop_; })) {
                   lock.unlock();
-                  (void)watchdog.OnSample(QueryTelemetrySample());
+                  ++seconds_elapsed;
+                  // If the D3D12 device has been marked hung/lost while the
+                  // guest is running (even if ui-main is blocked inside DXGI
+                  // Present), exit immediately so the Xbox shell never freezes.
+                  if (bbx::bridge::Running() && g_session.gpu != nullptr &&
+                      g_session.gpu->DeviceLost()) {
+                      bbx::platform::LogMirroredMessage(
+                          bbx::platform::Level::kError,
+                          "watchdog: D3D12 GPU hung/lost while guest is running; exiting cleanly to protect Xbox console");
+                      bbx::platform::LogFlush();
+                      ::TerminateProcess(::GetCurrentProcess(), 3u);
+                  }
+                  if (seconds_elapsed % bbx::platform::kTelemetryPeriodSeconds == 0) {
+                      const bool stalled = watchdog.OnSample(QueryTelemetrySample());
+                      if (stalled && bbx::bridge::Running()) {
+                          bbx::platform::LogMirroredMessage(
+                              bbx::platform::Level::kError,
+                              "watchdog: presents stalled while guest is running; exiting cleanly to protect Xbox console");
+                          bbx::platform::LogFlush();
+                          ::TerminateProcess(::GetCurrentProcess(), 2u);
+                      }
+                  }
                   lock.lock();
               }
 

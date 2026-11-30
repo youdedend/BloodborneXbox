@@ -895,6 +895,10 @@ ConsoleCaps D3d12Session::Console() const {
     return impl_->console_caps;
 }
 
+bool D3d12Session::DeviceLost() const {
+    return impl_ != nullptr && impl_->device.DeviceLost();
+}
+
 bbx::d3d12::Status D3d12Session::OnModeChanged(std::uint32_t window_width,
                                                std::uint32_t window_height) {
     if (impl_ == nullptr || !impl_->ready) { return d3d12::Status::kUnavailable; }

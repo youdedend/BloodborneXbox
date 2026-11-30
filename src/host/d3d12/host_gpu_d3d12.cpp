@@ -297,7 +297,7 @@ void host_gpu_flush() {
         if (snap.fence_submitted) target = snap.fence_submitted(snap.user);
     }
     if (target > 0 && snap.fence_wait) {
-        (void)snap.fence_wait(snap.user, target, 2000ull);
+        (void)snap.fence_wait(snap.user, target, 4000ull);
     }
 }
 

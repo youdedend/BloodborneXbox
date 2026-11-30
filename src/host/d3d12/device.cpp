@@ -409,7 +409,9 @@ void Device::Destroy() {
 
 std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count) {
     std::lock_guard<std::mutex> lk(signal_mutex_);
-    if (fence_ == nullptr || graphics_ == nullptr) { return submitted_.load(std::memory_order_acquire); }
+    if (fence_ == nullptr || graphics_ == nullptr || device_lost_.load(std::memory_order_acquire)) {
+        return submitted_.load(std::memory_order_acquire);
+    }
     if (lists != nullptr && count > 0) {
         graphics_->ExecuteCommandLists(count, lists);
     }
@@ -422,7 +424,9 @@ std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT cou
 
 std::uint64_t Device::Signal() {
     std::lock_guard<std::mutex> lk(signal_mutex_);
-    if (fence_ == nullptr || graphics_ == nullptr) { return submitted_.load(std::memory_order_acquire); }
+    if (fence_ == nullptr || graphics_ == nullptr || device_lost_.load(std::memory_order_acquire)) {
+        return submitted_.load(std::memory_order_acquire);
+    }
     const std::uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
     submitted_.store(value, std::memory_order_release);
     const HRESULT hr = graphics_->Signal(fence_.Get(), value);
@@ -432,6 +436,7 @@ std::uint64_t Device::Signal() {
 
 bool Device::WaitFor(std::uint64_t value, std::uint32_t timeout_ms) {
     if (fence_ == nullptr) { return true; }
+    if (device_lost_.load(std::memory_order_acquire)) { return false; }
     if (fence_->GetCompletedValue() >= value) { return true; }
     if (timeout_ms == 0) { return false; }
 
@@ -465,6 +470,10 @@ bool Device::WaitFor(std::uint64_t value, std::uint32_t timeout_ms) {
             static_cast<unsigned long long>(value), timeout_ms, static_cast<unsigned long>(waited));
         if (const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : S_OK; FAILED(reason)) {
             NoteDeviceLost(reason);
+        } else if (timeout_ms >= 4000u) {
+            // Treat a >=4s GPU fence timeout as a hung GPU immediately so no
+            // thread keeps piling work onto a wedged SraKmd_arden queue.
+            NoteDeviceLost(static_cast<HRESULT>(0x887A0006L));  // DXGI_ERROR_DEVICE_HUNG
         }
         return false;
     }

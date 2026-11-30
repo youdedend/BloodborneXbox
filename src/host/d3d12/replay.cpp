@@ -240,6 +240,12 @@ Status Replay::UploadFrame(const std::uint8_t* pixels, const ScanoutDesc& desc) 
     const std::uint64_t staging_bytes = std::max(bytes, scanout.bytes);
     const bool shrink_staging =
         frame_staging_ != nullptr && staging_bytes > 0 && frame_staging_bytes_ > staging_bytes * 2u;
+    if (last_upload_fence_ != 0 && device_->CompletedValue() < last_upload_fence_) {
+        if (!device_->WaitFor(last_upload_fence_)) {
+            return device_->DeviceLost() ? Status::kDeviceLost : Status::kUnavailable;
+        }
+        gpu_drained = true;
+    }
     if (frame_staging_ == nullptr || frame_staging_bytes_ < staging_bytes || shrink_staging) {
         if (frame_staging_ != nullptr) {
             if (!gpu_drained) {
@@ -253,6 +259,8 @@ Status Replay::UploadFrame(const std::uint8_t* pixels, const ScanoutDesc& desc) 
         frame_staging_.Reset();
         frame_staging_mapped_ = nullptr;
         frame_staging_bytes_ = 0;
+        untile_srv_res_ = nullptr;
+        untile_srv_bytes_ = 0;
         const D3D12_HEAP_PROPERTIES heap = HeapProperties(D3D12_HEAP_TYPE_UPLOAD);
         const D3D12_RESOURCE_DESC desc = BufferDesc(staging_bytes, D3D12_RESOURCE_FLAG_NONE);
         const HRESULT hr = device_->Get()->CreateCommittedResource(
@@ -272,6 +280,7 @@ Status Replay::UploadFrame(const std::uint8_t* pixels, const ScanoutDesc& desc) 
         }
         frame_staging_bytes_ = staging_bytes;
     }
+    frame_uploaded_this_frame_ = true;
     auto* rows = static_cast<std::uint8_t*>(frame_staging_mapped_);
     if (scanout.tiled) {
         // The guest's bytes are micro tiles, so a row copy would shear the
@@ -280,7 +289,13 @@ Status Replay::UploadFrame(const std::uint8_t* pixels, const ScanoutDesc& desc) 
         // one below, from bytes instead of from the guest's memory.
         std::memcpy(rows, pixels, static_cast<std::size_t>(std::min<std::uint64_t>(scanout.bytes, staging_bytes)));
         if (frame_linear_ == nullptr || frame_linear_bytes_ < bytes) {
+            if (frame_linear_ != nullptr && !gpu_drained) {
+                (void)device_->WaitIdle();
+                gpu_drained = true;
+            }
             frame_linear_.Reset();
+            untile_uav_res_ = nullptr;
+            untile_uav_bytes_ = 0;
             const D3D12_HEAP_PROPERTIES heap = HeapProperties(D3D12_HEAP_TYPE_DEFAULT);
             const D3D12_RESOURCE_DESC linear = BufferDesc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             const HRESULT hr = device_->Get()->CreateCommittedResource(
@@ -499,6 +514,7 @@ Status Replay::BeginFrame() {
 
     upload_used_ = 0;
     overlay_count_ = 0;
+    frame_uploaded_this_frame_ = false;
     frame_width_ = swapchain_->Width();
     frame_height_ = swapchain_->Height();
 
@@ -871,20 +887,28 @@ Status Replay::DispatchUntile(const UntilePlan& plan, ID3D12Resource* tiled_sour
 
     const Slice source = untile_srv_;
     const Slice destination = untile_uav_;
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    // ByteAddressBuffer in untile.hlsl: a raw buffer, so R32_TYPELESS + RAW.
-    srv.Format = DXGI_FORMAT_R32_TYPELESS;
-    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Buffer.NumElements = static_cast<UINT>(source_bytes / 4u);
-    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-    device_->Get()->CreateShaderResourceView(tiled_source, &srv, source.cpu);
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-    uav.Format = DXGI_FORMAT_R32_TYPELESS;
-    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    uav.Buffer.NumElements = static_cast<UINT>(destination_bytes / 4u);
-    uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    device_->Get()->CreateUnorderedAccessView(linear_destination, nullptr, &uav, destination.cpu);
+    if (untile_srv_res_ != tiled_source || untile_srv_bytes_ != source_bytes) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        // ByteAddressBuffer in untile.hlsl: a raw buffer, so R32_TYPELESS + RAW.
+        srv.Format = DXGI_FORMAT_R32_TYPELESS;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Buffer.NumElements = static_cast<UINT>(source_bytes / 4u);
+        srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        device_->Get()->CreateShaderResourceView(tiled_source, &srv, source.cpu);
+        untile_srv_res_ = tiled_source;
+        untile_srv_bytes_ = source_bytes;
+    }
+    if (untile_uav_res_ != linear_destination || untile_uav_bytes_ != destination_bytes) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = DXGI_FORMAT_R32_TYPELESS;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uav.Buffer.NumElements = static_cast<UINT>(destination_bytes / 4u);
+        uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        device_->Get()->CreateUnorderedAccessView(linear_destination, nullptr, &uav, destination.cpu);
+        untile_uav_res_ = linear_destination;
+        untile_uav_bytes_ = destination_bytes;
+    }
 
     command_list_->SetComputeRootSignature(pipelines_->RootSignature(PassKind::kUntile));
     command_list_->SetPipelineState(pso);
@@ -925,6 +949,7 @@ Status Replay::EndFrame(bool vsync) {
     state = D3D12_RESOURCE_STATE_PRESENT;
     const Status submitted = CloseAndSubmit();
     if (submitted != Status::kOk) { return submitted; }
+    if (device_->DeviceLost()) { return Status::kDeviceLost; }
     const Status present = swapchain_->Present(vsync);
     if (present != Status::kOk) { return present; }
     ++stats_.frames;
@@ -941,6 +966,10 @@ Status Replay::CloseAndSubmit() {
     ID3D12CommandList* lists[] = {command_list_.Get()};
     const std::uint64_t fence = device_->ExecuteAndSignal(lists, 1);
     device_->MarkFrameSubmitted(fence);
+    if (frame_uploaded_this_frame_) {
+        last_upload_fence_ = fence;
+        frame_uploaded_this_frame_ = false;
+    }
     return Status::kOk;
 }
 
@@ -1127,6 +1156,12 @@ void Replay::Destroy() {
     selftest_descriptor_ = Slice{};
     untile_srv_ = Slice{};
     untile_uav_ = Slice{};
+    untile_srv_res_ = nullptr;
+    untile_srv_bytes_ = 0;
+    untile_uav_res_ = nullptr;
+    untile_uav_bytes_ = 0;
+    last_upload_fence_ = 0;
+    frame_uploaded_this_frame_ = false;
     direct_frame_srvs_.fill(Slice{});
     overlay_vertices_.Reset();
     atlas_.Reset();

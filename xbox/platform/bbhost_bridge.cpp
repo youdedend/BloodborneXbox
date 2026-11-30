@@ -1633,6 +1633,7 @@ bool StartGuest(const GuestRequest& req) {
         unload_elf(&g_image);
         return false;
     }
+    (void)::SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
     CloseHandle(thread);  // the guest runs to _start's return; the handle is not needed
     return true;
 }
