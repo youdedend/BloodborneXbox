@@ -337,6 +337,9 @@ void GuestMemory::Destroy() {
         upload_mapped_ = nullptr;
     }
     slabs_.clear();
+    slab_is_reserved_.fill(false);
+    for (auto& bits : slab_chunk_bits_) bits.fill(0);
+    tile_heaps_.clear();
     free_allocators_.clear();
     pending_allocators_.clear();
     active_list_.Reset();
@@ -503,19 +506,29 @@ D3D12_GPU_DESCRIPTOR_HANDLE GuestMemory::VisibleHandle(std::uint32_t index) cons
 Status GuestMemory::EnsureSlab(std::uint32_t slab) {
     if (!device_ || slab >= kGuestSlabCount) return Status::kInvalidArgument;
     if (slab == kGuestGuardSlab || slabs_.count(slab) != 0) return Status::kOk;  // the guard buffer is slab 0's
-    // The budget answers first: 256 MiB out of the console's 5,120 MiB is not
-    // this file's decision to make.
-    if (!budget_->Allocate(Owner::kGuest, kGuestSlabBytes).ok) {
-        return Status::kOutOfMemory;
-    }
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    ComPtr<ID3D12Resource> buffer;
     const D3D12_RESOURCE_DESC desc = RawBuffer(kGuestSlabBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                                IID_PPV_ARGS(buffer.GetAddressOf())))) {
-        budget_->Free(Owner::kGuest, kGuestSlabBytes);
-        return Status::kOutOfMemory;
+    ComPtr<ID3D12Resource> buffer;
+    bool reserved = false;
+    // Prefer a 0-byte physical RAM sparse reserved resource backed on demand in
+    // 1 MiB tile chunks (Tier 3 tiled resources on Xbox Series X|S RDNA2). This
+    // cuts 4x256 MiB = 1,024 MiB of mostly-empty committed VRAM down to ~16-48 MiB.
+    if (SUCCEEDED(device_->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                  IID_PPV_ARGS(buffer.GetAddressOf())))) {
+        reserved = true;
+    } else {
+        // Fallback for adapters without tiled buffers: commit the full 256 MiB slab.
+        if (!budget_->Allocate(Owner::kGuest, kGuestSlabBytes).ok) {
+            return Status::kOutOfMemory;
+        }
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                    IID_PPV_ARGS(buffer.GetAddressOf())))) {
+            budget_->Free(Owner::kGuest, kGuestSlabBytes);
+            return Status::kOutOfMemory;
+        }
+        committed_bytes_ += kGuestSlabBytes;
     }
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
     uav.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -527,8 +540,63 @@ Status GuestMemory::EnsureSlab(std::uint32_t slab) {
     // buffer would read zeros where the guest wrote its data.
     device_->CopyDescriptorsSimple(1, VisibleCpu(1 + slab), SlabUav(slab), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     slabs_.emplace(slab, std::move(buffer));
+    slab_is_reserved_[slab] = reserved;
+    slab_chunk_bits_[slab].fill(0);
     slabs_resident_ = static_cast<std::uint32_t>(slabs_.size() + 1);
-    committed_bytes_ += kGuestSlabBytes;
+    return Status::kOk;
+}
+
+Status GuestMemory::AllocateTiles(std::uint32_t tile_count, ID3D12Heap** out_heap, std::uint32_t* out_offset) {
+    if (!device_ || tile_count == 0 || tile_count > kTileHeapTiles || out_heap == nullptr || out_offset == nullptr) {
+        return Status::kInvalidArgument;
+    }
+    if (tile_heaps_.empty() || tile_heaps_.back().next_tile + tile_count > kTileHeapTiles) {
+        if (!budget_->Allocate(Owner::kGuest, kTileHeapBytes).ok) {
+            return Status::kOutOfMemory;
+        }
+        D3D12_HEAP_DESC hd{};
+        hd.SizeInBytes = kTileHeapBytes;
+        hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        ComPtr<ID3D12Heap> heap;
+        if (FAILED(device_->CreateHeap(&hd, IID_PPV_ARGS(heap.GetAddressOf())))) {
+            budget_->Free(Owner::kGuest, kTileHeapBytes);
+            return Status::kOutOfMemory;
+        }
+        tile_heaps_.push_back(TileHeap{std::move(heap), 0});
+        committed_bytes_ += kTileHeapBytes;
+    }
+    TileHeap& active = tile_heaps_.back();
+    *out_heap = active.heap.Get();
+    *out_offset = active.next_tile;
+    active.next_tile += tile_count;
+    return Status::kOk;
+}
+
+Status GuestMemory::CommitSlabRange(std::uint32_t slab, std::uint64_t offset, std::uint64_t bytes) {
+    if (slab >= kGuestSlabCount || bytes == 0) return Status::kOk;
+    if (!slab_is_reserved_[slab]) return Status::kOk;
+    const auto it = slabs_.find(slab);
+    if (it == slabs_.end() || owner_ == nullptr) return Status::kInvalidArgument;
+    if (offset >= kGuestSlabBytes) return Status::kInvalidArgument;
+    const std::uint64_t end = std::min<std::uint64_t>(offset + bytes, kGuestSlabBytes);
+    const std::uint32_t first_chunk = static_cast<std::uint32_t>(offset / kChunkBytes);
+    const std::uint32_t last_chunk = static_cast<std::uint32_t>((end - 1u) / kChunkBytes);
+    for (std::uint32_t chunk = first_chunk; chunk <= last_chunk && chunk < kChunksPerSlab; ++chunk) {
+        std::uint64_t& word = slab_chunk_bits_[slab][chunk / 64u];
+        const std::uint64_t bit = 1ull << (chunk % 64u);
+        if ((word & bit) != 0u) continue;
+        ID3D12Heap* heap = nullptr;
+        std::uint32_t heap_tile_offset = 0;
+        if (const Status alloc = AllocateTiles(kChunkTiles, &heap, &heap_tile_offset); alloc != Status::kOk) {
+            return alloc;
+        }
+        if (!owner_->UpdateTileMappings(it->second.Get(), chunk * kChunkTiles, kChunkTiles, heap, heap_tile_offset)) {
+            return owner_->DeviceLost() ? Status::kDeviceLost : Status::kUnavailable;
+        }
+        word |= bit;
+    }
     return Status::kOk;
 }
 
@@ -705,6 +773,7 @@ Status GuestMemory::WriteGuest(const GuestPageTable& table, std::uint64_t va, co
         if (!SlabRuns(table, va + done, chunk, &runs_scratch_)) return Status::kInvalidArgument;
         for (const GuestRun& run : runs_scratch_) {
             if (const Status status = EnsureSlab(run.slab); status != Status::kOk) return status;
+            if (const Status status = CommitSlabRange(run.slab, run.offset, run.bytes); status != Status::kOk) return status;
         }
         std::uint64_t ring_offset = 0;
         if (const Status reserved = ReserveUpload(chunk, &ring_offset); reserved != Status::kOk) return reserved;
@@ -739,6 +808,7 @@ Status GuestMemory::FillGuest(const GuestPageTable& table, std::uint64_t va, std
         if (!SlabRuns(table, va + done, chunk, &runs_scratch_)) return Status::kInvalidArgument;
         for (const GuestRun& run : runs_scratch_) {
             if (const Status status = EnsureSlab(run.slab); status != Status::kOk) return status;
+            if (const Status status = CommitSlabRange(run.slab, run.offset, run.bytes); status != Status::kOk) return status;
         }
         std::uint64_t ring_offset = 0;
         if (const Status reserved = ReserveUpload(chunk, &ring_offset); reserved != Status::kOk) return reserved;
@@ -836,6 +906,7 @@ Status GuestMemory::CopyGuest(const GuestPageTable& table, std::uint64_t dst_va,
     if (!SlabRuns(table, dst_va, bytes, &dst_runs_scratch_)) return Status::kInvalidArgument;
     for (const GuestRun& run : dst_runs_scratch_) {
         if (const Status status = EnsureSlab(run.slab); status != Status::kOk) return status;
+        if (const Status status = CommitSlabRange(run.slab, run.offset, run.bytes); status != Status::kOk) return status;
     }
 
     // Pure GPU-to-GPU copy across runs: no CPU readback and no WaitFor() stall.

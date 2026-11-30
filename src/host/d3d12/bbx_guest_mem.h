@@ -263,9 +263,12 @@ public:
     // slab itself rather than a copy.
     [[nodiscard]] ID3D12Resource* SlabBuffer(std::uint32_t slab) const;
 
-    // Makes `slab` resident (a 256 MiB committed buffer, counted in the budget)
-    // and points its UAV at it. Called the first time an upload touches it.
+    // Makes `slab` resident (a 256 MiB sparse reserved buffer backed on demand in
+    // 1 MiB chunks, or a 256 MiB committed fallback) and points its UAV at it.
     Status EnsureSlab(std::uint32_t slab);
+    // Maps physical 1 MiB tile chunks for [offset, offset + bytes) inside a
+    // sparse reserved slab before GPU writes/copies touch that range.
+    Status CommitSlabRange(std::uint32_t slab, std::uint64_t offset, std::uint64_t bytes);
 
     // host_gpu_mem_write / mem_fill / mem_copy: batched asynchronously through an
     // 8 MiB persistently-mapped upload ring (or pure GPU-to-GPU for CopyGuest) so
@@ -293,10 +296,21 @@ private:
     static constexpr std::uint64_t kUploadRingBytes = kUploadSlices * kUploadSliceBytes;
     static constexpr std::uint64_t kCopyScratchBytes = 256ull << 10;
     static constexpr std::uint32_t kMaxBatchOps = 256;
+    static constexpr std::uint32_t kTileBytes = 64u << 10;          // D3D12 standard 64 KiB tile
+    static constexpr std::uint32_t kChunkTiles = 16u;               // 1 MiB per sparse commit chunk
+    static constexpr std::uint64_t kChunkBytes = std::uint64_t{kChunkTiles} * kTileBytes;
+    static constexpr std::uint32_t kChunksPerSlab = static_cast<std::uint32_t>(kGuestSlabBytes / kChunkBytes);  // 256
+    static constexpr std::uint32_t kTileHeapTiles = 256u;           // 16 MiB per backing ID3D12Heap
+    static constexpr std::uint64_t kTileHeapBytes = std::uint64_t{kTileHeapTiles} * kTileBytes;
 
     struct PendingAllocator {
         ComPtr<ID3D12CommandAllocator> allocator;
         std::uint64_t fence = 0;
+    };
+
+    struct TileHeap {
+        ComPtr<ID3D12Heap> heap;
+        std::uint32_t next_tile = 0;
     };
 
     D3D12_CPU_DESCRIPTOR_HANDLE VisibleCpu(std::uint32_t index) const;
@@ -305,6 +319,7 @@ private:
     Status ReserveUpload(std::size_t bytes, std::uint64_t* out_offset);
     Status BeginBatch();
     void TransitionSlab(std::uint32_t slab, D3D12_RESOURCE_STATES target_state);
+    Status AllocateTiles(std::uint32_t tile_count, ID3D12Heap** out_heap, std::uint32_t* out_offset);
 
     Device* owner_ = nullptr;  // the port's Device: the queue and the fence
     ID3D12Device* device_ = nullptr;
@@ -330,6 +345,9 @@ private:
     std::vector<GuestRun> runs_scratch_;
     std::vector<GuestRun> dst_runs_scratch_;
     std::map<std::uint32_t, ComPtr<ID3D12Resource>> slabs_;
+    std::array<bool, kGuestSlabCount> slab_is_reserved_{};
+    std::array<std::array<std::uint64_t, 4>, kGuestSlabCount> slab_chunk_bits_{};
+    std::vector<TileHeap> tile_heaps_;
     GuestPageTable table_;               // the plan's table, copied: the run lists' source
     ComPtr<ID3D12DescriptorHeap> heap_;  // 1 SRV + 32 UAVs, FLAG_NONE (a copy's source)
     D3D12_CPU_DESCRIPTOR_HANDLE page_table_srv_{};

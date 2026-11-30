@@ -112,6 +112,8 @@ public:
     // ID3D12CommandQueue (which is not free-threaded in Direct3D 12).
     std::uint64_t ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count);
     std::uint64_t Signal();
+    bool UpdateTileMappings(ID3D12Resource* resource, UINT start_tile, UINT tile_count,
+                            ID3D12Heap* heap, UINT heap_tile_offset);
     // Waits until `value` is complete. False on device loss or a timeout
     // (a hung GPU, which the caller reports as a lost device).
     bool WaitFor(std::uint64_t value, std::uint32_t timeout_ms = 4000);

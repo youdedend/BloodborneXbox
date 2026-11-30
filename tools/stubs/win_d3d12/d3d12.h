@@ -240,6 +240,36 @@ enum D3D12_HEAP_FLAGS : UINT {
     D3D12_HEAP_FLAG_SHARED = 0x1,
     D3D12_HEAP_FLAG_DENY_BUFFERS = 0x4,
     D3D12_HEAP_FLAG_ALLOW_DISPLAY = 0x8,
+    D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS = 0xC0,
+};
+
+inline constexpr UINT64 D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT = 65536;
+
+struct D3D12_TILED_RESOURCE_COORDINATE {
+    UINT X = 0;
+    UINT Y = 0;
+    UINT Z = 0;
+    UINT Subresource = 0;
+};
+
+struct D3D12_TILE_REGION_SIZE {
+    UINT NumTiles = 0;
+    BOOL UseBox = FALSE;
+    UINT Width = 0;
+    UINT16 Height = 0;
+    UINT16 Depth = 0;
+};
+
+enum D3D12_TILE_RANGE_FLAGS : UINT {
+    D3D12_TILE_RANGE_FLAG_NONE = 0,
+    D3D12_TILE_RANGE_FLAG_NULL = 1,
+    D3D12_TILE_RANGE_FLAG_SKIP = 2,
+    D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE = 4,
+};
+
+enum D3D12_TILE_MAPPING_FLAGS : UINT {
+    D3D12_TILE_MAPPING_FLAG_NONE = 0,
+    D3D12_TILE_MAPPING_FLAG_NO_HAZARD = 1,
 };
 
 enum D3D12_FENCE_FLAGS : UINT {
@@ -728,10 +758,16 @@ struct DECLSPEC_UUID("189819f1-1db6-4b57-be54-1821339b85f7") ID3D12Device : ID3D
                                             D3D12_RESOURCE_STATES initial_state,
                                             const D3D12_CLEAR_VALUE* clear_value, REFIID riid,
                                             void** resource) = 0;
+    virtual HRESULT CreateReservedResource(const D3D12_RESOURCE_DESC* desc,
+                                           D3D12_RESOURCE_STATES initial_state,
+                                           const D3D12_CLEAR_VALUE* clear_value, REFIID riid,
+                                           void** resource) = 0;
     virtual D3D12_RESOURCE_ALLOCATION_INFO GetResourceAllocationInfo(UINT visible_mask,
                                                                     UINT count,
                                                                     const D3D12_RESOURCE_DESC* descs) = 0;
 };
+
+struct DECLSPEC_UUID("6b3b2502-6e51-45b3-90ee-9884265e8df3") ID3D12Heap : ID3D12Pageable {};
 
 struct DECLSPEC_UUID("5d5b7f8a-2f0b-4a6a-9c6c-8e1f0a3d5b11") ID3D12Device8 : ID3D12Device {
     virtual void CreateCommittedResource1(const D3D12_HEAP_PROPERTIES* heap_properties,
@@ -748,9 +784,14 @@ struct DECLSPEC_UUID("5d5b7f8a-2f0b-4a6a-9c6c-8e1f0a3d5b11") ID3D12Device8 : ID3
 };
 
 struct DECLSPEC_UUID("8efb471d-616c-4f49-90f7-127bb763fa51") ID3D12CommandQueue : ID3D12Pageable {
-    virtual void UpdateTileMappings(void* resource, UINT region_count, const void* regions,
-                                   void* heap, UINT range_count, const void* ranges,
-                                   const void* flags, UINT* total) = 0;
+    virtual void UpdateTileMappings(ID3D12Resource* resource, UINT num_resource_regions,
+                                    const D3D12_TILED_RESOURCE_COORDINATE* resource_region_start_coordinates,
+                                    const D3D12_TILE_REGION_SIZE* resource_region_sizes,
+                                    ID3D12Heap* heap, UINT num_ranges,
+                                    const D3D12_TILE_RANGE_FLAGS* range_flags,
+                                    const UINT* heap_range_start_offsets,
+                                    const UINT* range_tile_counts,
+                                    D3D12_TILE_MAPPING_FLAGS flags) = 0;
     virtual void CopyTileMappings(void* destination, const void* destination_region,
                                   void* source, const void* source_region, const void* flags,
                                   UINT* total) = 0;

@@ -99,6 +99,8 @@ struct D3d12Session::Impl {
     // GuestGraphics, DescriptorRing, Budget) between the guest thread and ui-main.
     // Never held across GPU waits or swapchain Present() calls.
     mutable std::mutex gpu_mutex;
+    std::atomic<const char*> present_phase{"idle"};
+    std::atomic<const char*> gpu_mutex_owner{"none"};
 
     // The guest's memory (Slice 5B-1): the page table and the lazily resident
     // slabs, and the binding host/gpu.h's implementation sees. The hooks are
@@ -163,9 +165,18 @@ struct D3d12Session::Impl {
             timeout_ms -= slice;
         }
     }
+    struct ScopedOwner {
+        std::atomic<const char*>& slot;
+        ScopedOwner(std::atomic<const char*>& s, const char* name) : slot(s) {
+            slot.store(name, std::memory_order_relaxed);
+        }
+        ~ScopedOwner() { slot.store("none", std::memory_order_relaxed); }
+    };
+
     static bool MemWrite(void* user, std::uint64_t va, const void* data, std::size_t bytes) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "MemWrite");
         impl.FlushComputeLocked();
         impl.FlushGraphicsLocked();
         return impl.guest_memory.WriteGuest(impl.guest_plan.table, va, data, bytes) == d3d12::Status::kOk;
@@ -173,6 +184,7 @@ struct D3d12Session::Impl {
     static bool MemFill(void* user, std::uint64_t va, std::uint32_t value, std::size_t bytes) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "MemFill");
         impl.FlushComputeLocked();
         impl.FlushGraphicsLocked();
         return impl.guest_memory.FillGuest(impl.guest_plan.table, va, value, bytes) == d3d12::Status::kOk;
@@ -180,6 +192,7 @@ struct D3d12Session::Impl {
     static bool MemCopy(void* user, std::uint64_t dst, std::uint64_t src, std::size_t bytes) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "MemCopy");
         impl.FlushComputeLocked();
         impl.FlushGraphicsLocked();
         return impl.guest_memory.CopyGuest(impl.guest_plan.table, dst, src, bytes) == d3d12::Status::kOk;
@@ -187,6 +200,7 @@ struct D3d12Session::Impl {
     static bool ReadGuest(void* user, std::uint64_t va, void* out, std::size_t bytes) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "ReadGuest");
         impl.FlushAllLocked();
         return impl.guest_memory.ReadGuest(impl.guest_plan.table, va, out, bytes) == d3d12::Status::kOk;
     }
@@ -195,11 +209,13 @@ struct D3d12Session::Impl {
     static std::uint64_t DispatchKey(void* user, const GpuDispatch& d) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "DispatchKey");
         return impl.guest_compute.KeyFor(d);
     }
     static bool Dispatch(void* user, std::uint64_t key, const GpuDispatch& d) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "Dispatch");
         impl.FlushMemoryLocked();
         impl.FlushGraphicsLocked();
         return impl.guest_compute.Run(key, d);
@@ -207,11 +223,13 @@ struct D3d12Session::Impl {
     static void NoteShaderCreated(void* user, int stage, const std::uint8_t* container, std::size_t size) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "NoteShader");
         impl.guest_graphics.NoteShaderCreated(stage, container, size);
     }
     static bool Draw(void* user, const GpuDraw& d, const d3d12::DrawIdentity& identity) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "Draw");
         impl.FlushMemoryLocked();
         impl.FlushComputeLocked();
         return impl.guest_graphics.Draw(d, identity);
@@ -219,6 +237,7 @@ struct D3d12Session::Impl {
     static bool ClearView(void* user, const d3d12::DecodedClearView& view, bool apply, bool* out_created) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "ClearView");
         impl.FlushMemoryLocked();
         impl.FlushComputeLocked();
         return impl.guest_graphics.ClearView(view, apply, out_created);
@@ -618,9 +637,13 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         LogMessage(Level::kError, "d3d12: device removed; the HUD stops here");
         return d3d12::Status::kDeviceLost;
     }
+    impl.present_phase.store("BeginFrame", std::memory_order_relaxed);
     LogCrumb("replay: begin frame");
     d3d12::Status status = impl.replay.BeginFrame();
-    if (status != d3d12::Status::kOk) { return status; }
+    if (status != d3d12::Status::kOk) {
+        impl.present_phase.store("idle", std::memory_order_relaxed);
+        return status;
+    }
     // The guest's frame first, beneath everything: zero-copy GPU direct scanout
     // when display_va matches a GPU-rendered color target, falling back seamlessly
     // to the CPU staging + UntileCs path for CPU-written frames/movies.
@@ -650,11 +673,14 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     if (direct_pending) {
         d3d12::ComPtr<ID3D12Resource> acquired_rt;
         DXGI_FORMAT acquired_fmt = DXGI_FORMAT_UNKNOWN;
+        impl.present_phase.store("WaitGpuMutex_Direct", std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> glk(impl.gpu_mutex);
+            impl.gpu_mutex_owner.store("Present_Direct", std::memory_order_relaxed);
             impl.FlushAllLocked();
             (void)impl.guest_graphics.TryAcquirePresentTarget(direct_va, direct_w, direct_h,
                                                               &acquired_rt, &acquired_fmt);
+            impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
         }
         if (acquired_rt != nullptr) {
             if (impl.last_direct_rt != nullptr && impl.last_direct_rt.Get() != acquired_rt.Get()) {
@@ -680,9 +706,13 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         // format, and a tiled buffer is detiled on the GPU before the present
         // pass samples it.
         d3d12::Status uploaded = d3d12::Status::kUnavailable;
+        impl.present_phase.store("WaitGpuMutex_Upload", std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> glk(impl.gpu_mutex);
+            impl.gpu_mutex_owner.store("Present_Upload", std::memory_order_relaxed);
+            impl.present_phase.store("UploadFrame", std::memory_order_relaxed);
             uploaded = impl.replay.UploadFrame(frame.data(), frame_desc);
+            impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
         }
         if (uploaded != d3d12::Status::kOk) {
             LogCrumb("replay: guest frame dropped");
@@ -726,6 +756,7 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         std::vector<std::uint8_t>().swap(impl.launcher_bg_rgba);
     }
 
+    impl.present_phase.store("DrawPresent", std::memory_order_relaxed);
     d3d12::ComPtr<ID3D12Resource> present_direct_rt;
     if (has_guest_frame && impl.last_frame_was_direct && impl.last_direct_rt != nullptr) {
         present_direct_rt = impl.last_direct_rt;
@@ -741,8 +772,10 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     }
     if (status != d3d12::Status::kOk) {
         (void)impl.replay.EndFrame(vsync);
+        impl.present_phase.store("idle", std::memory_order_relaxed);
         return status;
     }
+    impl.present_phase.store("DrawOverlay", std::memory_order_relaxed);
     LogCrumb("replay: overlay");
     impl.replay.ResetOverlay();
     for (const HudQuad& quad : hud.Quads()) {
@@ -760,8 +793,10 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     status = impl.replay.DrawOverlay();
     if (status != d3d12::Status::kOk) {
         (void)impl.replay.EndFrame(vsync);
+        impl.present_phase.store("idle", std::memory_order_relaxed);
         return status;
     }
+    impl.present_phase.store("EndFrame_Present", std::memory_order_relaxed);
     const d3d12::Status presented = impl.replay.EndFrame(vsync);
     if (present_direct_rt != nullptr) {
         impl.retired_present_targets.push_back(
@@ -780,15 +815,19 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         }
     }
     impl.retired_present_targets.resize(keep);
+    impl.present_phase.store("WaitGpuMutex_OnFrame", std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> glk(impl.gpu_mutex);
+        impl.gpu_mutex_owner.store("Present_OnFrame", std::memory_order_relaxed);
         impl.guest_memory.OnFrame(completed);
         impl.guest_compute.OnFrame(completed);
         impl.guest_graphics.OnFrame(completed);
         if (impl.guest_arena != nullptr) {
             (void)impl.guest_arena->Collect(completed);
         }
+        impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
     }
+    impl.present_phase.store("idle", std::memory_order_relaxed);
     return presented;
 }
 
@@ -897,6 +936,16 @@ ConsoleCaps D3d12Session::Console() const {
 
 bool D3d12Session::DeviceLost() const {
     return impl_ != nullptr && impl_->device.DeviceLost();
+}
+
+const char* D3d12Session::PresentPhase() const {
+    if (impl_ == nullptr) { return "no-impl"; }
+    return impl_->present_phase.load(std::memory_order_relaxed);
+}
+
+const char* D3d12Session::GpuMutexOwner() const {
+    if (impl_ == nullptr) { return "no-impl"; }
+    return impl_->gpu_mutex_owner.load(std::memory_order_relaxed);
 }
 
 bbx::d3d12::Status D3d12Session::OnModeChanged(std::uint32_t window_width,

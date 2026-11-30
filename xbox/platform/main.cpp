@@ -434,12 +434,15 @@ public:
                           slow_fps_samples = 0;
                       }
                       if (bbx::bridge::Running() && (stalled || slow_fps_samples >= 2u)) {
+                          const char* ui_phase = g_session.gpu ? g_session.gpu->PresentPhase() : "no-gpu";
+                          const char* gpu_owner = g_session.gpu ? g_session.gpu->GpuMutexOwner() : "no-gpu";
                           bbx::platform::LogMirroredMessage(
                               bbx::platform::Level::kError,
-                              "watchdog: presents stalled/crawling (delta=%llu in 5s, ram=%llu/%llu MiB); exiting cleanly to protect Xbox console",
+                              "watchdog: presents stalled/crawling (delta=%llu in 5s, ram=%llu/%llu MiB, ui_phase=%s, gpu_mutex=%s); exiting cleanly to protect Xbox console",
                               static_cast<unsigned long long>(delta_presents),
                               static_cast<unsigned long long>(sample.used_mib),
-                              static_cast<unsigned long long>(sample.limit_mib));
+                              static_cast<unsigned long long>(sample.limit_mib),
+                              ui_phase, gpu_owner);
                           bbx::platform::LogFlush();
                           ::TerminateProcess(::GetCurrentProcess(), 2u);
                       }

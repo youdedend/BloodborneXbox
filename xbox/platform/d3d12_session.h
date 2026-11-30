@@ -88,6 +88,8 @@ public:
     [[nodiscard]] float RefreshHz() const;
     [[nodiscard]] ConsoleCaps Console() const;
     [[nodiscard]] bool DeviceLost() const;
+    [[nodiscard]] const char* PresentPhase() const;
+    [[nodiscard]] const char* GpuMutexOwner() const;
     // A television mode change: re-plan, resize the swapchain, resize the HUD.
     bbx::d3d12::Status OnModeChanged(std::uint32_t window_width, std::uint32_t window_height);
 
