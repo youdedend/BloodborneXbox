@@ -14,7 +14,6 @@ const char* ActionName(Action action) {
     case Action::kPickPatch: return "pick-patch";
     case Action::kTogglePatch: return "toggle-patch";
     case Action::kToggleMods: return "toggle-mods";
-    case Action::kToggleModdedEboot: return "toggle-modded-eboot";
     case Action::kContinueUnpatched: return "continue-unpatched";
     case Action::kToggleFpsCap: return "toggle-fps-cap";
     case Action::kCycleResolution: return "cycle-resolution";

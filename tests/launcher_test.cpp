@@ -159,7 +159,6 @@ TEST(NoModsFolderNoModsItems) {
     CHECK(!Has(model, Action::kToggleMods));
     // Modded eboots are allowed by default and hidden from the settings menu.
     CHECK(model.modded_eboot_ok);
-    CHECK(!Has(model, Action::kToggleModdedEboot));
 }
 
 TEST(ModsFolderAddsTheOverlaySwitchOnByDefault) {
@@ -175,7 +174,6 @@ TEST(ModsFolderAddsTheOverlaySwitchOnByDefault) {
     }
     CHECK(on);
     CHECK(model.modded_eboot_ok);
-    CHECK(!Has(model, Action::kToggleModdedEboot));
 }
 
 TEST(OverlayOffKeepsModdedEbootEnabledByDefault) {
@@ -186,7 +184,6 @@ TEST(OverlayOffKeepsModdedEbootEnabledByDefault) {
     model.Rebuild();
     CHECK(Has(model, Action::kToggleMods));
     CHECK(model.modded_eboot_ok);
-    CHECK(!Has(model, Action::kToggleModdedEboot));
 }
 
 TEST(VideoTogglesUsbSaveActionsAndStatusBanner) {

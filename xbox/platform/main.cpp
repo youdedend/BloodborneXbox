@@ -1025,7 +1025,6 @@ int LauncherTabForAction(bbx::platform::Action action) {
     case Action::kPickDump:
     case Action::kPickPatch:
     case Action::kTogglePatch:
-    case Action::kToggleModdedEboot:
     case Action::kQuit:
         return 0;  // PLAY
     case Action::kToggleFpsCap:
@@ -1176,12 +1175,6 @@ void OnAction(PadAction action) {
         case bbx::platform::Action::kToggleMods:
             g_session.model.mods_enabled = !g_session.model.mods_enabled;
             bbx::platform::LogF("mods overlay %s", g_session.model.mods_enabled ? "on" : "off");
-            SaveLayoutSettings();
-            RefreshLauncher();
-            return;
-        case bbx::platform::Action::kToggleModdedEboot:
-            g_session.model.modded_eboot_ok = !g_session.model.modded_eboot_ok;
-            bbx::platform::LogF("modded eboot %s", g_session.model.modded_eboot_ok ? "allowed" : "refused");
             SaveLayoutSettings();
             RefreshLauncher();
             return;

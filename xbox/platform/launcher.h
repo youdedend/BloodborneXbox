@@ -25,7 +25,6 @@ enum class Action : std::uint8_t {
     kPickPatch,
     kTogglePatch,
     kToggleMods,
-    kToggleModdedEboot,
     kContinueUnpatched,
     kToggleFpsCap,
     kCycleResolution,
