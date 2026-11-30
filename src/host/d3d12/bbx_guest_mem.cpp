@@ -558,7 +558,7 @@ Status GuestMemory::AllocateTiles(std::uint32_t tile_count, ID3D12Heap** out_hea
         hd.SizeInBytes = kTileHeapBytes;
         hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
         hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-        hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        hd.Flags = D3D12_HEAP_FLAG_NONE;
         ComPtr<ID3D12Heap> heap;
         if (FAILED(device_->CreateHeap(&hd, IID_PPV_ARGS(heap.GetAddressOf())))) {
             budget_->Free(Owner::kGuest, kTileHeapBytes);

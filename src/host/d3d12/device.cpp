@@ -448,7 +448,10 @@ bool Device::UpdateTileMappings(ID3D12Resource* resource, UINT start_tile, UINT 
     coord.Subresource = 0;
     D3D12_TILE_REGION_SIZE region{};
     region.NumTiles = tile_count;
-    region.UseBox = FALSE;
+    region.UseBox = TRUE;
+    region.Width = tile_count;
+    region.Height = 1;
+    region.Depth = 1;
     const D3D12_TILE_RANGE_FLAGS range_flag = D3D12_TILE_RANGE_FLAG_NONE;
     graphics_->UpdateTileMappings(resource, 1, &coord, &region, heap, 1, &range_flag,
                                   &heap_tile_offset, &tile_count, D3D12_TILE_MAPPING_FLAG_NONE);
