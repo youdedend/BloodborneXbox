@@ -383,12 +383,32 @@ public:
                   /*threshold_samples=*/2);
 
               std::uint64_t seconds_elapsed = 0;
+              std::uint64_t last_sample_presents = g_present_count.load(std::memory_order_relaxed);
+              unsigned slow_fps_samples = 0;
+              auto last_tick = std::chrono::steady_clock::now();
               std::unique_lock<std::mutex> lock(mu_);
               while (!cv_.wait_for(
                   lock, std::chrono::seconds(1),
                   [this]() { return stop_; })) {
                   lock.unlock();
+                  const auto now = std::chrono::steady_clock::now();
+                  const auto tick_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           now - last_tick)
+                                           .count();
+                  last_tick = now;
                   ++seconds_elapsed;
+                  // If a 1-second sleep on a THREAD_PRIORITY_HIGHEST thread was
+                  // delayed by >=6 seconds while Bloodborne is running, the Xbox
+                  // kernel is thrashing physical memory/pagefile; exit immediately
+                  // before the OS shell locks up.
+                  if (bbx::bridge::Running() && tick_ms >= 6000) {
+                      bbx::platform::LogMirroredMessage(
+                          bbx::platform::Level::kError,
+                          "watchdog: OS thrashing detected (1s HIGHEST tick took %lld ms); exiting cleanly to protect Xbox console",
+                          static_cast<long long>(tick_ms));
+                      bbx::platform::LogFlush();
+                      ::TerminateProcess(::GetCurrentProcess(), 4u);
+                  }
                   // If the D3D12 device has been marked hung/lost while the
                   // guest is running (even if ui-main is blocked inside DXGI
                   // Present), exit immediately so the Xbox shell never freezes.
@@ -401,11 +421,25 @@ public:
                       ::TerminateProcess(::GetCurrentProcess(), 3u);
                   }
                   if (seconds_elapsed % bbx::platform::kTelemetryPeriodSeconds == 0) {
-                      const bool stalled = watchdog.OnSample(QueryTelemetrySample());
-                      if (stalled && bbx::bridge::Running()) {
+                      const bbx::platform::TelemetrySample sample = QueryTelemetrySample();
+                      const bool stalled = watchdog.OnSample(sample);
+                      const std::uint64_t delta_presents =
+                          sample.presents >= last_sample_presents
+                              ? (sample.presents - last_sample_presents)
+                              : 0;
+                      last_sample_presents = sample.presents;
+                      if (bbx::bridge::Running() && sample.visible && delta_presents < 5u) {
+                          ++slow_fps_samples;
+                      } else {
+                          slow_fps_samples = 0;
+                      }
+                      if (bbx::bridge::Running() && (stalled || slow_fps_samples >= 2u)) {
                           bbx::platform::LogMirroredMessage(
                               bbx::platform::Level::kError,
-                              "watchdog: presents stalled while guest is running; exiting cleanly to protect Xbox console");
+                              "watchdog: presents stalled/crawling (delta=%llu in 5s, ram=%llu/%llu MiB); exiting cleanly to protect Xbox console",
+                              static_cast<unsigned long long>(delta_presents),
+                              static_cast<unsigned long long>(sample.used_mib),
+                              static_cast<unsigned long long>(sample.limit_mib));
                           bbx::platform::LogFlush();
                           ::TerminateProcess(::GetCurrentProcess(), 2u);
                       }

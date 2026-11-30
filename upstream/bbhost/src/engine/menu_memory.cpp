@@ -42,6 +42,11 @@ bool patch_mov_edx(ElfImage* image, std::uint64_t bn, std::uint32_t stock, std::
 }  // namespace
 
 void menu_memory_install(ElfImage* image) {
+#if defined(BBX_UWP)
+    (void)image;
+    host_log("menu memory: keeping stock PS4 Scaleform/MENU heaps (18, 34 and 82 MiB) on Xbox UWP to save 192 MiB RAM");
+    return;
+#endif
     const std::uint64_t menu_at = image->mem.slide + (kMenuSize - kPreferredGuestSlide);
     auto* menu = static_cast<std::uint64_t*>(guest_ptr(image->mem, menu_at));
     if (*menu != kMenuStock) {

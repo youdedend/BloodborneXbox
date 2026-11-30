@@ -1304,57 +1304,6 @@ DWORD WINAPI GuestMain(void* p) {
 
 namespace {
 
-// <dump>/bbx_shaders.cache and its sidecar, else LocalState\data (where the
-// on-console first-boot baker writes), else the LocalState root copy of both.
-// All are read through the host-fs seam: a dump arrives through a
-// FutureAccessList token, which fopen cannot open on the console.
-void LoadShaderCache(const std::string& eboot, const std::string& data_dir) {
-    std::string dir;
-    const std::size_t slash = eboot.find_last_of("\\/");
-    if (slash != std::string::npos) dir = eboot.substr(0, slash + 1);
-    std::vector<std::string> candidates;
-    if (!data_dir.empty()) candidates.push_back(bbx::hostfs::JoinPath(data_dir, "bbx_shaders.cache"));
-    if (!dir.empty()) candidates.push_back(dir + "bbx_shaders.cache");
-    candidates.push_back(bbx::platform::Local("bbx_shaders.cache"));
-
-    bool found_best = false;
-    bbx::d3d12::ShaderCache best_cache;
-    std::string best_path;
-    for (const std::string& path : candidates) {
-        std::vector<std::uint8_t> bytes;
-        if (!bbx::hostfs::ReadFileAll(path, &bytes)) continue;
-        std::vector<std::uint8_t> stamp;
-        // The sidecar is `<cache>.stamp.txt`: the bake's record of who compiled
-        // it, which is what ExpectedConsoleStamp pairs with this build's target.
-        if (!bbx::hostfs::ReadFileAll(path + ".stamp.txt", &stamp)) {
-            bbx::platform::LogMessage(bbx::platform::Level::kWarn,
-                                      "shader_cache: %s has no .stamp.txt beside it; skipping", path.c_str());
-            continue;
-        }
-        const std::string stamp_text(reinterpret_cast<const char*>(stamp.data()), stamp.size());
-        bbx::d3d12::ShaderCache probe;
-        const bbx::d3d12::CacheStatus status = probe.Load(bytes, stamp_text);
-        bbx::platform::LogF("shader_cache: status=%s entries=%zu bytes=%zu path=%s detail=%s",
-                            bbx::d3d12::CacheStatusName(status), probe.entries(), probe.bytes(),
-                            path.c_str(), probe.detail().c_str());
-        if (status == bbx::d3d12::CacheStatus::kOk) {
-            if (!found_best || probe.entries() > best_cache.entries()) {
-                best_cache = std::move(probe);
-                best_path = path;
-                found_best = true;
-            }
-        }
-    }
-    if (found_best) {
-        g_shader_cache = std::move(best_cache);
-        bbx::platform::LogF("shader_cache: selected %s (%zu entries, %zu bytes)",
-                            best_path.c_str(), g_shader_cache.entries(), g_shader_cache.bytes());
-        return;
-    }
-    bbx::platform::LogMessage(bbx::platform::Level::kInfo,
-                              "shader_cache: no valid cache in dump or LocalState");
-}
-
 std::mutex g_last_start_error_mu;
 std::string g_last_start_error;
 
@@ -1511,7 +1460,8 @@ bool StartGuest(const GuestRequest& req) {
     // the guest draws with zero shader compilation overhead at runtime.
     bbx::platform::LogCrumb("boot:shader_cache");
     SetBootPhase("Loading DXIL 6.4 shader cache...");
-    LoadShaderCache(g_eboot_path, req.data);
+    // GuestCompute loads and owns the single live bbx_shaders.cache instance;
+    // loading a second 127 MiB copy here wastes physical RAM on Xbox Series S.
 
     bbx::platform::LogCrumb("boot:patch_guest");
     SetBootPhase("Patching Bloodborne v1.09...");
