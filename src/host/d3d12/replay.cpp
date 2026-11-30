@@ -214,11 +214,16 @@ Status Replay::UploadFrame(const std::uint8_t* pixels, const ScanoutDesc& desc) 
         if (!scanout.ok) { Log("replay: frame not presented: %s", scanout.reason.c_str()); }
         return Status::kInvalidArgument;
     }
+    bool gpu_drained = false;
     if (!frame_image_ || frame_image_width_ != width || frame_image_height_ != height ||
         frame_image_format_ != scanout.format) {
-        // The guest's display changed size or format (or this is the first
-        // flip): the old image goes rather than being stretched over the frame,
-        // or sampled in a format its bytes are not in.
+        // The guest's display changed size or format (e.g. 4K launcher background
+        // transitioning to Bloodborne's 1080p scanout): drain in-flight GPU work
+        // before releasing the old resource or overwriting frame_srv_.
+        if (frame_image_ != nullptr) {
+            (void)device_->WaitIdle();
+            gpu_drained = true;
+        }
         frame_image_.Reset();
         const Status recreated = CreateFrameImage(width, height, scanout.format);
         if (recreated != Status::kOk) { return recreated; }
@@ -233,7 +238,18 @@ Status Replay::UploadFrame(const std::uint8_t* pixels, const ScanoutDesc& desc) 
     // The staging buffer holds the guest's bytes whole (a tiled buffer is copied
     // up in one run) and then the detiled rows, so it is the larger of the two.
     const std::uint64_t staging_bytes = std::max(bytes, scanout.bytes);
-    if (frame_staging_ == nullptr || frame_staging_bytes_ < staging_bytes) {
+    const bool shrink_staging =
+        frame_staging_ != nullptr && staging_bytes > 0 && frame_staging_bytes_ > staging_bytes * 2u;
+    if (frame_staging_ == nullptr || frame_staging_bytes_ < staging_bytes || shrink_staging) {
+        if (frame_staging_ != nullptr) {
+            if (!gpu_drained) {
+                (void)device_->WaitIdle();
+                gpu_drained = true;
+            }
+            if (frame_staging_mapped_ != nullptr) {
+                frame_staging_->Unmap(0, nullptr);
+            }
+        }
         frame_staging_.Reset();
         frame_staging_mapped_ = nullptr;
         frame_staging_bytes_ = 0;
@@ -749,7 +765,9 @@ Status Replay::UploadGlyphAtlas(const std::uint8_t* coverage, std::uint32_t widt
     staging->Unmap(0, nullptr);
     device_->NextFrame();
 
-    atlas_srv_ = AllocateCbvSrvUav();
+    if (atlas_srv_.cpu.ptr == 0) {
+        atlas_srv_ = AllocateCbvSrvUav();
+    }
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Format = DXGI_FORMAT_R8_UNORM;
     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
