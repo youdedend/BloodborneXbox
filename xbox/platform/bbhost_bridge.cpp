@@ -1451,10 +1451,12 @@ bool StartGuest(const GuestRequest& req) {
     register_hle();
 
     bbx::platform::LogCrumb("boot:load_elf");
+    SetBootPhase("Loading eboot.bin...");
     g_image = ElfImage{};
     // The loader unwraps the dump's fake SELF (4F 15 3D 1D) itself, so a dumped
     // eboot.bin and a flat ELF both work.
     if (!load_orbis_elf(g_eboot_path.c_str(), &g_image, legacy_cpu_arena_size())) {
+        SetBootPhase("");
         SetLastStartError("Failed to load or unwrap eboot.bin (see loader.log).");
         bbx::platform::LogMessage(bbx::platform::Level::kError, "boot: %s did not load", g_eboot_path.c_str());
         return false;
@@ -1508,9 +1510,11 @@ bool StartGuest(const GuestRequest& req) {
     // on-console first-boot baker): compiled for this build's DXIL 6.4 target so
     // the guest draws with zero shader compilation overhead at runtime.
     bbx::platform::LogCrumb("boot:shader_cache");
+    SetBootPhase("Loading DXIL 6.4 shader cache...");
     LoadShaderCache(g_eboot_path, req.data);
 
     bbx::platform::LogCrumb("boot:patch_guest");
+    SetBootPhase("Patching Bloodborne v1.09...");
     // The instructions this processor cannot run (BMI1, LZCNT, MOVBE), rewritten
     // before anything else touches the code.
     legacy_cpu_rewrite(&g_image);
@@ -1529,6 +1533,7 @@ bool StartGuest(const GuestRequest& req) {
     // guest thread executes.
     if (is_109) {
         bbx::platform::LogCrumb("boot:redzone");
+        SetBootPhase("Applying W^X red-zone trampolines...");
         constexpr std::size_t kTrampCap = bbx::core::kRedZoneTrampolineCapacity;
         const std::uint64_t lo_va = (g_image.mem.slide + g_image.mem.size + 0xffffull) & ~0xffffull;
         const std::uint64_t hi_va = (g_image.mem.slide + 0x70000000ull - 1ull) | 0xffffull;

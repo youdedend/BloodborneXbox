@@ -98,6 +98,14 @@ struct Session {
     std::string usb_sync_message;
     std::thread usb_sync_thread;
 
+    // Background guest launch worker (PrewarmShaders + StartGuest) so CoreWindow
+    // keeps pumping events and drawing the live "Launching Bloodborne" sheet.
+    bool launching = false;
+    std::atomic<bool> launch_finished{false};
+    bool launch_ok = false;
+    bool launch_clear_banner = true;
+    std::thread launch_thread;
+
     // In-game L3+R3 Quick Menu & guest IME text-entry overlay state.
     bool quick_menu_open = false;
     std::size_t quick_menu_selected = 0;
@@ -897,6 +905,45 @@ void PollUsbSync() {
     RefreshLauncher(/*probe_storage=*/true);
 }
 
+void LaunchGuestAsync(bbx::bridge::GuestRequest req, bool clear_banner_on_ok) {
+    if (g_session.launching || bbx::bridge::Running()) return;
+    if (g_session.launch_thread.joinable()) g_session.launch_thread.join();
+    g_session.launching = true;
+    g_session.launch_finished.store(false, std::memory_order_relaxed);
+    g_session.launch_ok = false;
+    g_session.launch_clear_banner = clear_banner_on_ok;
+    g_session.launch_thread = std::thread([req = std::move(req)]() {
+        const std::uint32_t tid = ::GetCurrentThreadId();
+        Steps().RegisterThread("guest-launch", tid);
+        if (g_session.gpu) g_session.gpu->PrewarmShaders();
+        g_session.launch_ok = bbx::bridge::StartGuest(req);
+        Steps().UnregisterThread(tid);
+        g_session.launch_finished.store(true, std::memory_order_release);
+    });
+}
+
+void PollGuestLaunch(bool& guest_ever_started) {
+    if (!g_session.launching) return;
+    if (!g_session.launch_finished.load(std::memory_order_acquire)) return;
+    if (g_session.launch_thread.joinable()) g_session.launch_thread.join();
+    g_session.launching = false;
+    g_session.launch_finished.store(false, std::memory_order_relaxed);
+    if (g_session.launch_ok) {
+        guest_ever_started = true;
+        if (g_session.launch_clear_banner) g_session.model.status_banner.clear();
+        bbx::platform::LogMirroredMessage(bbx::platform::Level::kInfo,
+                                          "launcher: guest started cleanly");
+    } else {
+        const std::string err = bbx::bridge::LastStartError();
+        g_session.model.status_banner =
+            err.empty() ? "Bloodborne did not start (see loader.log)." : err;
+        RefreshLauncher();
+        bbx::platform::LogMessage(
+            bbx::platform::Level::kError,
+            "launcher: the guest did not start; staying in the launcher");
+    }
+}
+
 // The launcher loop is the thread that pumps the CoreWindow dispatcher, and the
 // folder picker can only run on that dispatcher. Calling PickFolderGrant here
 // blocked the pump thread on an event only the picker could signal, so picking a
@@ -1387,7 +1434,7 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
     const float pill_s = u * 2.0f;
 
     // 1. Live "Launching Bloodborne" Apple glass sheet while guest initializes before first flip.
-    if (bbx::bridge::Running()) {
+    if (g_session.launching || bbx::bridge::Running()) {
         const float card_w = std::min(width * 0.52f, u * 680.0f);
         const float pad = u * 34.0f;
         const float inner_w = card_w - pad * 2.0f;
@@ -1403,7 +1450,10 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         y += Hud::UiTextHeight(title_s) + u * 10.0f;
 
         std::string phase = bbx::bridge::BootPhaseText();
-        if (phase.empty()) phase = "Initializing guest runtime and Direct3D 12...";
+        if (phase.empty()) {
+            phase = g_session.launching ? "Prewarming Direct3D 12 shaders..."
+                                        : "Initializing guest runtime and Direct3D 12...";
+        }
         hud.UiText(x, y, sub_s, phase, HudColor::AppleSecondary());
         y += Hud::UiTextHeight(sub_s) + u * 22.0f;
 
@@ -3137,24 +3187,14 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                                 g_session.bake_result.summary.c_str());
                         }
                         SyncBridgeSettings();
-                        if (g_session.gpu) g_session.gpu->PrewarmShaders();
-                        if (bbx::bridge::StartGuest(g_session.pending_guest_req)) {
-                            guest_ever_started = true;
-                            if (g_session.bake_result.ok) g_session.model.status_banner.clear();
-                        } else {
-                            const std::string err = bbx::bridge::LastStartError();
-                            g_session.model.status_banner =
-                                err.empty() ? "Bloodborne did not start after baking (see loader.log)."
-                                            : err;
-                            RefreshLauncher();
-                            bbx::platform::LogMessage(
-                                bbx::platform::Level::kError,
-                                "launcher: the guest did not start after baking; staying in the launcher");
-                        }
+                        LaunchGuestAsync(g_session.pending_guest_req, g_session.bake_result.ok);
                     } else {
                         g_session.start_after_bake = false;
                     }
                 }
+            } else if (g_session.launching) {
+                emergency_holding = false;
+                PollGuestLaunch(guest_ever_started);
             } else {
                 emergency_holding = false;
                 if (guest_ever_started && bbx::bridge::GuestExitedEarly() &&
@@ -3206,7 +3246,8 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
 
             DrawFrame();
 
-            if (g_session.start_requested && !g_session.baking && !g_session.usb_sync_running) {
+            if (g_session.start_requested && !g_session.baking && !g_session.usb_sync_running &&
+                !g_session.launching) {
                 bbx::platform::LogF("launcher: start requested (version %s)",
                                     g_session.layout.EffectiveVersion().c_str());
                 g_session.start_requested = false;
@@ -3240,21 +3281,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                     bbx::platform::LogF(
                         "launcher: valid DXIL 6.4 cache found in %s (%s); skipping DXC load",
                         found_cache_dir.c_str(), found_cache_report.c_str());
-                    if (g_session.gpu) g_session.gpu->PrewarmShaders();
-                    if (bbx::bridge::StartGuest(req)) {
-                        guest_ever_started = true;
-                        g_session.model.status_banner.clear();
-                        bbx::platform::LogMirroredMessage(bbx::platform::Level::kInfo,
-                                                          "launcher: guest started cleanly");
-                    } else {
-                        const std::string err = bbx::bridge::LastStartError();
-                        g_session.model.status_banner =
-                            err.empty() ? "Bloodborne did not start (see loader.log)." : err;
-                        RefreshLauncher();
-                        bbx::platform::LogMessage(
-                            bbx::platform::Level::kError,
-                            "launcher: the guest did not start; staying in the launcher");
-                    }
+                    LaunchGuestAsync(std::move(req), /*clear_banner_on_ok=*/true);
                 } else {
                     g_session.pending_guest_req = req;
                     StartShaderBake(/*start_after=*/true, /*force_rebuild=*/false);
@@ -3263,13 +3290,16 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
             if (bbx::bridge::Running() && !g_session.quick_menu_open && !g_session.ime_open &&
                 g_session.gpu != nullptr) {
                 (void)g_session.gpu->WaitForGuestFrame(8);
-            } else if (g_session.baking) {
+            } else if (g_session.baking || g_session.launching) {
                 ::Sleep(16);
             } else {
                 ::Sleep(8);
             }
         }
         bbx::bridge::StopPadRumble();
+        if (g_session.launch_thread.joinable()) {
+            g_session.launch_thread.join();
+        }
         if (g_session.bake_thread.joinable()) {
             g_session.bake_progress.RequestCancel();
             g_session.bake_thread.join();
