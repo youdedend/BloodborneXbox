@@ -915,8 +915,10 @@ void LaunchGuestAsync(bbx::bridge::GuestRequest req, bool clear_banner_on_ok) {
     g_session.launch_thread = std::thread([req = std::move(req)]() {
         const std::uint32_t tid = ::GetCurrentThreadId();
         Steps().RegisterThread(tid, "guest-launch");
-        if (g_session.gpu) g_session.gpu->PrewarmShaders();
         g_session.launch_ok = bbx::bridge::StartGuest(req);
+        if (g_session.launch_ok && g_session.gpu) {
+            g_session.gpu->PrewarmShaders();
+        }
         Steps().UnregisterThread(tid);
         g_session.launch_finished.store(true, std::memory_order_release);
     });

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <string>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -103,6 +104,63 @@ bool ensure_audio() {
     g_audio_init = true;
     return true;
 }
+
+#if defined(BBX_UWP)
+// Guest threads run on a custom <1 TiB stack that does not match the Windows
+// TEB stack bounds, and Xbox WASAPI/COM activation can stall if invoked
+// directly from that stack. Run SDL audio init + stream open on a clean OS
+// thread with a hard timeout so audio can never deadlock game boot.
+SDL_AudioStream* open_uwp_audio_stream_timed(const SDL_AudioSpec& spec, std::string& err_out) {
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        bool init_ok = false;
+        SDL_AudioStream* stream = nullptr;
+        std::string err;
+    };
+    auto st = std::make_shared<State>();
+    const bool already_init = g_audio_init;
+    std::thread([st, spec, already_init]() {
+        bool ok = already_init;
+        if (!ok) {
+            SDL_SetMainReady();
+            ok = SDL_InitSubSystem(SDL_INIT_AUDIO);
+            if (!ok) {
+                std::lock_guard<std::mutex> lk(st->mu);
+                st->err = SDL_GetError() ? SDL_GetError() : "SDL_InitSubSystem(AUDIO) failed";
+                st->done = true;
+                st->cv.notify_one();
+                return;
+            }
+        }
+        SDL_AudioStream* opened = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+        std::lock_guard<std::mutex> lk(st->mu);
+        st->init_ok = ok;
+        st->stream = opened;
+        if (!opened) {
+            st->err = SDL_GetError() ? SDL_GetError() : "SDL_OpenAudioDeviceStream failed";
+        }
+        st->done = true;
+        st->cv.notify_one();
+    }).detach();
+
+    std::unique_lock<std::mutex> lk(st->mu);
+    if (!st->cv.wait_for(lk, std::chrono::milliseconds(3000), [&]() { return st->done; })) {
+        err_out = "Xbox WASAPI/SDL audio open timed out after 3000 ms (falling back to silent mixer)";
+        g_audio_failed = true;
+        return nullptr;
+    }
+    if (!st->init_ok) {
+        err_out = st->err;
+        g_audio_failed = true;
+        return nullptr;
+    }
+    g_audio_init = true;
+    err_out = st->err;
+    return st->stream;
+}
+#endif
 #endif
 
 }  // namespace
@@ -110,18 +168,30 @@ bool ensure_audio() {
 int host_audio_open(unsigned freq, unsigned channels, bool is_float, unsigned frames_per_write) {
 #if defined(BBHOST_HAVE_SDL3)
     std::lock_guard<std::mutex> lock(g_mu);
-    if (g_audio_shutdown || !ensure_audio()) {
+    if (g_audio_shutdown || g_audio_failed) {
         return 0;
     }
     SDL_AudioSpec spec{};
     spec.format = is_float ? SDL_AUDIO_F32 : SDL_AUDIO_S16;
     spec.channels = static_cast<int>(channels);
     spec.freq = static_cast<int>(freq);
+#if defined(BBX_UWP)
+    std::string uwp_err;
+    SDL_AudioStream* st = open_uwp_audio_stream_timed(spec, uwp_err);
+    if (!st) {
+        host_log("SDL audio UWP open failed: %s", uwp_err.c_str());
+        return 0;
+    }
+#else
+    if (!ensure_audio()) {
+        return 0;
+    }
     SDL_AudioStream* st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     if (!st) {
         host_log("SDL_OpenAudioDeviceStream failed: %s", SDL_GetError());
         return 0;
     }
+#endif
     int h = g_next++;
     Out& o = g_outs[h];
     o.stream = st;

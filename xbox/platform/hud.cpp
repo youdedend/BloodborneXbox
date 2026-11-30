@@ -73,13 +73,14 @@ float Hud::UiTextHeight(float scale) {
 void Hud::UiText(float x, float y, float scale, std::string_view text, HudColor colour) {
     if (scale <= 0.0f) scale = 1.0f;
     const float cap_px = 7.0f * scale;
-    float pen = x;
+    float pen = std::round(x);
+    const float base_y = std::round(y);
     for (const char ch : text) {
         const UiFontGlyph& g = LookupUiFontGlyph(ch);
         if (g.w > 0.0f && g.h > 0.0f) {
             HudQuad quad{};
-            quad.x = pen + g.x_off * cap_px;
-            quad.y = y + g.y_off * cap_px;
+            quad.x = std::round(pen + g.x_off * cap_px);
+            quad.y = std::round(base_y + g.y_off * cap_px);
             quad.width = g.w * cap_px;
             quad.height = g.h * cap_px;
             quad.u0 = g.u0;
@@ -108,8 +109,8 @@ void Hud::RoundedPanel(float x, float y, float width, float height, float radius
     if (height > r * 2.0f) {
         Rect(x, y + r, width, height - r * 2.0f, colour);
     }
-    // Smooth horizontal corner strips (6 steps per corner balances roundness & quad count).
-    const int steps = std::clamp(static_cast<int>(std::ceil(r * 0.45f)), 3, 8);
+    // High-resolution 1px-per-row corner strips so curved edges look razor-smooth on 1080p/4K TVs.
+    const int steps = std::clamp(static_cast<int>(std::ceil(r)), 4, 32);
     const float step_h = r / static_cast<float>(steps);
     for (int i = 0; i < steps; ++i) {
         const float y_mid = (static_cast<float>(i) + 0.5f) * step_h;
@@ -119,10 +120,10 @@ void Hud::RoundedPanel(float x, float y, float width, float height, float radius
         const float strip_w = width - inset * 2.0f;
         if (strip_w <= 0.0f) continue;
         // Top strip
-        Rect(x + inset, y + static_cast<float>(i) * step_h, strip_w, step_h + 0.35f, colour);
+        Rect(x + inset, y + static_cast<float>(i) * step_h, strip_w, step_h + 0.25f, colour);
         // Bottom strip
-        Rect(x + inset, y + height - static_cast<float>(i + 1) * step_h - 0.35f, strip_w,
-             step_h + 0.35f, colour);
+        Rect(x + inset, y + height - static_cast<float>(i + 1) * step_h - 0.25f, strip_w,
+             step_h + 0.25f, colour);
     }
 }
 
@@ -208,18 +209,17 @@ void Hud::Hairline(float x, float y, float width, HudColor colour) {
 
 void Hud::ChevronRight(float x, float y, float size, HudColor colour) {
     if (size <= 2.0f) return;
-    const float stroke = std::max(1.5f, size * 0.18f);
-    const int steps = 4;
+    const float stroke = std::max(1.5f, size * 0.16f);
     const float half = size * 0.5f;
-    for (int i = 0; i < steps; ++i) {
+    const int steps = std::clamp(static_cast<int>(std::ceil(half)), 5, 16);
+    for (int i = 0; i <= steps; ++i) {
         const float frac = static_cast<float>(i) / static_cast<float>(steps);
         const float dx = frac * half;
-        const float dy_top = frac * half;
-        const float dy_bot = size - stroke - frac * half;
+        const float dy_top = frac * (half - stroke * 0.5f);
+        const float dy_bot = size - stroke - dy_top;
         Rect(x + dx, y + dy_top, stroke, stroke, colour);
         Rect(x + dx, y + dy_bot, stroke, stroke, colour);
     }
-    Rect(x + half, y + half - stroke * 0.5f, stroke, stroke, colour);
 }
 
 }  // namespace bbx::platform

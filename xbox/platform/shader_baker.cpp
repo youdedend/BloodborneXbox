@@ -294,15 +294,11 @@ public:
                 error = "unsupported console shader stage";
                 return false;
         }
+        // Cap console DXC optimization at -O1 (falling back to -O0 for large/branchy
+        // shaders). DXC v1.9 -O3 triggers multi-minute hangs / deadlocks in LLVM
+        // SROA/GVN passes on complex Bloodborne GXFlver_* vertex shaders on Xbox.
         const std::uint32_t opt_level = bbx::d3d12::ChooseDxcOptimizationLevel(source);
-        const wchar_t* opt_flag = L"-O3";
-        if (opt_level == 0u) {
-            opt_flag = L"-O0";
-        } else if (opt_level == 1u) {
-            opt_flag = L"-O1";
-        } else if (opt_level == 2u) {
-            opt_flag = L"-O2";
-        }
+        const wchar_t* opt_flag = (opt_level == 0u) ? L"-O0" : L"-O1";
         const dxc_com::WChar* args[] = {L"-T", profile, L"-E", L"main", L"-HV", L"2021", opt_flag};
         ComRef<dxc_com::Compiler3> compiler;
         if (dxc_create_(dxc_com::kClsidCompiler, dxc_com::kIidCompiler3, compiler.out()) != 0 ||
@@ -996,8 +992,12 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     }
     const std::string dxc_version = compiler.version();
     const CacheStamp bake_stamp = MakeConsoleBakeStamp(dxc_version);
-    const std::uint32_t workers = bbx::d3d12::ChooseBakeWorkerCount(
+    // Cap console DXC workers to 2: dxcompiler.dll v1.9 has internal LLVM
+    // PassRegistry/ManagedStatic contention that can deadlock under 4 threads
+    // on Xbox Series S, while 2 workers at -O1 stay fast and rock-solid.
+    const std::uint32_t raw_workers = bbx::d3d12::ChooseBakeWorkerCount(
         std::thread::hardware_concurrency(), req.max_workers, recovered_crash);
+    const std::uint32_t workers = std::min<std::uint32_t>(raw_workers, 2u);
     snap.workers = workers;
     LogMessage(Level::kInfo,
                "shader_baker: loaded packaged dxil.dll + dxcompiler.dll (v%s, %u worker%s%s)",
