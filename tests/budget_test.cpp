@@ -112,3 +112,74 @@ TEST(ScaledLimitKeepsThePlanAdditive) {
     }
     CHECK_EQ(total, 4ull << 30);
 }
+
+TEST(BudgetAccountRelaunchReturnsSlabCharges) {
+    Budget budget;
+    // An unrelated guest allocation must survive every launch and teardown.
+    CHECK(budget.Allocate(Owner::kGuest, 64ull << 20).ok);
+    BudgetAccount slabs;
+    for (unsigned launch = 0; launch < 20; ++launch) {
+        slabs.Bind(budget, Owner::kGuest);
+        for (unsigned slab = 0; slab < 7; ++slab) CHECK(slabs.Acquire(256ull << 20));
+        CHECK_EQ(slabs.bytes(), 1792ull << 20);
+        CHECK(!slabs.Acquire(256ull << 20));
+        CHECK_EQ(budget.used_by(Owner::kGuest), 1856ull << 20);
+        slabs.Reset();
+        slabs.Reset();  // Destroy, followed by destructor, must be idempotent.
+        CHECK_EQ(budget.used_by(Owner::kGuest), 64ull << 20);
+    }
+}
+
+TEST(BudgetAccountFailedResourceCreationRollsBackOnlyItsOwnCharge) {
+    Budget budget;
+    BudgetAccount first(budget, Owner::kGuest);
+    BudgetAccount second(budget, Owner::kGuest);
+    CHECK(first.Acquire(256ull << 20));
+    CHECK(second.Acquire(256ull << 20));
+    second.Release(256ull << 20);  // CreateCommittedResource failed.
+    CHECK_EQ(second.bytes(), 0ull);
+    CHECK_EQ(budget.used_by(Owner::kGuest), 256ull << 20);
+    second.Release(~0ull);  // Never release the first subsystem's balance.
+    CHECK_EQ(budget.used_by(Owner::kGuest), 256ull << 20);
+    first.Reset();
+    CHECK_EQ(budget.used(), 0ull);
+}
+
+TEST(BudgetAccountScopeExitAndRebindReleaseReservations) {
+    Budget first;
+    Budget second;
+    {
+        BudgetAccount account(first, Owner::kGuest);
+        CHECK(account.Acquire(512ull << 20));
+        account.Bind(second, Owner::kHeaps);
+        CHECK_EQ(first.used(), 0ull);
+        CHECK(account.Acquire(32ull << 20));
+        CHECK_EQ(second.used_by(Owner::kHeaps), 32ull << 20);
+    }
+    CHECK_EQ(second.used(), 0ull);
+    BudgetAccount unbound;
+    CHECK(!unbound.Acquire(1));
+    unbound.Release(1);
+    CHECK_EQ(unbound.bytes(), 0ull);
+}
+
+TEST(BudgetAccountStagingPeakCannotBorrowOrLeak) {
+    Budget budget;
+    CHECK(budget.Allocate(Owner::kHeaps, 740ull << 20).ok);
+    BudgetAccount staging(budget, Owner::kHeaps);
+    CHECK(staging.Acquire(8ull << 20));  // persistently mapped upload ring
+    CHECK(staging.Acquire(2ull << 20));  // readback
+    CHECK(staging.Acquire(256ull << 10));  // same-slab copy scratch
+    const auto persistent = staging.bytes();
+    {
+        BudgetAccount boot(budget, Owner::kHeaps);
+        CHECK(boot.Acquire(2ull << 20));
+        CHECK_EQ(budget.used_by(Owner::kHeaps), (740ull << 20) + persistent + (2ull << 20));
+        CHECK(!boot.Acquire(32ull << 20));
+        CHECK_EQ(boot.bytes(), 2ull << 20);
+    }
+    CHECK_EQ(budget.used_by(Owner::kHeaps), (740ull << 20) + persistent);
+    staging.Reset();
+    CHECK_EQ(budget.used_by(Owner::kHeaps), 740ull << 20);
+    CHECK_EQ(budget.used_by(Owner::kGuest), 0ull);
+}

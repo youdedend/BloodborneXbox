@@ -1,5 +1,12 @@
 # Living in 5,120 MiB
 
+> **Implementation audit (2026-12-06):** the table below is a planning contract,
+> not a measured BloodborneXbox working set. Not every allocation in the whole
+> process is represented by `Budget`, and a passing model test does not prove
+> compliance with `AppMemoryUsageLimit`. Historical prior-art measurements below
+> are not measurements of this build. See §10 for the current GPU slab path.
+
+
 Xbox Game mode gives the process `AppMemoryUsageLimit` = 5,120 MiB. Everything shares it: the
 game's guest memory, the GPU copies D3D12 needs, the D3D12 heaps, the shader caches and the
 compiler's arena. Going over is not a warning: the process is terminated, usually with a log that
@@ -172,3 +179,37 @@ console with no debugger has no second chance to find out which invariant broke.
 * `BB_D3D12_STATS=1`: heap use per owner, PSO count, descriptor occupancy, submission latency.
 * `presents=0` acceptance: ≤ 1,100 MiB. Yharnam: ≤ 3,500 MiB. Both are in
   `docs/validation.md`; a run that exceeds either is a failure even if the frame rate is fine.
+
+
+## 10. Current guest GPU slab accounting (2026-12-06)
+
+`src/host/d3d12/bbx_guest_mem.cpp` still creates a full 256 MiB committed
+DEFAULT buffer on the first touch of each data slab. There is no compact
+placed-resource allocator or fence-aware slab eviction yet. Underutilized
+slabs can therefore exhaust the budget long before their useful bytes do.
+Changing committed resources to equally large placed resources would not fix
+that. Reserved buffers and buffer `UpdateTileMappings` are forbidden because
+of the observed Xbox driver assertion; their dormant implementation is removed.
+
+`CreateAccountedBuffer` queries `GetResourceAllocationInfo` and reserves the
+reported allocation size before each GuestMemory buffer creation. Slabs keep
+the existing `kGuest` owner. Page table, guard, temporary boot upload, 8 MiB
+upload ring, readback and 256 KiB copy scratch are charged to `kHeaps`.
+Failed creation/map rolls back its reservation. `BytesCommitted()` includes
+persistent staging as well as slabs, rather than omitting the staging costs.
+Temporary boot staging is separately reserved for its lifetime.
+
+Each `BudgetAccount` owns only its subsystem's charges. After the existing
+GPU-drain/teardown sequence, `GuestMemory::Destroy` returns those charges,
+including on repeated destruction; it does not free another subsystem's use
+of `kGuest` or `kHeaps`. This fixes a software accounting leak on recreate,
+not the physical 256 MiB allocation granularity. Budget-account tests exercise
+relaunch, rollback, owner isolation, destructor cleanup and staging peaks.
+Actual D3D12 allocation/fence behavior still requires a physical console run.
+
+A safe compact pool must preserve CPU/GPU alias identity and data across
+remapping, defer descriptor/page-table replacement until prior readers retire,
+and charge old + new backing during migration. Upstream's pinned
+`src/host/gpu.cpp:826–865` documents retirement and deferred page-table publication
+for its Vulkan host-pointer imports; it cannot simply be copied into UWP.
+Do not discard cold GPU-written slabs unless their contents are recoverable.

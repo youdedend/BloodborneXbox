@@ -461,3 +461,59 @@ TEST(GuestMem_ARangeThatRunsPastTheSlabIsRefused) {
     CHECK(table.ContiguousSlab(kWindowBase, 16, &slab, &offset));  // fits
     CHECK(!table.ContiguousSlab(kWindowBase, kPageBytes + 16, &slab, &offset));
 }
+
+TEST(GuestMem_MapRefusesWrappedSlabOffsetsWithoutChangingTable) {
+    GuestPageTable table;
+    const auto before = table.Bytes();
+    CHECK(!table.MapRange(0, 2 * kPageBytes, 1, 0xffffffffffff0000ull));
+    CHECK(!table.MapRange(0, kPageBytes, 1, kGuestSlabBytes));
+    CHECK(!table.MapLinear(0, 2 * kPageBytes, ~0ull));
+    CHECK(!table.MapLinear(0, kPageBytes, kGuestAddressableBytes / kPageBytes));
+    CHECK(table.Bytes() == before);
+    CHECK_EQ(table.MappedBytes(), 0ull);
+}
+
+TEST(GuestMem_OutOfCoverageAddressesNeverAliasLastRegion) {
+    GuestPageTable table;
+    const std::uint64_t last_region = kGuestTableVaBytes - kL1RegionBytes;
+    CHECK(table.MapRange(last_region, kPageBytes, 1, 0));
+    CHECK(table.SlotAt(kGuestTableVaBytes).guard());
+    CHECK(table.SlotAt(kGuestTableVaBytes + last_region).guard());
+    const auto before = table.Bytes();
+    CHECK(!table.MapRange(kGuestTableVaBytes, kPageBytes, 2, 0));
+    CHECK(!table.MapLinear(kGuestTableVaBytes, kPageBytes, 0));
+    CHECK(!table.MapAlias(kGuestTableVaBytes, last_region, kPageBytes));
+    CHECK(!table.MapAlias(0, kGuestTableVaBytes, kPageBytes));
+    CHECK(table.Bytes() == before);
+}
+
+TEST(GuestMem_WrappedVirtualRangesAreRejectedAtomically) {
+    GuestPageTable table;
+    const auto before = table.Bytes();
+    CHECK(!table.MapRange(0xffffffffffff0000ull, 2 * kPageBytes, 1, 0));
+    CHECK(!table.MapLinear(0xffffffffffff0000ull, 2 * kPageBytes, 0));
+    CHECK(!table.MapAlias(0, 0xffffffffffff0000ull, 2 * kPageBytes));
+    CHECK(!table.MapAlias(0xffffffffffff0000ull, 0, 2 * kPageBytes));
+    CHECK(table.Bytes() == before);
+    std::vector<GuestRun> runs{{1, 0, 4}};
+    CHECK(!SlabRuns(table, 0xfffffffffffffffcul, 8, &runs));
+    CHECK(runs.empty());
+    CHECK(!SlabRuns(table, 0, 4, nullptr));
+}
+
+TEST(GuestMem_LastCoveredPageStillMapsAndMirrors) {
+    GuestPageTable table;
+    const std::uint64_t last_page = kGuestTableVaBytes - kPageBytes;
+    CHECK(table.MapRange(last_page, kPageBytes, kGuestSlabCount - 1, kGuestSlabBytes - kPageBytes));
+    CHECK(table.MapAlias(0, last_page, kPageBytes));
+    CHECK(table.SlotAt(0) == table.SlotAt(last_page));
+    CHECK(ShaderWalk(table.Bytes(), last_page) == table.SlotAt(last_page));
+    std::vector<GuestRun> runs;
+    CHECK(SlabRuns(table, last_page, kPageBytes, &runs));
+    CHECK_EQ(runs.size(), 1u);
+    CHECK(!SlabRuns(table, last_page, kPageBytes + 1, &runs));
+    std::uint32_t slab = 0;
+    std::uint64_t offset = 0;
+    CHECK(table.ContiguousSlab(last_page, kPageBytes, &slab, &offset));
+    CHECK(!table.ContiguousSlab(last_page, kPageBytes + 1, &slab, &offset));
+}

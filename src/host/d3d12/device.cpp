@@ -434,30 +434,6 @@ std::uint64_t Device::Signal() {
     return value;
 }
 
-bool Device::UpdateTileMappings(ID3D12Resource* resource, UINT start_tile, UINT tile_count,
-                                ID3D12Heap* heap, UINT heap_tile_offset) {
-    std::lock_guard<std::mutex> lk(signal_mutex_);
-    if (graphics_ == nullptr || resource == nullptr || heap == nullptr || tile_count == 0 ||
-        device_lost_.load(std::memory_order_acquire)) {
-        return false;
-    }
-    D3D12_TILED_RESOURCE_COORDINATE coord{};
-    coord.X = start_tile;
-    coord.Y = 0;
-    coord.Z = 0;
-    coord.Subresource = 0;
-    D3D12_TILE_REGION_SIZE region{};
-    region.NumTiles = tile_count;
-    region.UseBox = TRUE;
-    region.Width = tile_count;
-    region.Height = 1;
-    region.Depth = 1;
-    const D3D12_TILE_RANGE_FLAGS range_flag = D3D12_TILE_RANGE_FLAG_NONE;
-    graphics_->UpdateTileMappings(resource, 1, &coord, &region, heap, 1, &range_flag,
-                                  &heap_tile_offset, &tile_count, D3D12_TILE_MAPPING_FLAG_NONE);
-    return true;
-}
-
 bool Device::WaitFor(std::uint64_t value, std::uint32_t timeout_ms) {
     if (fence_ == nullptr) { return true; }
     if (device_lost_.load(std::memory_order_acquire)) { return false; }

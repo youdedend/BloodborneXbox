@@ -290,6 +290,12 @@ if ! grep -q "XboxSeriesCaps()" src/host/d3d12/device.cpp; then
   fail "device.cpp must validate against bbx_caps::XboxSeriesCaps()"
 fi
 
+# A source-level gate is needed for driver-crashing D3D12 COM methods: they do
+# not appear as forbidden Win32 imports, so check-imports.ps1 cannot catch them.
+if ! python3 tools/check_console_memory.py --self-test; then
+  fail "a driver-crashing reserved-buffer or PSO blob API was reintroduced"
+fi
+
 # --- 6. the console's shader and pipeline rules ------------------------------
 if grep -rn "enable-16bit-types\|enable_16bit_types *= *true" --include=*.cpp --include=*.h --include=*.cmake src/ xbox/ 2>/dev/null | grep -v "bbx_caps.h" | grep -v "^.*//" >/dev/null; then
   fail "16-bit shader types are enabled somewhere (console has no native 16-bit ALU)"

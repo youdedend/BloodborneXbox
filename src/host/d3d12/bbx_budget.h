@@ -124,4 +124,30 @@ private:
     std::uint64_t paged_in_ = 0;
 };
 
+// A subsystem's share of one owner, not the owner's entire balance. Reserve
+// before creating a resource, roll back on failure, and Reset only after its GPU
+// resources have been retired. This prevents launch/relaunch from leaking budget
+// and prevents one subsystem's teardown from freeing another's reservations.
+// The Budget must outlive the account; like Budget this is externally serialized.
+class BudgetAccount {
+public:
+    BudgetAccount() = default;
+    BudgetAccount(Budget& budget, Owner owner) : budget_(&budget), owner_(owner) {}
+    ~BudgetAccount() { Reset(); }
+    BudgetAccount(const BudgetAccount&) = delete;
+    BudgetAccount& operator=(const BudgetAccount&) = delete;
+
+    // Rebinding is only valid after the previous resources have been released.
+    void Bind(Budget& budget, Owner owner) { Reset(); budget_ = &budget; owner_ = owner; }
+    [[nodiscard]] bool Acquire(std::uint64_t bytes);
+    void Release(std::uint64_t bytes);
+    void Reset();
+    [[nodiscard]] std::uint64_t bytes() const { return bytes_; }
+
+private:
+    Budget* budget_ = nullptr;
+    Owner owner_ = Owner::kReserve;
+    std::uint64_t bytes_ = 0;
+};
+
 }  // namespace bbx::d3d12

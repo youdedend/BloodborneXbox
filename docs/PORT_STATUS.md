@@ -6,6 +6,59 @@ console versus only on the build machine.
 
 Last updated with the Xbox hardware rules folded in (`docs/ARCHITECTURE_XBOX_D3D12.md`).
 
+## 2026-12-06 stability audit
+
+**Priorities 1 and 2 are not complete. Priority 3 remains deferred.** Historical
+milestone claims below describe their original build evidence, not console
+acceptance of the current branch. The baseline `ci` run 46379281724 was green
+on main; the changes in this audit require a new branch CI run.
+
+Implemented in this slice:
+
+* Removed dormant reserved-buffer tile commitment and its `Device` wrapper.
+  The committed slab path remains; no buffer tile mappings are supported.
+* Added per-instance `BudgetAccount` ownership so guest GPU slab charges are
+  returned on teardown/recreate without freeing another subsystem's balance.
+  GuestMemory now charges the device-reported allocation footprint for its
+  page table, guard, boot staging, upload/readback and copy scratch as well.
+* Rejected overflowing virtual/physical/page-index mappings and addresses
+  outside page-table coverage before mutation. Added boundary and no-mutation
+  regression tests, including the last representable page.
+* Added a self-tested source gate against reserved-resource/tile-mapping and
+  PSO cached-blob APIs, which the Win32 import audit alone cannot detect.
+* Replaced obsolete desktop-oriented backend/shader guidance (FL12_0,
+  SM6.6, enhanced barriers, -O3 console compilation and an assumed universal
+  fallback) with the actual console implementation and its remaining gates.
+
+Upstream review used GitHub's actual pinned source and recent commit history:
+`droogie/bbhost` at `a317321c7fea9f34cb002a4796d492f461ff52dd`,
+`src/core/memory.cpp:19–40` (desktop allocation, not an AppContainer replacement),
+`src/host/gpu.cpp:210–227` (on-demand host imports) and `:826–865`
+(retirement/deferred table publication). The latest upstream commit checked,
+`daea6d09479b`, changes NP signaling/Matching2 identity and session code; it is
+not a GX/lifter/slab fix and was not blindly merged. Recent GCN/render history
+was checked as well; the pin already contains those reviewed rendering fixes.
+
+Local baseline: **366 host cases, zero failures**. After this slice:
+**374 host cases, zero failures**, all **20 Windows-only translation units**
+syntax-checked, and the console API guard's **4 self-tests** pass through
+`tools/local_precheck.sh`. The sandbox has no Windows SDK or DXC installed;
+the pinned DXC release download redirects to a host blocked by sandbox egress.
+Signed shader compilation and actual UWP/import/map/package checks are delegated
+to the branch CI, not claimed from the local syntax check.
+No physical Xbox is attached to this environment. No fresh crash log, memory
+trace or capture was supplied for this revision. Compilation cannot establish
+boot completion, Yharnam playability, GX/YEBIS parity, audio stability, or safe
+operation under the 5,120 MiB hardware ceiling on either console.
+
+Open Priority 1 work includes the **compact, fence-safe replacement for full
+256 MiB guest GPU slabs** and whole-process memory telemetry/acceptance. This
+slice fixes accounting and input-validation defects; it does not claim those
+slabs have been compacted, paged or safely evicted. Required hardware evidence:
+Series S and Series X cold boot and Central Yharnam/travel logs, AppMemoryUsage
+and limit, slab/budget counters, frame times, and any `ui_phase`/`gpu_mutex`
+watchdog or device-removal report (symbolicated against the matching build).
+
 ## Milestones
 
 | Phase | Work | State |

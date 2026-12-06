@@ -3,6 +3,7 @@
 
 #include "host/d3d12/bbx_common.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 
@@ -216,6 +217,23 @@ const std::vector<OwnerBudget>& Budget::Plan() {
         return out;
     }();
     return plan;
+}
+
+bool BudgetAccount::Acquire(std::uint64_t bytes) {
+    if (!budget_ || !budget_->Allocate(owner_, bytes).ok) return false;
+    bytes_ += bytes;  // Allocate enforces the owner's cap, so this cannot wrap.
+    return true;
+}
+
+void BudgetAccount::Release(std::uint64_t bytes) {
+    const std::uint64_t freed = std::min(bytes, bytes_);
+    if (budget_) budget_->Free(owner_, freed);
+    bytes_ -= freed;
+}
+
+void BudgetAccount::Reset() {
+    Release(bytes_);
+    budget_ = nullptr;
 }
 
 }  // namespace bbx::d3d12
