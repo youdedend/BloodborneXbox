@@ -12,6 +12,10 @@ See `PORT_STATUS.md` for verification and remaining work.
 * One direct queue carries graphics, compute and copies. `ExecuteAndSignal` serializes
   submission and signaling; `WaitFor` uses bounded waits and dedicated waiter events.
   `Device::kFrameCount` is three. There is no separate high-priority compute queue.
+* `bbx_fence.h` rejects device-removal sentinel values and requires actual
+  completion after a successful wait. Compute/graphics ring wraps and target
+  descriptor reuse propagate retirement failures instead of overwriting live
+  data. A wait timeout is not successful resource retirement.
 * `swapchain.cpp` uses `CreateSwapChainForCoreWindow`, flip-discard, and the inverse
   `SetMatrixTransform` for the CoreWindow scaling. CoreWindow size is not proof of
   the HDMI output mode; `xbox/platform/display.cpp` handles the display policy.

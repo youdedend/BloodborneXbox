@@ -11,7 +11,7 @@ Last updated with the Xbox hardware rules folded in (`docs/ARCHITECTURE_XBOX_D3D
 **Priorities 1 and 2 are not complete. Priority 3 remains deferred.** Historical
 milestone claims below describe their original build evidence, not console
 acceptance of the current branch. The baseline `ci` run 46379281724 was green
-on main; the changes in this audit require a new branch CI run.
+on main. Branch CI evidence for this audit is recorded below.
 
 Implemented in this slice:
 
@@ -26,6 +26,14 @@ Implemented in this slice:
   regression tests, including the last representable page.
 * Added a self-tested source gate against reserved-resource/tile-mapping and
   PSO cached-blob APIs, which the Win32 import audit alone cannot detect.
+* Hardened ring/descriptor/target retirement: compute and graphics propagate
+  failed waits before reusing params, indirect arguments, index staging/upload,
+  SRV snapshots or RTV/DSV slots. The D3D12 fence's device-removal sentinel is
+  not treated as successful retirement. `bbx_fence.h` supplies the shared policy;
+  six deterministic tests cover wait failure, false success and device removal.
+  Device waits verify the completed value after the event and fail closed if a
+  wait event cannot be allocated. This is not a proof that every replay/untile
+  race or teardown/device-loss lifetime is fixed.
 * Replaced obsolete desktop-oriented backend/shader guidance (FL12_0,
   SM6.6, enhanced barriers, -O3 console compilation and an assumed universal
   fallback) with the actual console implementation and its remaining gates.
@@ -40,12 +48,18 @@ not a GX/lifter/slab fix and was not blindly merged. Recent GCN/render history
 was checked as well; the pin already contains those reviewed rendering fixes.
 
 Local baseline: **366 host cases, zero failures**. After this slice:
-**374 host cases, zero failures**, all **20 Windows-only translation units**
+**380 host cases, zero failures**, all **20 Windows-only translation units**
 syntax-checked, and the console API guard's **4 self-tests** pass through
 `tools/local_precheck.sh`. The sandbox has no Windows SDK or DXC installed;
 the pinned DXC release download redirects to a host blocked by sandbox egress.
 Signed shader compilation and actual UWP/import/map/package checks are delegated
 to the branch CI, not claimed from the local syntax check.
+The first memory/accounting slice (`1e40c44`) passed both jobs of
+[branch CI 47617265530](https://github.com/youdedend/BloodborneXbox/actions/runs/47617265530):
+374 host cases, signed shader self-test, Windows/UWP build, guest-link/map checks
+and packaging/import gate. Fence-retirement changes require the subsequent run.
+The existing audit emits notices for CRT and payload DLL desktop imports; this
+slice did not weaken that audit or claim those DLLs are hardware-validated.
 No physical Xbox is attached to this environment. No fresh crash log, memory
 trace or capture was supplied for this revision. Compilation cannot establish
 boot completion, Yharnam playability, GX/YEBIS parity, audio stability, or safe

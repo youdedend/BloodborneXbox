@@ -371,7 +371,7 @@ void GuestMemory::Destroy() {
         upload_mapped_ = nullptr;
     }
     slabs_.clear();
-    // Slab resources are gone and the queue was drained above. Release only
+    // Slab resources are gone after the queue-drain attempt above. Release only
     // this instance's charges, including a partially initialized lifetime.
     slab_budget_.Reset();
     free_allocators_.clear();

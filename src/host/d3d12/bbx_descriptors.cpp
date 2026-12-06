@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "host/d3d12/bbx_descriptors.h"
+#include "host/d3d12/bbx_fence.h"
 
 #include <algorithm>
 
@@ -71,7 +72,7 @@ void DescriptorRing::Release(DescriptorSlice slice, std::uint64_t fence_value) {
 }
 
 std::uint32_t DescriptorRing::Collect(std::uint64_t fence_value) {
-    if (pending_.empty()) return 0;
+    if (pending_.empty() || fence_value == kFenceDeviceRemoved) return 0;
     std::uint32_t collected = 0;
     std::size_t write = 0;
     for (std::size_t read = 0; read < pending_.size(); ++read) {

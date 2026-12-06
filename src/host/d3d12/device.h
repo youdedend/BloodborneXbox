@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "src/host/d3d12/bbx_budget.h"
+#include "src/host/d3d12/bbx_fence.h"
 #include "src/host/d3d12/bbx_d3d12.h"
 
 namespace bbx::d3d12 {
@@ -106,7 +107,9 @@ public:
     // Fences: the graphics fence's value after the frame's last submission.
     [[nodiscard]] ID3D12Fence* GraphicsFence() const { return fence_.Get(); }
     [[nodiscard]] std::uint64_t SubmittedValue() const { return submitted_.load(std::memory_order_acquire); }
-    [[nodiscard]] std::uint64_t CompletedValue() const { return fence_ ? fence_->GetCompletedValue() : 0; }
+    [[nodiscard]] std::uint64_t CompletedValue() const {
+        return fence_ ? FenceForReclamation(fence_->GetCompletedValue()) : 0;
+    }
     // Atomically submits command lists on GraphicsQueue() and signals the fence
     // under signal_mutex_ so concurrent guest and UI submissions never race on
     // ID3D12CommandQueue (which is not free-threaded in Direct3D 12).

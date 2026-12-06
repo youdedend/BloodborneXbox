@@ -437,7 +437,12 @@ std::uint64_t Device::Signal() {
 bool Device::WaitFor(std::uint64_t value, std::uint32_t timeout_ms) {
     if (fence_ == nullptr) { return true; }
     if (device_lost_.load(std::memory_order_acquire)) { return false; }
-    if (fence_->GetCompletedValue() >= value) { return true; }
+    const auto completed = fence_->GetCompletedValue();
+    if (completed == kFenceDeviceRemoved) {
+        NoteDeviceLost(DXGI_ERROR_DEVICE_REMOVED);
+        return false;
+    }
+    if (FenceReached(completed, value)) { return true; }
     if (timeout_ms == 0) { return false; }
 
     // Acquire a dedicated auto-reset event from the pool so concurrent waiters
@@ -452,7 +457,11 @@ bool Device::WaitFor(std::uint64_t value, std::uint32_t timeout_ms) {
     }
     if (ev == nullptr) {
         ev = CreateEventExW(nullptr, nullptr, 0, 0x1F0003);
-        if (ev == nullptr) { return false; }
+        if (ev == nullptr) {
+            Log("cannot create fence wait event (win32 %lu)", static_cast<unsigned long>(GetLastError()));
+            NoteDeviceLost(E_OUTOFMEMORY);
+            return false;
+        }
     }
 
     // SetEventOnCompletion + a bounded wait: an unbounded wait on a hung GPU is how
@@ -475,6 +484,14 @@ bool Device::WaitFor(std::uint64_t value, std::uint32_t timeout_ms) {
             // thread keeps piling work onto a wedged SraKmd_arden queue.
             NoteDeviceLost(static_cast<HRESULT>(0x887A0006L));  // DXGI_ERROR_DEVICE_HUNG
         }
+        return false;
+    }
+    const auto after_wait = fence_->GetCompletedValue();
+    if (!FenceReached(after_wait, value)) {
+        CloseHandle(ev);
+        Log("fence %llu event signaled without retirement (completed %llu)",
+            static_cast<unsigned long long>(value), static_cast<unsigned long long>(after_wait));
+        NoteDeviceLost(after_wait == kFenceDeviceRemoved ? DXGI_ERROR_DEVICE_REMOVED : E_FAIL);
         return false;
     }
     {

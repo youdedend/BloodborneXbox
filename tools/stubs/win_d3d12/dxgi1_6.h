@@ -5,6 +5,8 @@
 
 #include <windows.h>
 
+inline constexpr HRESULT DXGI_ERROR_DEVICE_REMOVED = static_cast<HRESULT>(0x887A0005u);
+
 struct DXGI_SAMPLE_DESC {
     UINT Count;
     UINT Quality;

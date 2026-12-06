@@ -445,6 +445,7 @@ struct GuestCompute::Impl {
     }
 
     bool BeginBatch() {
+        if (device->DeviceLost()) return false;
         if (batch_open) return true;
         if (!AcquireCommandList(&active_cmd)) return false;
         batch_open = true;
@@ -532,36 +533,35 @@ struct GuestCompute::Impl {
         }
     }
 
-    std::uint32_t ReserveParamSlot() {
+    bool ReserveParamSlot(std::uint32_t* out_slot) {
+        if (device->DeviceLost()) return false;
         if (param_slot_in_slice >= kParamSlotsPerSlice) {
             const std::uint32_t next = (param_slice + 1) % kParamSlices;
             if ((param_slices_pending_mask & (1u << next)) != 0) {
                 FlushBatch();
             }
             const std::uint64_t wait_fence = param_slice_fence[next];
-            if (wait_fence > device->CompletedValue()) {
-                (void)device->WaitFor(wait_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             param_slice = next;
             param_slot_in_slice = 0;
         }
         const std::uint32_t slot = param_slice * kParamSlotsPerSlice + param_slot_in_slice++;
         param_slices_pending_mask |= (1u << param_slice);
-        return slot;
+        *out_slot = slot;
+        return true;
     }
 
-    std::uint64_t ReserveIndirectOffset() {
+    bool ReserveIndirectOffset(std::uint64_t* out_offset) {
+        if (device->DeviceLost()) return false;
         if (indirect_slice_cursor + 16ull > kIndirectSliceBytes) {
             const std::uint32_t next = (indirect_slice + 1) % kIndirectSlices;
             if ((indirect_slices_pending_mask & (1u << next)) != 0) {
                 FlushBatch();
             }
             const std::uint64_t wait_fence = indirect_slice_fence[next];
-            if (wait_fence > device->CompletedValue()) {
-                (void)device->WaitFor(wait_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             indirect_slice = next;
             indirect_slice_cursor = 0;
         }
@@ -569,12 +569,13 @@ struct GuestCompute::Impl {
             static_cast<std::uint64_t>(indirect_slice) * kIndirectSliceBytes + indirect_slice_cursor;
         indirect_slice_cursor += 16ull;
         indirect_slices_pending_mask |= (1u << indirect_slice);
-        return offset;
+        *out_offset = offset;
+        return true;
     }
 
     bool ReserveSrvSlice(std::uint64_t bytes, std::uint64_t* out_offset,
                          GuestCompute::FlushCallback flush_cb, void* flush_user) {
-        if (srv_ring == nullptr || bytes == 0 || bytes > kSrvRingBytes) return false;
+        if (device->DeviceLost() || srv_ring == nullptr || bytes == 0 || bytes > kSrvRingBytes) return false;
         const std::uint64_t aligned = (bytes + 15ull) & ~15ull;
         if (aligned > kSrvRingSliceBytes) {
             // Oversized t# buffer (> 4 MiB): flush open work and wait for the
@@ -585,10 +586,8 @@ struct GuestCompute::Impl {
             for (const std::uint64_t f : srv_slice_fence) {
                 if (f > max_fence) max_fence = f;
             }
-            if (max_fence > device->CompletedValue()) {
-                (void)device->WaitFor(max_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, max_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             *out_offset = 0;
             const std::uint32_t covered =
                 static_cast<std::uint32_t>((aligned + kSrvRingSliceBytes - 1ull) / kSrvRingSliceBytes);
@@ -607,10 +606,8 @@ struct GuestCompute::Impl {
                 if (flush_cb != nullptr) flush_cb(flush_user);
             }
             const std::uint64_t wait_fence = srv_slice_fence[next];
-            if (wait_fence > device->CompletedValue()) {
-                (void)device->WaitFor(wait_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             srv_slice = next;
             srv_slice_cursor = 0;
             ++srv_ring_gen;
@@ -662,6 +659,7 @@ struct GuestCompute::Impl {
     }
 
     d3d12::DescriptorSlice AllocateSpace1Slice() {
+        if (device->DeviceLost()) return {};
         if (descriptor_ring == nullptr || null_template_heap == nullptr) return {};
         descriptor_ring->Collect(device->CompletedValue());
         std::optional<d3d12::DescriptorSlice> slice =
@@ -674,7 +672,7 @@ struct GuestCompute::Impl {
         if (!slice.has_value()) {
             const std::uint64_t oldest = descriptor_ring->OldestPendingFence();
             if (oldest != 0) {
-                (void)device->WaitFor(oldest);
+                if (!d3d12::WaitForRetirement(*device, oldest)) return {};
                 const std::uint64_t done = device->CompletedValue();
                 ReclaimCompleted(done);
                 descriptor_ring->Collect(done);
@@ -682,7 +680,7 @@ struct GuestCompute::Impl {
             }
         }
         if (!slice.has_value()) {
-            (void)device->WaitIdle();
+            if (!device->WaitIdle()) return {};
             const std::uint64_t done = device->CompletedValue();
             ReclaimCompleted(done);
             descriptor_ring->Collect(done);
@@ -1544,11 +1542,18 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
             return false;
         }
         indirect_src_offset = run.offset;
-        indirect_dst_offset = impl.ReserveIndirectOffset();
+        if (!impl.ReserveIndirectOffset(&indirect_dst_offset)) {
+            ++impl.counts.record_failed;
+            return false;
+        }
     }
 
     // StageParams: user_sgpr + gds_base from the 4-slice upload ring.
-    const std::uint32_t slot = impl.ReserveParamSlot();
+    std::uint32_t slot = 0;
+    if (!impl.ReserveParamSlot(&slot)) {
+        ++impl.counts.record_failed;
+        return false;
+    }
     auto* params = static_cast<std::uint8_t*>(impl.params_mapped) +
                    static_cast<std::size_t>(slot) * d3d12::kStageParamsBytes;
     std::memset(params, 0, d3d12::kStageParamsBytes);

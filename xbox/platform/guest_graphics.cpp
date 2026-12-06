@@ -597,6 +597,7 @@ struct GuestGraphics::Impl {
     }
 
     bool BeginBatch() {
+        if (device->DeviceLost()) return false;
         if (batch_open) return true;
         if (!AcquireCommandList(&active_cmd)) return false;
         ResetBatchState();
@@ -670,17 +671,16 @@ struct GuestGraphics::Impl {
         }
     }
 
-    void ReserveParamPair(std::uint32_t* out_vs_slot, std::uint32_t* out_ps_slot) {
+    bool ReserveParamPair(std::uint32_t* out_vs_slot, std::uint32_t* out_ps_slot) {
+        if (device->DeviceLost()) return false;
         if (param_slot_in_slice + 2 > kParamSlotsPerSlice) {
             const std::uint32_t next = (param_slice + 1) % kParamSlices;
             if ((param_slices_pending_mask & (1u << next)) != 0) {
                 FlushBatch();
             }
             const std::uint64_t wait_fence = param_slice_fence[next];
-            if (wait_fence > device->CompletedValue()) {
-                (void)device->WaitFor(wait_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             param_slice = next;
             param_slot_in_slice = 0;
         }
@@ -689,10 +689,11 @@ struct GuestGraphics::Impl {
         param_slices_pending_mask |= (1u << param_slice);
         *out_vs_slot = base;
         *out_ps_slot = base + 1;
+        return true;
     }
 
     bool ReserveIndexStaging(std::uint64_t bytes, std::uint64_t* out_offset) {
-        if (index_staging == nullptr || bytes == 0 || bytes > kIndexStagingBytes) return false;
+        if (device->DeviceLost() || index_staging == nullptr || bytes == 0 || bytes > kIndexStagingBytes) return false;
         const std::uint64_t aligned = (bytes + 15ull) & ~15ull;
         if (aligned > kIndexSliceBytes) {
             FlushBatch();
@@ -700,10 +701,8 @@ struct GuestGraphics::Impl {
             for (const std::uint64_t f : idx_slice_fence) {
                 if (f > max_fence) max_fence = f;
             }
-            if (max_fence > device->CompletedValue()) {
-                (void)device->WaitFor(max_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, max_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             *out_offset = 0;
             const std::uint32_t covered =
                 static_cast<std::uint32_t>((aligned + kIndexSliceBytes - 1ull) / kIndexSliceBytes);
@@ -720,10 +719,8 @@ struct GuestGraphics::Impl {
                 FlushBatch();
             }
             const std::uint64_t wait_fence = idx_slice_fence[next];
-            if (wait_fence > device->CompletedValue()) {
-                (void)device->WaitFor(wait_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             idx_slice = next;
             idx_slice_cursor = 0;
         }
@@ -734,7 +731,7 @@ struct GuestGraphics::Impl {
     }
 
     bool ReserveIndexUpload(std::uint64_t bytes, std::uint64_t* out_offset) {
-        if (index_upload == nullptr || index_upload_mapped == nullptr || bytes == 0 || bytes > kIndexUploadBytes) {
+        if (device->DeviceLost() || index_upload == nullptr || index_upload_mapped == nullptr || bytes == 0 || bytes > kIndexUploadBytes) {
             return false;
         }
         const std::uint64_t aligned = (bytes + 15ull) & ~15ull;
@@ -744,10 +741,8 @@ struct GuestGraphics::Impl {
             for (const std::uint64_t f : idx_up_slice_fence) {
                 if (f > max_fence) max_fence = f;
             }
-            if (max_fence > device->CompletedValue()) {
-                (void)device->WaitFor(max_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, max_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             *out_offset = 0;
             const std::uint32_t covered =
                 static_cast<std::uint32_t>((aligned + kIndexUploadSliceBytes - 1ull) / kIndexUploadSliceBytes);
@@ -764,10 +759,8 @@ struct GuestGraphics::Impl {
                 FlushBatch();
             }
             const std::uint64_t wait_fence = idx_up_slice_fence[next];
-            if (wait_fence > device->CompletedValue()) {
-                (void)device->WaitFor(wait_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             idx_up_slice = next;
             idx_up_slice_cursor = 0;
         }
@@ -777,17 +770,16 @@ struct GuestGraphics::Impl {
         return true;
     }
 
-    std::uint64_t ReserveIndirectOffset(std::uint64_t aligned_bytes) {
+    bool ReserveIndirectOffset(std::uint64_t aligned_bytes, std::uint64_t* out_offset) {
+        if (device->DeviceLost()) return false;
         if (indirect_slice_cursor + aligned_bytes > kIndirectSliceBytes) {
             const std::uint32_t next = (indirect_slice + 1) % kIndirectSlices;
             if ((indirect_slices_pending_mask & (1u << next)) != 0) {
                 FlushBatch();
             }
             const std::uint64_t wait_fence = indirect_slice_fence[next];
-            if (wait_fence > device->CompletedValue()) {
-                (void)device->WaitFor(wait_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             indirect_slice = next;
             indirect_slice_cursor = 0;
         }
@@ -795,7 +787,8 @@ struct GuestGraphics::Impl {
             static_cast<std::uint64_t>(indirect_slice) * kIndirectSliceBytes + indirect_slice_cursor;
         indirect_slice_cursor += aligned_bytes;
         indirect_slices_pending_mask |= (1u << indirect_slice);
-        return offset;
+        *out_offset = offset;
+        return true;
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE VisibleCpu(std::uint32_t index) const {
@@ -826,6 +819,7 @@ struct GuestGraphics::Impl {
     }
 
     d3d12::DescriptorSlice AllocateSpace1Slice() {
+        if (device->DeviceLost()) return {};
         if (descriptor_ring == nullptr || compute == nullptr || compute->NullTemplateCpu().ptr == 0) return {};
         descriptor_ring->Collect(device->CompletedValue());
         std::optional<d3d12::DescriptorSlice> slice =
@@ -838,7 +832,7 @@ struct GuestGraphics::Impl {
         if (!slice.has_value()) {
             const std::uint64_t oldest = descriptor_ring->OldestPendingFence();
             if (oldest != 0) {
-                (void)device->WaitFor(oldest);
+                if (!d3d12::WaitForRetirement(*device, oldest)) return {};
                 const std::uint64_t done = device->CompletedValue();
                 ReclaimCompleted(done);
                 descriptor_ring->Collect(done);
@@ -846,7 +840,7 @@ struct GuestGraphics::Impl {
             }
         }
         if (!slice.has_value()) {
-            (void)device->WaitIdle();
+            if (!device->WaitIdle()) return {};
             const std::uint64_t done = device->CompletedValue();
             ReclaimCompleted(done);
             descriptor_ring->Collect(done);
@@ -1026,9 +1020,7 @@ struct GuestGraphics::Impl {
             }
             if (victim == rtv_pool.end()) return false;
             FlushBatch();
-            if (last_draw_fence != 0 && device->CompletedValue() < last_draw_fence) {
-                (void)device->WaitFor(last_draw_fence);
-            }
+            if (!d3d12::WaitForRetirement(*device, last_draw_fence)) return false;
             const std::uint32_t reused_slot = victim->second.slot;
             retired_targets.push_back({std::move(victim->second.resource), victim->second.bytes,
                                        device->SubmittedValue()});
@@ -1094,9 +1086,7 @@ struct GuestGraphics::Impl {
             }
             if (victim == dsv_pool.end()) return false;
             FlushBatch();
-            if (last_draw_fence != 0 && device->CompletedValue() < last_draw_fence) {
-                (void)device->WaitFor(last_draw_fence);
-            }
+            if (!d3d12::WaitForRetirement(*device, last_draw_fence)) return false;
             const std::uint32_t reused_slot = victim->second.slot;
             retired_targets.push_back({std::move(victim->second.resource), victim->second.bytes,
                                        device->SubmittedValue()});
@@ -1869,12 +1859,18 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
             return false;
         }
         const std::uint64_t aligned = (indirect_bytes + 15ull) & ~15ull;
-        indirect_dst_off = impl.ReserveIndirectOffset(aligned);
+        if (!impl.ReserveIndirectOffset(aligned, &indirect_dst_off)) {
+            ++impl.counts.record_failed;
+            return false;
+        }
     }
 
     // Write VS and PS StageParams into the 4-slice upload ring.
     std::uint32_t vs_slot = 0, ps_slot = 0;
-    impl.ReserveParamPair(&vs_slot, &ps_slot);
+    if (!impl.ReserveParamPair(&vs_slot, &ps_slot)) {
+        ++impl.counts.record_failed;
+        return false;
+    }
     auto* vs_params = static_cast<std::uint8_t*>(impl.params_mapped) +
                       static_cast<std::size_t>(vs_slot) * d3d12::kStageParamsBytes;
     auto* ps_params = static_cast<std::uint8_t*>(impl.params_mapped) +

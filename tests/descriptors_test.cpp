@@ -2,6 +2,7 @@
 #include "harness.h"
 
 #include "host/d3d12/bbx_descriptors.h"
+#include "host/d3d12/bbx_fence.h"
 
 using namespace bbx::d3d12;
 
@@ -117,4 +118,96 @@ TEST(OldestPendingFenceTracksRetiredSlicesInOrder) {
 
     CHECK_EQ(ring.Collect(20), 1u);
     CHECK_EQ(ring.OldestPendingFence(), 0ull);
+}
+
+
+namespace {
+struct TestFenceOwner {
+    std::uint64_t completed = 0;
+    std::uint64_t after_wait = 0;
+    bool lost = false;
+    bool lose_during_wait = false;
+    bool wait_result = true;
+    unsigned waits = 0;
+    bool DeviceLost() const { return lost; }
+    std::uint64_t CompletedValue() const { return completed; }
+    bool WaitFor(std::uint64_t) {
+        ++waits;
+        completed = after_wait;
+        lost = lose_during_wait;
+        return wait_result;
+    }
+};
+}  // namespace
+
+TEST(FenceRetirementAlreadyCompleteDoesNotWait) {
+    TestFenceOwner owner;
+    owner.completed = 10;
+    CHECK(WaitForRetirement(owner, 10));
+    CHECK(WaitForRetirement(owner, 9));
+    CHECK_EQ(owner.waits, 0u);
+}
+
+TEST(FenceRetirementRequiresCompletionAfterSuccessfulWait) {
+    TestFenceOwner owner;
+    owner.after_wait = 9;  // A signaled event alone must not permit reuse.
+    CHECK(!WaitForRetirement(owner, 10));
+    CHECK_EQ(owner.waits, 1u);
+    owner.after_wait = 10;
+    CHECK(WaitForRetirement(owner, 10));
+    CHECK_EQ(owner.waits, 2u);
+}
+
+TEST(FenceRetirementTimeoutDoesNotAuthorizeReuse) {
+    TestFenceOwner owner;
+    owner.completed = 3;
+    owner.after_wait = 3;
+    owner.wait_result = false;
+    CHECK(!WaitForRetirement(owner, 4));
+    CHECK_EQ(owner.completed, 3ull);
+    CHECK_EQ(owner.waits, 1u);
+    // A failed wait is propagated even if the GPU advances at the timeout.
+    owner.after_wait = 4;
+    CHECK(!WaitForRetirement(owner, 4));
+}
+
+TEST(FenceRetirementRejectsDeviceLossBeforeAndDuringWait) {
+    TestFenceOwner owner;
+    owner.lost = true;
+    owner.completed = 10;
+    CHECK(!WaitForRetirement(owner, 10));
+    CHECK_EQ(owner.waits, 0u);
+    owner.lost = false;
+    owner.completed = 0;
+    owner.after_wait = 10;
+    owner.lose_during_wait = true;
+    CHECK(!WaitForRetirement(owner, 10));
+    CHECK_EQ(owner.waits, 1u);
+}
+
+TEST(FenceDeviceRemovedSentinelIsNeverRetirement) {
+    CHECK(!FenceReached(kFenceDeviceRemoved, 0));
+    CHECK(!FenceReached(kFenceDeviceRemoved, 100));
+    CHECK_EQ(FenceForReclamation(kFenceDeviceRemoved), 0ull);
+    CHECK_EQ(FenceForReclamation(100), 100ull);
+    TestFenceOwner owner;
+    owner.completed = kFenceDeviceRemoved;
+    CHECK(!WaitForRetirement(owner, 10));
+    CHECK_EQ(owner.waits, 0u);
+    owner.completed = 0;
+    owner.after_wait = kFenceDeviceRemoved;
+    CHECK(!WaitForRetirement(owner, 10));
+}
+
+TEST(DescriptorRemovalSentinelDoesNotFreePendingSlices) {
+    DescriptorRing ring(8);
+    const auto slice = ring.Allocate(8);
+    CHECK(slice.has_value());
+    ring.Release(*slice, 10);
+    CHECK_EQ(ring.Collect(kFenceDeviceRemoved), 0u);
+    CHECK_EQ(ring.free(), 0u);
+    CHECK(!ring.Allocate(1).has_value());
+    CHECK_EQ(ring.Collect(9), 0u);
+    CHECK_EQ(ring.Collect(10), 1u);
+    CHECK_EQ(ring.free(), 8u);
 }
