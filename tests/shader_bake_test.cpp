@@ -9,6 +9,7 @@
 
 #include "harness.h"
 #include "host/d3d12/bbx_shader_bake.h"
+#include "host/d3d12/bbx_quarantine.h"
 
 namespace {
 
@@ -197,14 +198,14 @@ TEST(shader_bake_checkpoint_roundtrip_and_integrity) {
 }
 
 TEST(shader_bake_adaptive_dxc_optimization_level) {
-    CHECK_EQ(ChooseDxcOptimizationLevel("float4 main() : SV_Target { return 0; }\n"), 3u);
+    CHECK_EQ(ChooseDxcOptimizationLevel("float4 main() : SV_Target { return 0; }\n"), 1u);
 
     std::string medium_hlsl;
     medium_hlsl.reserve(28000);
     for (int i = 0; i < 650; ++i) {
         medium_hlsl += "    v = v * 1.5f + 0.25f;\n";
     }
-    CHECK_EQ(ChooseDxcOptimizationLevel(medium_hlsl), 1u);
+    CHECK_EQ(ChooseDxcOptimizationLevel(medium_hlsl), 0u);
 
     std::string huge_hlsl(50000, 'x');
     CHECK_EQ(ChooseDxcOptimizationLevel(huge_hlsl), 0u);
@@ -214,6 +215,82 @@ TEST(shader_bake_adaptive_dxc_optimization_level) {
         loop_heavy += "for (uint k = 0; k < 4; ++k) { x += k; }\n";
     }
     CHECK_EQ(ChooseDxcOptimizationLevel(loop_heavy), 0u);
+}
+
+TEST(shader_bake_recovery_disables_optional_dxc_optimization) {
+    CHECK_EQ(ChooseDxcOptimizationLevel("float4 main() : SV_Target { return 0; }", true), 0u);
+    CHECK_EQ(ChooseDxcOptimizationLevel(std::string(50000, 'x'), true), 0u);
+}
+
+TEST(shader_bake_complex_names_and_whitespace_use_disabled_optimizer) {
+    CHECK_EQ(ChooseDxcOptimizationLevel("small", false, "GXFlver_X_Cloth_Fwd.vpo"), 0u);
+    CHECK_EQ(ChooseDxcOptimizationLevel("small", false, "GXFlver_X_VELO_SKIN.vpo"), 0u);
+    std::string loops;
+    for (int i = 0; i < 6; ++i) loops += "while\t(x) { x--; }\n";
+    CHECK_EQ(ChooseDxcOptimizationLevel(loops), 0u);
+    std::string branches;
+    for (int i = 0; i < 80; ++i) branches += "[branch] if(x) { x--; }\n";
+    CHECK_EQ(ChooseDxcOptimizationLevel(branches), 0u);
+    CHECK_EQ(ChooseDxcOptimizationLevel("forbidden(x); my_if(x);"), 1u);
+}
+
+TEST(shader_bake_watchdog_never_blames_mutex_waiter) {
+    CHECK(!BakeStageTimedOut("DXC compile", 119));
+    CHECK(BakeStageTimedOut("DXC compile", 120));
+    CHECK(BakeStageTimedOut("DXIL signing", 120));
+    CHECK(!BakeStageTimedOut("waiting for DXC", 600));
+    CHECK(!BakeStageTimedOut("GCN lift", 600));
+}
+
+TEST(shader_bake_checkpoint_policy_does_not_wait_for_active_shader) {
+    CHECK(!BakeCheckpointDue(0, 400, 90, false));
+    CHECK(!BakeCheckpointDue(0, 0, 0, true));
+    CHECK(!BakeCheckpointDue(1, 1, 9, false));
+    CHECK(BakeCheckpointDue(1, 1, 10, false));
+    CHECK(BakeCheckpointDue(100, 100, 0, false));
+    CHECK(BakeCheckpointDue(1, 100, 0, false));
+    CHECK(BakeCheckpointDue(1, 1, 0, true));
+}
+
+TEST(shader_bake_breadcrumb_excludes_innocent_dxc_mutex_waiter) {
+    WorkerInflightSlot owner;
+    owner.active = true;
+    owner.hash = 0x1234;
+    WorkerInflightSlot waiter = owner;
+    waiter.hash = 0x5678;
+    waiter.waiting_for_dxc = true;
+    const std::vector<WorkerInflightSlot> slots{owner, waiter};
+    Quarantine q;
+    const auto recovery = RecoverBakeInflight(true, SerializeMultiWorkerInflight(slots), q);
+    CHECK_EQ(recovery.quarantined.size(), 1u);
+    CHECK(q.Contains(owner.hash));
+    CHECK(!q.Contains(waiter.hash));
+}
+
+TEST(shader_bake_valid_and_malformed_recovery_always_isolate) {
+    Quarantine q;
+    CHECK(!RecoverBakeInflight(false, "", q).isolate);
+    CHECK(RecoverBakeInflight(true, "", q).isolate);
+    CHECK(RecoverBakeInflight(true, "corrupt", q).isolate);
+    Unit unit;
+    unit.hash = 0x1234;
+    const auto legacy = RecoverBakeInflight(true, SerializeInflight(unit, 4, 10), q);
+    CHECK(legacy.isolate);
+    CHECK(q.Contains(unit.hash));
+    CHECK_EQ(ChooseBakeWorkerCount(8, 4, legacy.isolate), 1u);
+    WorkerInflightSlot a;
+    a.active = true;
+    a.hash = 0x5678;
+    WorkerInflightSlot b = a;
+    b.hash = 0x9abc;
+    const std::vector<WorkerInflightSlot> slots{a, b};
+    const auto multi = RecoverBakeInflight(true, SerializeMultiWorkerInflight(slots), q);
+    CHECK(multi.isolate);
+    CHECK_EQ(multi.quarantined.size(), 2u);
+    CHECK(q.Contains(a.hash));
+    CHECK(q.Contains(b.hash));
+    CHECK_EQ(ChooseBakeWorkerCount(8, 4, multi.isolate), 1u);
+    CHECK_EQ(ChooseDxcOptimizationLevel("small", multi.isolate), 0u);
 }
 
 TEST(shader_bake_multi_worker_inflight_roundtrip) {

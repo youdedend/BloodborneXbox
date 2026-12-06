@@ -46,10 +46,47 @@ Loading/working on the Xbox must be distinguished from passing import checks.
 
 Console compilation serializes the DXC/DXIL calls with `dxc_mu_`; GCN analysis
 and compression can still use bounded workers. It uses `-HV 2021` and
-`ChooseDxcOptimizationLevel` to select **-O1 or -O0**, not the old -O3 setting
+`ChooseDxcOptimizationLevel` to select **-O1 or -Od**, not the old -O3 setting
 that hung on complex shaders. Separate compiler instances alone are not a
 substitute for this serialization. Preserve off-UI-thread baking/launching so
 CoreWindow activates without waiting for shader work.
+
+### Stalled console bake recovery
+
+* Cloth/Velo_Skin shader names (case-insensitive), HLSL >=24 KiB, >=600 lines,
+  >=6 loops or >=80 selections use `-Od`; remaining shaders use at most `-O1`.
+  Interrupted-pass recovery uses one translation worker and `-Od` throughout.
+* The HLSL printer already emits `[loop]`; console selections now also carry
+  `[branch]`. Vulkan branch spelling remains unchanged. These are optimization
+  controls, not proof that a mandatory compiler pass cannot stall.
+* DXC/signing remain serialized, with a fresh compiler COM instance per call.
+  Mutex waiters check cancellation every 20 ms and are excluded from durable
+  crash breadcrumbs, so they are not mistaken for the native-call owner.
+* A separate coordinator wakes every 250 ms (also with one worker), publishes
+  current stage/age and saves completed output every 100 processed/signed
+  shaders or 10 seconds when dirty. B requests an immediate coordinator save;
+  it does not join a compiler on the UI thread. File I/O remains off the UI.
+* Every 10 seconds in a stage, logs report worker, stage, bundle/entry, key,
+  GCN word count and HLSL bytes. At 120 seconds in native DXC/signing, the
+  watchdog persists the owner's quarantine, requests pause, saves completed
+  output and shows a restart-required status. Waiting workers are not blamed.
+* **A permanently stuck in-process DXC call cannot safely be aborted.** Do not
+  detach it, terminate its thread, unload its DLLs, or start another compiler
+  over potentially corrupted global state. The title must be stopped/restarted
+  if that call never returns; next launch skips the quarantined key and resumes
+  the checkpoint. B preserves completed work but cannot promise native-call
+  termination. Checkpoint/quarantine write failures are logged, not reported as
+  successful saves. Partial/quarantined coverage is not rendering acceptance.
+
+The console reports packaged DXC 1.9; Linux signed CI uses pinned DXC 1.10.
+The Windows CI job also compiles the emitted synthetic HLSL using the same
+DXC 1.9 distribution staged into the UWP package (`vs_6_4 -Od -WX`), with a
+120-second process timeout, nonzero digest and SFI0=0 checks. This tests the
+Windows DLLs on a runner, **not** execution inside Xbox AppContainer.
+The synthetic `vs_cloth_cfg.vpo` covers runtime branches, a loop and accumulated
+position arithmetic through container decode/translate/lift/HLSL/signing, with
+an external CI timeout. It is **not** the user's exact Bloodborne shader and
+cannot substitute for repeating the affected Series S bake on hardware.
 
 The compiler output must be signed DXIL. The console bake checks the container
 and uses the packaged signer's validator when necessary, then applies the

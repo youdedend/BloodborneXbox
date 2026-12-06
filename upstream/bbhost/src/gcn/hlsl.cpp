@@ -2329,8 +2329,11 @@ private:
                 Ctx inner = ctx;
                 inner.sel_merge = m;
                 const std::string c = ref(t.a.at(0));
+                // Preserve structured branches in console DXIL rather than
+                // inviting flattening of large cloth/skinning CFGs. Loops
+                // already carry [loop], not [unroll]. Vulkan output is unchanged.
                 if (tt != m && ff != m) {
-                    line("if (" + c + ") {");
+                    line(std::string(dxil ? "[branch] if (" : "if (") + c + ") {");
                     open_scope();
                     chain(tt, inner);
                     close_scope();
@@ -2340,13 +2343,13 @@ private:
                     close_scope();
                     line("}");
                 } else if (tt != m) {
-                    line("if (" + c + ") {");
+                    line(std::string(dxil ? "[branch] if (" : "if (") + c + ") {");
                     open_scope();
                     chain(tt, inner);
                     close_scope();
                     line("}");
                 } else if (ff != m) {
-                    line("if (!" + c + ") {");
+                    line(std::string(dxil ? "[branch] if (!" : "if (!") + c + ") {");
                     open_scope();
                     chain(ff, inner);
                     close_scope();
@@ -2401,9 +2404,9 @@ private:
             const std::uint32_t tt = t.a.at(1), ff = t.a.at(2);
             const std::string c = ref(t.a.at(0));
             if (tt == ctx.loop_header && ff == ctx.loop_merge) {
-                line("if (" + c + ") {");
+                line(std::string(dxil ? "[branch] if (" : "if (") + c + ") {");
             } else if (ff == ctx.loop_header && tt == ctx.loop_merge) {
-                line("if (!" + c + ") {");
+                line(std::string(dxil ? "[branch] if (!" : "if (!") + c + ") {");
             } else {
                 fail("a continue block that leaves for somewhere other than its header or merge");
             }

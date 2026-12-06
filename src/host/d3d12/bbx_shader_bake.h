@@ -69,19 +69,18 @@ struct EmbeddedContainerSpan {
 [[nodiscard]] std::vector<EmbeddedContainerSpan> ScanEbootForContainers(
     std::span<const std::uint8_t> elf_bytes);
 
-// Chooses a safe worker thread count for on-console DXC baking: caps at 4
-// threads (half of Xbox Series X|S's 8 Zen 2 cores) to keep peak DXC memory
-// well below the 5120 MiB UWP budget while accelerating first-boot baking ~3-4x.
-// Falls back to 1 when `force_single_thread` is true (e.g. right after a crash
-// quarantine recovery so any poison shader is isolated deterministically).
+// Chooses up to four translation workers; the console additionally caps this
+// at two. DXC/signing calls are serialized separately. An interrupted pass must
+// use one worker to isolate the next problematic shader.
 [[nodiscard]] std::uint32_t ChooseBakeWorkerCount(std::uint32_t hardware_threads,
                                                   std::uint32_t requested_max,
                                                   bool force_single_thread) noexcept;
 
-// Chooses the DXC optimization level (0..3 -> -O0..-O3) for a generated HLSL
-// shader so huge lifted shaders (>32 KiB or >256 branches/loops) skip DXC's
-// quadratic SSA/GVN/inlining passes on Xbox Zen 2 cores and never hang workers.
-[[nodiscard]] std::uint32_t ChooseDxcOptimizationLevel(std::string_view hlsl) noexcept;
+// Console optimization policy: 1 = -O1, 0 = -Od for large/branchy HLSL or
+// interrupted-pass recovery. This reduces optimizer exposure, not a timeout
+// guarantee: native DXC/signing calls cannot be safely terminated in-process.
+[[nodiscard]] std::uint32_t ChooseDxcOptimizationLevel(
+    std::string_view hlsl, bool recovery_mode = false, std::string_view shader_name = {}) noexcept;
 
 // Formats and parses a multi-worker inflight breadcrumb (`1\nmode=multithread\n`
 // followed by `worker=<id> kind=<vs|ps|cs> hash=<16hex> index=<n> total=<m> bundle=<b> entry=<e>`)
@@ -90,6 +89,7 @@ struct EmbeddedContainerSpan {
 struct WorkerInflightSlot {
     std::uint32_t worker_id = 0;
     bool active = false;
+    bool waiting_for_dxc = false;  // not persisted/blamed: another shader owns DXC
     std::uint64_t hash = 0;
     Stage stage = Stage::kPixel;
     std::uint32_t index = 0;
@@ -104,6 +104,22 @@ struct WorkerInflightSlot {
 
 [[nodiscard]] std::vector<WorkerInflightSlot> ParseMultiWorkerInflight(
     std::string_view text);
+
+struct BakeInflightRecovery {
+    bool isolate = false;
+    std::vector<WorkerInflightSlot> quarantined;
+};
+class Quarantine;
+// File presence, including malformed/empty records, requires isolation. Only
+// parseable active shaders are blamed. Legacy single-worker files still work.
+[[nodiscard]] BakeInflightRecovery RecoverBakeInflight(
+    bool file_present, std::string_view text, Quarantine& quarantine);
+
+// Portable scheduling rules, shared by the console coordinator and host tests.
+// A waiter is not the compiler owner and must never be watchdog-quarantined.
+[[nodiscard]] bool BakeStageTimedOut(std::string_view stage, std::uint64_t seconds) noexcept;
+[[nodiscard]] bool BakeCheckpointDue(std::uint32_t dirty_signed, std::uint32_t processed,
+                                    std::uint64_t seconds_since_save, bool cancelling) noexcept;
 
 // Self-contained incremental checkpoint written periodically during baking so
 // cancelling or suspending on Xbox resumes from the last saved batch instead of
@@ -146,6 +162,8 @@ struct BakeProgressSnapshot {
     std::uint32_t resumed_count = 0;
     std::uint32_t workers = 1;
     std::uint32_t elapsed_seconds = 0;
+    bool pause_checkpoint_saved = false;
+    bool restart_required = false;
     std::string current_name;
     std::string detail;
 };

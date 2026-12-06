@@ -58,15 +58,27 @@ jobs:
         # are there before the bake is asked to use them.
         run: python3 tools/ci_fetch_dxc110.py --dir "${{ runner.tool_cache }}/dxc110"
       - name: prebake self-test on a signed compiler
+        env:
+          BBX_SELFTEST_EXPORT_DIR: build/shader-fixtures
         run: |
           set -euo pipefail
           ./tools/build_bake_cache.sh
           dxc="${{ runner.tool_cache }}/dxc110/lib/libdxcompiler.so"
           dxil="${{ runner.tool_cache }}/dxc110/lib/libdxil.so"
           ./build/bbx_bake_cache --check-compiler --dxc "$dxc" --dxil "$dxil"
-          ./build/bbx_bake_cache --self-test --dxc "$dxc" --dxil "$dxil"
+          # Includes a 49-KiB, 96-branch cloth-like .vpo through the real emitter.
+          # A compiler regression must fail the gate rather than run indefinitely.
+          timeout 120s ./build/bbx_bake_cache --self-test --dxc "$dxc" --dxil "$dxil"
+      - name: synthetic cloth HLSL for packaged-DXC regression
+        uses: actions/upload-artifact@v4
+        with:
+          name: shader-stall-fixture
+          path: build/shader-fixtures/vs_cloth_cfg.hlsl
+          if-no-files-found: error
+
 
   console:
+    needs: host
     name: UWP build + import audit
     runs-on: windows-2025
     # The rolling release step creates a tag and a prerelease; nothing else in
@@ -111,6 +123,50 @@ jobs:
         env:
           GITHUB_ACTIONS: "true"
         run: ./xbox/scripts/build-deps.ps1
+      - name: emitted synthetic cloth vertex shader
+        uses: actions/download-artifact@v4
+        with:
+          name: shader-stall-fixture
+          path: build/shader-fixtures
+      - name: packaged DXC 1.9 complex vertex regression (signed, bounded)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dxc = (Resolve-Path build-deps/prefix/dxc/dxc.exe).Path
+          $source = (Resolve-Path build/shader-fixtures/vs_cloth_cfg.hlsl).Path
+          $output = Join-Path (Split-Path $source) 'vs_cloth_cfg.dxil'
+          $stdout = Join-Path (Split-Path $source) 'dxc-stdout.log'
+          $stderr = Join-Path (Split-Path $source) 'dxc-stderr.log'
+          # A separate CLI process CAN be killed safely. In-process UWP workers cannot.
+          $args = "-T vs_6_4 -E main -HV 2021 -Od -WX -Fo `"$output`" `"$source`""
+          $process = Start-Process -FilePath $dxc -ArgumentList $args -PassThru -NoNewWindow `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          if (-not $process.WaitForExit(120000)) {
+              $process.Kill(); $process.WaitForExit()
+              throw 'Packaged DXC timed out on emitted cloth CFG after 120s'
+          }
+          Get-Content $stdout, $stderr
+          if ($process.ExitCode -ne 0) { throw "Packaged DXC failed: $($process.ExitCode)" }
+          $blob = [IO.File]::ReadAllBytes($output)
+          if ($blob.Length -lt 32 -or [Text.Encoding]::ASCII.GetString($blob, 0, 4) -ne 'DXBC') {
+              throw 'Not a DXBC container'
+          }
+          $digest = [Convert]::ToHexString($blob[4..19]).ToLowerInvariant()
+          if ($digest -eq ('0' * 32)) { throw 'Unsigned packaged-DXC output' }
+          $sfi = $false
+          $count = [BitConverter]::ToUInt32($blob, 28)
+          for ($i = 0; $i -lt $count; ++$i) {
+              $offset = [BitConverter]::ToUInt32($blob, 32 + 4 * $i)
+              if ([Text.Encoding]::ASCII.GetString($blob, $offset, 4) -eq 'SFI0') {
+                  if ([BitConverter]::ToUInt32($blob, $offset + 4) -lt 8 -or
+                      [BitConverter]::ToUInt64($blob, $offset + 8) -ne 0) {
+                      throw 'Unexpected feature flags in synthetic cloth VS'
+                  }
+                  $sfi = $true
+              }
+          }
+          if (-not $sfi) { throw 'Missing SFI0 in packaged-DXC output' }
+          Write-Output "::notice title=packaged DXC cloth::vs_6_4 -Od -WX, $($blob.Length) bytes signed, digest $digest, SFI0=0"
       - name: ensure clang-cl (LLVM component)
         shell: pwsh
         run: |

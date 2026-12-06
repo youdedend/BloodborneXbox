@@ -68,6 +68,8 @@ done
   "$root/src/host/core/bbx_self.cpp" \
   "$root/src/host/d3d12/bbx_cache.cpp" \
   "$root/src/host/d3d12/bbx_shader_cache.cpp" \
+  "$root/src/host/d3d12/bbx_shader_bake.cpp" \
+  "$root/src/host/d3d12/bbx_quarantine.cpp" \
   "$root/src/host/d3d12/bbx_path_table.cpp" \
   "$root/src/host/d3d12/bbx_guest_path.cpp" \
   "$root/src/host/d3d12/bbx_guest_vsharp.cpp" \

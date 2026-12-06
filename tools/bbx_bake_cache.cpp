@@ -67,6 +67,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <string>
@@ -85,6 +86,7 @@
 #include "gcn/lift.h"
 #include "gcn/translate.h"
 #include "host/shader_patch.h"
+#include "host/d3d12/bbx_shader_bake.h"
 #include "host/d3d12/bbx_cache.h"
 #include "host/d3d12/bbx_common.h"
 #include "host/d3d12/bbx_path_table.h"
@@ -252,7 +254,7 @@ public:
     // surprise in a run the console cannot explain. The bake itself does not pass
     // it - one warning in a guest shader must not lose the whole shader.
     bool Compile(Stage stage, const std::string& source, std::vector<std::uint8_t>& object, std::string& error,
-                 bool strict = false) const {
+                 bool strict = false, std::string_view shader_name = {}) const {
         object.clear();
         error.clear();
         const std::string profile = stage == Stage::kVertex      ? "vs_6_4"
@@ -263,9 +265,11 @@ public:
             error = "the console has no profile for this stage";
             return false;
         }
-        // The console's ceiling: -HV 2021 (SM 6.4's language), -O3, and no
-        // -spirv, so the output is the driver's own container.
-        std::vector<std::string> args = {"-T", profile, "-E", "main", "-HV", "2021", "-O3"};
+        // Match the console's conservative optimizer policy, including the
+        // -Od complex-CFG path in signed CI, not desktop -O3.
+        const auto level = bbx::d3d12::ChooseDxcOptimizationLevel(source, false, shader_name);
+        std::vector<std::string> args = {"-T", profile, "-E", "main", "-HV", "2021",
+                                         level == 0u ? "-Od" : "-O1"};
         if (strict) args.push_back("-WX");
         std::vector<std::wstring> wide;
         wide.reserve(args.size());
@@ -779,7 +783,7 @@ Compiled Build(const Program& program, const Compiler* compiler) {
     }
     std::vector<std::uint8_t> object;
     std::string why;
-    if (!compiler->Compile(program.stage, hlsl.source, object, why)) {
+    if (!compiler->Compile(program.stage, hlsl.source, object, why, false, program.source)) {
         out.reason = "dxc: " + why.substr(0, why.find('\n'));
         return out;
     }
@@ -1089,6 +1093,34 @@ std::vector<std::uint8_t> ConsoleContainer(std::uint8_t type, const std::vector<
     return c;
 }
 
+// Synthetic .vpo, not game bytecode: a four-iteration skin/cloth-like
+// accumulator loop containing 96 uniform selections and position arithmetic.
+// User SGPRs supply runtime branch conditions and weights, so the lift cannot
+// constant-fold the CFG away. Exercises GCN -> structured SPIR-V -> HLSL ->
+// signed VS 6.4, not a hand-written HLSL substitute for the emitter.
+std::vector<std::uint32_t> ClothVertexFixture() {
+    std::vector<std::uint32_t> w = {0x7e000200u, 0x7e020201u, 0x7e040202u, 0x7e060203u,
+                                     0xbe840380u};  // v0..3 = s0..3; s4 = 0
+    const auto header = w.size();
+    w.push_back(0xbf0a8404u);  // s_cmp_lt_u32 s4, 4
+    const auto exit = w.size();
+    w.push_back(0xbf840000u);  // s_cbranch_scc0 exit (patched)
+    for (std::uint32_t i = 0; i < 96u; ++i) {
+        w.push_back(0xbf0a0000u | ((128u + i % 64u) << 8));  // s_cmp_lt_u32 s0, i%64
+        w.push_back(0xbf840003u);  // skip three arithmetic instructions when false
+        for (std::uint32_t component = 0; component < 3u; ++component) {
+            w.push_back(0x06000000u | (component << 17) | (component << 9) | 1u);
+            // v_add_f32 vN, s1, vN (accumulate runtime weight)
+        }
+    }
+    w.push_back(0x80048104u);  // s_add_u32 s4, s4, 1
+    const auto back = w.size();
+    w.push_back(0xbf820000u | (static_cast<std::uint32_t>(header - back - 1u) & 0xffffu));
+    w[exit] |= static_cast<std::uint32_t>(w.size() - exit - 1u);
+    w.push_back(0xbf810000u);
+    return w;
+}
+
 // The pipeline the bake runs, on containers it reads the way it reads a bundle's:
 // stage facts, the key, translation, lift, the console's HLSL, and - when a
 // compiler is in hand - DXC, the signature gate, and the file. `--dxc` makes the
@@ -1144,6 +1176,8 @@ int SelfTest(const Options& options) {
     cases.push_back({"ps_bound", 2,
         {0xc2020100u, 0xbf8c0000u, 0x7e000204u, 0xf800080fu, 0x00000000u, 0xbf810000u},
         {0u, 0xc8u, 3u, {}, 0x50534231u}, Stage::kPixel});
+    cases.push_back({"vs_cloth_cfg.vpo", 1, ClothVertexFixture(),
+        {0x2c008u, 0x10u, 0x104u, {}, 0x56434c31u}, Stage::kVertex});
     std::printf("bbx_bake_cache: self-test, %zu console container(s)\n", cases.size());
     Compiler compiler;
     bool have_compiler = false;
@@ -1196,6 +1230,30 @@ int SelfTest(const Options& options) {
             ++failures;
             continue;
         }
+        if (std::string(c.name) == "vs_cloth_cfg.vpo" &&
+            (built.source.find("[loop] for") == std::string::npos ||
+             built.source.find("[branch] if") == std::string::npos ||
+             built.source.find("[unroll]") != std::string::npos || built.source.size() < 24576u)) {
+            std::fprintf(stderr, "  FAIL %-8s complex loop/branch fixture was simplified away\n", c.name);
+            ++failures;
+            continue;
+        }
+        // Export only this synthetic regression source for the Windows gate,
+        // which runs the exact DXC 1.9 DLL distribution packaged for Xbox.
+        if (std::string(c.name) == "vs_cloth_cfg.vpo") {
+            if (const char* dir = std::getenv("BBX_SELFTEST_EXPORT_DIR")) {
+                std::error_code ec;
+                fs::create_directories(dir, ec);
+                std::ofstream file(fs::path(dir) / "vs_cloth_cfg.hlsl", std::ios::binary);
+                file << built.source;
+                file.close();
+                if (!file) {
+                    std::fprintf(stderr, "  FAIL cannot export synthetic cloth HLSL\n");
+                    ++failures;
+                    continue;
+                }
+            }
+        }
         // Every stage's params_t starts with the page table's u64, which the
         // console's dialect writes as the two dwords it is: no 64-bit integer
         // capability, and no address the shader reads.
@@ -1235,7 +1293,7 @@ int SelfTest(const Options& options) {
             // The same source again with -WX: a warning is a failure here.
             std::vector<std::uint8_t> strict;
             std::string why;
-            if (!compiler.Compile(c.stage, built.source, strict, why, /*strict=*/true)) {
+            if (!compiler.Compile(c.stage, built.source, strict, why, /*strict=*/true, c.name)) {
                 std::fprintf(stderr, "  FAIL %-8s -WX: %s\n", c.name, why.substr(0, why.find('\n')).c_str());
                 ++failures;
                 continue;
@@ -1337,7 +1395,7 @@ void Usage() {
         "  --jobs <n>       threads (default: the machine's)\n"
         "  --limit <n>      stop after n containers (to try one bundle first)\n"
         "  --check-compiler compile one trivial ps_6_4 and report whether it signed\n"
-        "  --self-test      four console containers (VS, PS, CS, and a CS that loads\n"
+        "  --self-test      seven console containers (VS, PS, CS, cloth CFG, and guest loads\n"
         "                   and stores guest memory through the page table) through the\n"
         "                   pipeline and the file; no dump. With --dxc the blobs\n"
         "                   must be signed, so the run exercises the whole thing\n"

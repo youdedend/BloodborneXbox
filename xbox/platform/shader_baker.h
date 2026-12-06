@@ -5,8 +5,8 @@
 // SM 6.4 (`bbx_shaders.cache`, `bbx_shaders.cache.stamp.txt`, `bbx_shaders.paths`)
 // using the packaged x64 `dxil.dll` + `dxcompiler.dll` loaded via
 // `LoadPackagedLibrary`, then unloads both DLLs via `FreeLibrary` before the
-// guest allocates its ~3.8 GiB arena. Result: zero PC bake step, full DXC -O3
-// shader optimization, and 0 MiB compiler RAM overhead during gameplay.
+// guest allocates its ~3.8 GiB arena. Result: zero PC bake step, conservative DXC -Od/-O1
+// optimization, and 0 MiB compiler RAM overhead during gameplay.
 #pragma once
 
 #include <atomic>
@@ -24,7 +24,7 @@ struct BakeRequest {
     std::string update_dir;  // optional v1.09 update overlay root (scanned first)
     std::string eboot;       // full path to eboot.bin (fake SELF or flat ELF)
     std::string out_dir;     // writable output dir (LocalState\data)
-    std::uint32_t max_workers = 0;  // 0 = auto (up to 4 DXC worker threads)
+    std::uint32_t max_workers = 0;  // 0 = auto (up to 2 translation workers; 1 after interruption)
     bool force_rebuild = false;     // true = discard prior checkpoint and rebuild fresh
 };
 

@@ -865,7 +865,7 @@ void StartShaderBake(bool start_after, bool force_rebuild) {
     }
     bake_req.eboot = eboot_dir + "\\eboot.bin";
     bake_req.out_dir = data_dir;
-    bake_req.max_workers = 0;  // auto (up to 4 DXC worker threads)
+    bake_req.max_workers = 0;  // auto (up to 2 translation workers; serialized DXC)
     bake_req.force_rebuild = force_rebuild;
 
     bbx::platform::LogMirroredMessage(
@@ -1612,6 +1612,7 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         y += Hud::UiTextHeight(sub_s) + u * 12.0f;
 
         const std::string cur_shader =
+            !snap.detail.empty() ? snap.detail :
             !snap.current_name.empty() ? ("Shader: " + TruncateLabel(snap.current_name, 56))
                                        : std::string("Translating PS4 GCN shaders to native Xbox DXIL...");
         hud.UiText(x, y, sub_s, cur_shader, HudColor::AppleTertiary());
@@ -1621,7 +1622,12 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         y += u * 14.0f;
         const bool cancelling = g_session.bake_progress.CancelRequested();
         hud.UiText(x, y, sub_s,
-                   cancelling ? "Saving checkpoint..." : "Press B to pause (checkpoint is saved automatically)",
+                   cancelling ? (snap.restart_required
+                       ? (snap.pause_checkpoint_saved ? "DXC stalled. Work saved; restart title to resume."
+                                                      : "DXC stalled; checkpoint save pending or failed.")
+                       : (snap.pause_checkpoint_saved ? "Work saved. Waiting for current stage to return..."
+                                                      : "Pause requested; saving completed work..."))
+                       : "Press B to pause (checkpoint is saved automatically)",
                    cancelling ? HudColor::AppleOrange() : HudColor::AppleSecondary());
         return;
     }

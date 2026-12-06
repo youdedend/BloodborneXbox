@@ -122,7 +122,7 @@ namespace {
 // texture coordinate, samples, reads a block member, adds, takes FMin (which
 // the printer writes as inline SPIR-V) and stores to the target. `block_offsets`
 // is the offset of each float4 member of the block, in order.
-std::vector<std::uint32_t> FragmentFixture(const std::vector<std::uint32_t>& block_offsets) {
+std::vector<std::uint32_t> FragmentFixture(const std::vector<std::uint32_t>& block_offsets, bool branching = false) {
     std::vector<std::uint32_t> m = {0x07230203u, 0x00010600u, 0u, 400u, 0u};
     const auto op = [&m](std::uint32_t code, const std::vector<std::uint32_t>& ops) {
         m.push_back((static_cast<std::uint32_t>(ops.size() + 1) << 16) | code);
@@ -155,6 +155,10 @@ std::vector<std::uint32_t> FragmentFixture(const std::vector<std::uint32_t>& blo
     op(19, {kVoid});
     op(33, {kFunc, kVoid});
     op(22, {kFloat, 32});
+    if (branching) {
+        op(20, {100});                    // OpTypeBool
+        op(43, {kFloat, 101, 0u});         // float zero
+    }
     op(23, {kVec4, kFloat, 4});
     op(25, {kImage, kFloat, 1, 0, 0, 0, 1, 0});  // OpTypeImage 2D, sampled, Unknown format
     op(26, {kSampler});
@@ -187,7 +191,21 @@ std::vector<std::uint32_t> FragmentFixture(const std::vector<std::uint32_t>& blo
     op(61, {kVec4, tBlock, tPtr});
     op(129, {kVec4, tAdd, tSample, tBlock});
     op(12, {kVec4, tMin, kGlsl, 37, tAdd, tBlock});  // GLSL FMin
-    op(62, {vOut, tMin});
+    if (branching) {
+        op(81, {kFloat, 102, tIn, 0});     // dynamic condition from interpolant
+        op(186, {100, 103, 102, 101});     // OpFOrdGreaterThan
+        op(247, {106, 0});                // OpSelectionMerge
+        op(250, {103, 104, 105});         // OpBranchConditional
+        op(248, {104});
+        op(62, {vOut, tAdd});
+        op(249, {106});
+        op(248, {105});
+        op(62, {vOut, tMin});
+        op(249, {106});
+        op(248, {106});
+    } else {
+        op(62, {vOut, tMin});
+    }
     op(253, {});
     op(56, {});
     return m;
@@ -276,6 +294,20 @@ TEST(ConsoleDialectWritesA64BitBlockMemberTheShaderDoesNotReadAsTwoDwords) {
     CHECK(!read.ok());
     CHECK(!read.errors.empty());
     CHECK(read.errors.front().find("64-bit block member") != std::string::npos);
+}
+
+TEST(ConsoleDialectPreservesBranchesWithoutChangingVulkanHints) {
+    const auto module = FragmentFixture({0}, true);
+    gcn::HlslOptions options;
+    const auto vulkan = gcn::emit_hlsl(module, options);
+    CHECK(vulkan.ok());
+    CHECK(vulkan.source.find("[branch]") == std::string::npos);
+    options.dxil_sm64 = true;
+    const auto console = gcn::emit_hlsl(module, options);
+    CHECK(console.ok());
+    CHECK(console.source.find("[branch] if (") != std::string::npos);
+    CHECK(console.source.find("[flatten]") == std::string::npos);
+    CHECK(console.source.find("[unroll]") == std::string::npos);
 }
 
 TEST(ConsoleDialectDropsThePageTableWalkerAComputeShaderNeverCalls) {
