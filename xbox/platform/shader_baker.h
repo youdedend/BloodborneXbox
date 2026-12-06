@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "src/host/d3d12/bbx_shader_bake.h"
+#include "src/host/d3d12/bbx_bake_runtime.h"
 
 namespace bbx::platform {
 
@@ -43,13 +44,18 @@ struct BakeResult {
 // baker runs on a background thread.
 class BakeProgressState {
 public:
+    bbx::d3d12::BakeTelemetry telemetry;
     void Reset() {
         std::lock_guard<std::mutex> lock(mu_);
         snap_ = bbx::d3d12::BakeProgressSnapshot{};
         cancel_.store(false, std::memory_order_relaxed);
+        telemetry.Reset();
     }
 
-    void RequestCancel() noexcept { cancel_.store(true, std::memory_order_relaxed); }
+    void RequestCancel() noexcept {
+        cancel_.store(true, std::memory_order_relaxed);
+        telemetry.cancel_requested.store(true, std::memory_order_relaxed);
+    }
     [[nodiscard]] bool CancelRequested() const noexcept {
         return cancel_.load(std::memory_order_relaxed);
     }

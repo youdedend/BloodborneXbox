@@ -256,8 +256,8 @@ bool BakeStageTimedOut(std::string_view stage, std::uint64_t seconds) noexcept {
 
 bool BakeCheckpointDue(std::uint32_t dirty_signed, std::uint32_t processed,
                        std::uint64_t seconds_since_save, bool cancelling) noexcept {
-    return dirty_signed > 0u && (cancelling || dirty_signed >= 100u || processed >= 100u ||
-                                seconds_since_save >= 10u);
+    return dirty_signed > 0u && (cancelling || dirty_signed >= 150u || processed >= 150u ||
+                                seconds_since_save >= 60u);
 }
 
 namespace {
@@ -386,30 +386,23 @@ std::vector<std::uint8_t> SerializeBakeCheckpoint(
     std::vector<CacheEntry> sorted = entries;
     std::sort(sorted.begin(), sorted.end(),
               [](const CacheEntry& a, const CacheEntry& b) { return a.key < b.key; });
-    const std::vector<std::uint8_t> cache_bytes = SerializeCache(stamp, sorted, blobs);
-
-    std::vector<std::uint8_t> payload(cache_bytes.size() + bindings_text.size());
-    if (!cache_bytes.empty()) {
-        std::memcpy(payload.data(), cache_bytes.data(), cache_bytes.size());
-    }
-    if (!bindings_text.empty()) {
-        std::memcpy(payload.data() + cache_bytes.size(), bindings_text.data(), bindings_text.size());
-    }
-    const std::uint64_t hash = bbx::Fnv1a64(std::span<const std::uint8_t>(payload));
-
     std::vector<std::uint8_t> out;
-    out.reserve(kCheckpointHeaderBytes + payload.size());
-    for (char c : kCheckpointMagic) {
-        out.push_back(static_cast<std::uint8_t>(c));
+    {
+        const auto cache_bytes = SerializeCache(stamp, sorted, blobs);
+        // One final allocation, no separate 20+ MiB payload staging vector.
+        // Keep the v1 wire format so existing console checkpoints still resume.
+        out.reserve(kCheckpointHeaderBytes + cache_bytes.size() + bindings_text.size());
+        for (char c : kCheckpointMagic) out.push_back(static_cast<std::uint8_t>(c));
+        AppendU32(out, kCheckpointVersion);
+        AppendU32(out, static_cast<std::uint32_t>(cache_bytes.size()));
+        AppendU32(out, static_cast<std::uint32_t>(bindings_text.size()));
+        AppendU64(out, 0);  // fill the payload digest below
+        out.insert(out.end(), cache_bytes.begin(), cache_bytes.end());
+        out.insert(out.end(), bindings_text.begin(), bindings_text.end());
     }
-    AppendU32(out, kCheckpointVersion);
-    AppendU32(out, static_cast<std::uint32_t>(cache_bytes.size()));
-    AppendU32(out, static_cast<std::uint32_t>(bindings_text.size()));
-    AppendU64(out, hash);
-    out.resize(kCheckpointHeaderBytes + payload.size());
-    if (!payload.empty()) {
-        std::memcpy(out.data() + kCheckpointHeaderBytes, payload.data(), payload.size());
-    }
+    const auto hash = bbx::Fnv1a64(std::span<const std::uint8_t>(out).subspan(kCheckpointHeaderBytes));
+    for (std::size_t k = 0; k < 8; ++k)
+        out[16u + k] = static_cast<std::uint8_t>(hash >> (8u * k));
     return out;
 }
 

@@ -375,7 +375,10 @@ public:
               bbx::platform::StallWatchdog watchdog(
                   Steps(),
                   [](bbx::platform::Level level, const std::string& line) {
-                      bbx::platform::LogMirroredMessage(level, "%s", line.c_str());
+                      if (g_session.bake_progress.telemetry.active.load() && line.starts_with("telemetry:"))
+                          bbx::platform::LogIndependentTelemetry(line.c_str());
+                      else
+                          bbx::platform::LogMirroredMessage(level, "%s", line.c_str());
                   },
                   []() { return bbx::platform::LogRecentLines(); },
                   []() { return SnapshotProcessThreads(); },
@@ -421,7 +424,12 @@ public:
                       ::TerminateProcess(::GetCurrentProcess(), 3u);
                   }
                   if (seconds_elapsed % bbx::platform::kTelemetryPeriodSeconds == 0) {
-                      const bbx::platform::TelemetrySample sample = QueryTelemetrySample();
+                      bbx::platform::TelemetrySample sample = QueryTelemetrySample();
+                      if (g_session.bake_progress.telemetry.active.load()) {
+                          char bake[900];
+                          g_session.bake_progress.telemetry.Format(bake, sizeof(bake));
+                          sample.bake_detail = bake;
+                      }
                       const bool stalled = watchdog.OnSample(sample);
                       const std::uint64_t delta_presents =
                           sample.presents >= last_sample_presents
@@ -2913,7 +2921,26 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
             bbx::platform::Bit(Pad::kLeftStick) | bbx::platform::Bit(Pad::kRightStick);
         constexpr std::size_t kQuickMenuCount = 20;
 
+        std::uint64_t last_bake_ui_telemetry = 0;
         while (!g_session.quit && !g_window_closed.load(std::memory_order_relaxed)) {
+            // No bake mutex, checkpoint, logger, or disk wait on this path.
+            // The background 5s sampler persists the same fields through its
+            // independent append handles; the UI also emits to the debugger
+            // even if that sampler's disk write is itself stuck.
+            auto& bake_trace = g_session.bake_progress.telemetry;
+            if (bake_trace.active.load()) {
+                bake_trace.ui_ticks.fetch_add(1);
+                const auto now = bbx::d3d12::BakeNowMs();
+                if (now - last_bake_ui_telemetry >= 5000u) {
+                    last_bake_ui_telemetry = now;
+                    char atomic_sample[900];
+                    bake_trace.Format(atomic_sample, sizeof(atomic_sample));
+                    char line[1024];
+                    std::snprintf(line, sizeof(line), "telemetry: ui-main presents=%llu | %s\n",
+                        static_cast<unsigned long long>(g_present_count.load()), atomic_sample);
+                    ::OutputDebugStringA(line);
+                }
+            }
             if (stored_window) {
                 stored_window.Dispatcher().ProcessEvents(
                     winrt::Windows::UI::Core::CoreProcessEventsOption::ProcessAllIfPresent);
@@ -3227,10 +3254,10 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                 emergency_holding = false;
                 if ((pressed & bbx::platform::Bit(Pad::kEast)) != 0 &&
                     !g_session.bake_progress.CancelRequested()) {
-                    bbx::platform::LogMirroredMessage(
-                        bbx::platform::Level::kInfo,
-                        "launcher: B pressed during shader bake; cancelling and saving checkpoint");
+                    // Cancellation must not wait for the logger's disk/USB I/O.
+                    // The independent 5s telemetry persists cancel=1 as well.
                     g_session.bake_progress.RequestCancel();
+                    ::OutputDebugStringA("launcher: B pressed during shader bake; pause requested\n");
                 }
                 if (g_session.bake_finished.load(std::memory_order_acquire)) {
                     if (g_session.bake_thread.joinable()) g_session.bake_thread.join();

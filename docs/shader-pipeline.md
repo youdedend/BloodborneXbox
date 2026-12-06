@@ -62,14 +62,41 @@ CoreWindow activates without waiting for shader work.
 * DXC/signing remain serialized, with a fresh compiler COM instance per call.
   Mutex waiters check cancellation every 20 ms and are excluded from durable
   crash breadcrumbs, so they are not mistaken for the native-call owner.
-* A separate coordinator wakes every 250 ms (also with one worker), publishes
-  current stage/age and saves completed output every 100 processed/signed
-  shaders or 10 seconds when dirty. B requests an immediate coordinator save;
-  it does not join a compiler on the UI thread. File I/O remains off the UI.
-* Every 10 seconds in a stage, logs report worker, stage, bundle/entry, key,
-  GCN word count and HLSL bytes. At 120 seconds in native DXC/signing, the
-  watchdog persists the owner's quarantine, requests pause, saves completed
-  output and shows a restart-required status. Waiting workers are not blamed.
+* Workers publish results into a bounded, one-slot-per-worker mailbox. The
+  coordinator is the sole owner of cache entries, blobs, bindings and counts;
+  there is **no merge mutex**. Worker metadata locks cover only small snapshots.
+  No serialization, file I/O, progress update, logging or compiler call runs
+  under those metadata/mailbox locks. Breadcrumb writes have a separate ordering
+  mutex, snapshot fresh metadata, then serialize/write with the metadata lock free.
+* A separate checkpoint writer accepts one immutable snapshot at a time: no
+  unbounded queue of 20+ MiB copies. The coordinator continues draining results,
+  publishing progress and monitoring workers if serialization, write, flush,
+  close or replacement stalls. Save every **150 processed/signed shaders or 60
+  seconds** when dirty. B sets cancellation before any logging and requests the
+  next writer save; an already-running disk operation cannot be safely aborted.
+  Failed saves retain the previous checkpoint, preserve dirty counts and back
+  off 30 seconds before retry. Only acknowledged snapshots advance saved counts.
+* The checkpoint serializer removes the intermediate payload copy, retaining
+  the exact v1 format and resume compatibility. Writes are bounded to 1 MiB
+  chunks. LocalState uses synchronous FromApp calls, not the read-only USB WinRT
+  storage-thread fallback. `WriteFileAll` flushes before close; replacement now
+  uses flags=0 rather than the unsupported `REPLACEFILE_WRITE_THROUGH` flag.
+  These are synchronous APIs with no finite completion guarantee, so isolation
+  and diagnostics are required even without a mutex deadlock.
+* Every 10 seconds in a worker stage, logs report worker, stage, bundle/entry,
+  key, GCN word count and HLSL bytes. At 120 seconds actually executing native
+  DXC/signing (not flushing its breadcrumb), stop submissions and queue the
+  owner's quarantine and completed output on the writer. Mutex waiters are not
+  blamed. Quarantine is not reported as durable until persistence succeeds.
+* Lock-free atomics expose coordinator phase/since/ticks, checkpoint-writer
+  subphase/since/bytes, both workers' phase/since/key/index, cancel and UI ticks.
+  The UI emits a direct debugger sample every 5 seconds; the independent 5s
+  sampler appends the same fields to LocalState and USB `loader.log` using its
+  own append handles, bypassing normal logger/recent-line/mirror locks. Normal
+  logging no longer holds its metadata lock over disk/USB I/O. Samples are
+  advisory, bounded one-pass reads, not seqlock loops that can spin on a frozen
+  producer. **No implementation can guarantee a disk log write if storage itself
+  never completes**; direct UI debugger output remains independent of that sink.
 * **A permanently stuck in-process DXC call cannot safely be aborted.** Do not
   detach it, terminate its thread, unload its DLLs, or start another compiler
   over potentially corrupted global state. The title must be stopped/restarted
@@ -137,3 +164,21 @@ bound-buffer compute and pixel containers to the original four self-tests.
 The portable printer regression covers load/store/atomic lowering and the
 `tools/test_compact_memory.sh --sanitize` subset runs the same printer under
 ASan/UBSan. Signed compilation is still build evidence, not Xbox visual parity.
+
+## Coordinator stall regression evidence (2026-12-06)
+
+The older uploads available during this change log memory-self-test PASS but
+are not the newly described f12285d captures (their B press is at 255.375 s,
+not 230.422 s). `memory-selftest.txt` was not attached in the accessible upload
+folder; its reported 225/5120 MiB result and the new freeze timeline are user
+observations, not independently reread artifacts. The code audit establishes
+blocking work under the old shared mutex, not which native disk call stalled
+on hardware. Do not call this hardware-confirmed until retested on Series S.
+
+`tools/test_shader_bake.sh --sanitize` runs real bounded-writer/mailbox code
+with an injected blocked callback: coordinator/UI atomic ticks and result
+handoff continue, a second checkpoint cannot queue, and only completed writes
+are acknowledged. It also tests I/O failure, writer exceptions and a 21 MiB
+v1 checkpoint round trip/integrity failure. CI retains both signed-DXC fixture
+gates and the UWP package/import gate. Native thread termination/detachment is
+still forbidden; the coordinator never joins a writer known to be busy.

@@ -26,8 +26,9 @@ std::mutex g_mutex;
 // and the same layer is what writes loader.log into LocalState. hostfs is the
 // seam that is FromApp on the console (xbox/platform/host_fs.h), and it is what
 // the USB mirror already used.
-int g_file = -1;
-int g_errors = -1;
+std::atomic<int> g_file{-1};
+std::atomic<int> g_errors{-1};
+std::atomic<int> g_bake_telemetry{-1}, g_bake_mirror{-1};
 Level g_level = Level::kInfo;
 std::uint64_t g_start = 0;
 char g_last_line[512] = {};
@@ -48,9 +49,9 @@ std::atomic<bool> g_installed{false};
 // The mirror goes through `xbox/platform/host_fs.h`, not `std::fopen`: the
 // granted folder is reached through a `FutureAccessList` token, and a CRT
 // stream is a `CreateFileW` stream, which the AppContainer refuses there.
-int g_mirror = -1;         // <dump>\bbxbox_logs\loader.log, appended
-int g_mirror_errors = -1;  // <dump>\bbxbox_logs\errors.log, appended
-int g_crash = -1;          // <dump>\bbxbox_logs\crash.log, appended
+std::atomic<int> g_mirror{-1};         // <dump>\bbxbox_logs\loader.log, appended
+std::atomic<int> g_mirror_errors{-1};  // <dump>\bbxbox_logs\errors.log, appended
+std::atomic<int> g_crash{-1};          // <dump>\bbxbox_logs\crash.log, appended
 std::mutex g_mirror_mu; // serialises the mirrors, never held across a fault path
 char g_crumb[160] = {}; // the last thing the backend was doing
 long g_device_reason = 0;
@@ -355,8 +356,11 @@ void FormatAndWrite(Level level, bool mirror_to_errors, const char* format, std:
         g_recent_lines[g_recent_next][recent_len] = '\0';
         g_recent_next = (g_recent_next + 1) % kRecentLineCap;
         if (g_recent_count < kRecentLineCap) ++g_recent_count;
-        WriteRaw(line, mirror_to_errors || level >= Level::kError);
     }
+    // Never hold recent-log metadata across disk/USB flushes. hostfs append
+    // handles serialize each write; fault and independent telemetry paths do
+    // not need this metadata lock to make progress.
+    WriteRaw(line, mirror_to_errors || level >= Level::kError);
 }
 
 }  // namespace
@@ -376,30 +380,45 @@ bool LogOpen(const std::string& local_state) {
     const std::string previous = local_state + "\\loader.prev.log";
     (void)hostfs::Unlink(previous);
     (void)hostfs::Rename(current, previous, true);
-    const int opened_file = hostfs::Open(current, hostfs::kWrite | hostfs::kCreate | hostfs::kTruncate);
+    // Truncation requires write-data access; do it once, close, then reopen
+    // append-only. Separate append-only handles cannot overwrite each other's
+    // lines even if their current file positions differ.
+    const int reset_file = hostfs::Open(current, hostfs::kWrite | hostfs::kCreate | hostfs::kTruncate);
+    if (reset_file >= 0) (void)hostfs::Close(reset_file);
+    const int opened_file = reset_file >= 0
+        ? hostfs::Open(current, hostfs::kWrite | hostfs::kCreate | hostfs::kAppend) : -1;
+    const int opened_telemetry = hostfs::Open(current, hostfs::kWrite | hostfs::kCreate | hostfs::kAppend);
 
     const std::string errors_current = local_state + "\\errors.log";
     const std::string errors_previous = local_state + "\\errors.prev.log";
     (void)hostfs::Unlink(errors_previous);
     (void)hostfs::Rename(errors_current, errors_previous, true);
-    const int opened_errors =
-        hostfs::Open(errors_current, hostfs::kWrite | hostfs::kCreate | hostfs::kTruncate);
+    const int reset_errors = hostfs::Open(errors_current, hostfs::kWrite | hostfs::kCreate | hostfs::kTruncate);
+    if (reset_errors >= 0) (void)hostfs::Close(reset_errors);
+    const int opened_errors = reset_errors >= 0
+        ? hostfs::Open(errors_current, hostfs::kWrite | hostfs::kCreate | hostfs::kAppend) : -1;
 
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_file >= 0) {
         if (opened_file >= 0) (void)hostfs::Close(opened_file);
         if (opened_errors >= 0) (void)hostfs::Close(opened_errors);
+        if (opened_telemetry >= 0) (void)hostfs::Close(opened_telemetry);
         return true;
     }
     g_start = ::GetTickCount64();
     g_recent_next = 0;
     g_recent_count = 0;
     g_file = opened_file;
+    g_bake_telemetry = opened_telemetry;
     g_errors = opened_errors;
     return g_file >= 0;
 }
 
 void LogClose() {
+    const int telemetry = g_bake_telemetry.exchange(-1);
+    const int telemetry_mirror = g_bake_mirror.exchange(-1);
+    if (telemetry >= 0) (void)hostfs::Close(telemetry);
+    if (telemetry_mirror >= 0) (void)hostfs::Close(telemetry_mirror);
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_file >= 0) (void)hostfs::Close(g_file);
     g_file = -1;
@@ -412,6 +431,16 @@ void LogClose() {
     g_mirror_errors = -1;
     if (g_crash >= 0) (void)hostfs::Close(g_crash);
     g_crash = -1;
+}
+
+void LogIndependentTelemetry(const char* text) {
+    char line[1200];
+    const auto ms = LogElapsedMs();
+    std::snprintf(line, sizeof(line), "[%7llu.%03llu I] %s\n",
+        static_cast<unsigned long long>(ms / 1000), static_cast<unsigned long long>(ms % 1000), text);
+    ::OutputDebugStringA(line);
+    WriteAndFlush(g_bake_telemetry.load(), line);
+    WriteAndFlush(g_bake_mirror.load(), line);
 }
 
 void LogSetLevel(Level level) { g_level = level; }
@@ -497,7 +526,11 @@ bool LogMirrorToUsb(const std::string& dump_root) {
             g_crash = -1;
         }
         g_mirror_dir.clear();
+        const int old_telemetry_mirror = g_bake_mirror.exchange(-1);
+        if (old_telemetry_mirror >= 0) (void)hostfs::Close(old_telemetry_mirror);
         g_mirror = hostfs::Open(live, hostfs::kWrite | hostfs::kCreate | hostfs::kAppend);
+        if (g_mirror >= 0)
+            g_bake_mirror = hostfs::Open(live, hostfs::kWrite | hostfs::kCreate | hostfs::kAppend);
         if (g_mirror < 0) {
             open_err = MirrorError();
         } else {

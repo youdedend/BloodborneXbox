@@ -30,6 +30,11 @@ void LogVF(Level level, const char* format, std::va_list args);
 // USB mirrors when active) and flushes immediately.
 void LogMirroredMessage(Level level, const char* format, ...);
 
+// Independent append handles for the 5s bake sampler: never acquires the
+// normal logger/recent-line/mirror mutexes. Called OFF the UI thread because
+// storage itself can block. Debug output precedes any disk operation.
+void LogIndependentTelemetry(const char* line);
+
 // Elapsed milliseconds since LogOpen, matching the `[seconds.ms]` prefix.
 [[nodiscard]] std::uint64_t LogElapsedMs();
 

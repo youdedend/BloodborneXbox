@@ -39,6 +39,9 @@ jobs:
       - name: compact memory ASan and UBSan regressions
         run: ./tools/test_compact_memory.sh --sanitize
 
+      - name: shader bake blocked-I/O and lock-free telemetry ASan and UBSan
+        run: ./tools/test_shader_bake.sh --sanitize
+
       # The prebaked cache is worth an hour of a machine's time only if the blobs
       # in it are signed, and signing is a property of one build of the compiler:
       # libdxil.so must sit beside libdxcompiler.so, or DXC returns DXBC
