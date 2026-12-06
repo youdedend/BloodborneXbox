@@ -241,7 +241,9 @@ public:
     // (GuestHeapLayout::kSpace3Count, the arena's first region).
     Status Create(Device& device, Budget& budget, const GuestPlan& plan, std::uint32_t visible_base = 0);
     void Destroy();
-    [[nodiscard]] bool Ready() const { return page_table_ != nullptr; }
+    // A page-table allocation alone is not a successful boot: staging, guard,
+    // descriptors or the upload fence may still fail.
+    [[nodiscard]] bool Ready() const { return ready_; }
 
     // The views as this object made them (a heap the CPU writes and the GPU
     // cannot see): what a copy names as its source.
@@ -307,6 +309,7 @@ private:
     Status BeginBatch();
     void TransitionSlab(std::uint32_t slab, D3D12_RESOURCE_STATES target_state);
 
+    bool ready_ = false;  // published only after the complete Create sequence
     Device* owner_ = nullptr;  // the port's Device: the queue and the fence
     ID3D12Device* device_ = nullptr;
     BudgetAccount slab_budget_;

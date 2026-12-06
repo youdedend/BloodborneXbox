@@ -445,7 +445,7 @@ struct GuestCompute::Impl {
     }
 
     bool BeginBatch() {
-        if (device->DeviceLost()) return false;
+        if (device == nullptr || device->DeviceLost()) return false;
         if (batch_open) return true;
         if (!AcquireCommandList(&active_cmd)) return false;
         batch_open = true;
@@ -534,7 +534,7 @@ struct GuestCompute::Impl {
     }
 
     bool ReserveParamSlot(std::uint32_t* out_slot) {
-        if (device->DeviceLost()) return false;
+        if (device == nullptr || device->DeviceLost()) return false;
         if (param_slot_in_slice >= kParamSlotsPerSlice) {
             const std::uint32_t next = (param_slice + 1) % kParamSlices;
             if ((param_slices_pending_mask & (1u << next)) != 0) {
@@ -553,7 +553,7 @@ struct GuestCompute::Impl {
     }
 
     bool ReserveIndirectOffset(std::uint64_t* out_offset) {
-        if (device->DeviceLost()) return false;
+        if (device == nullptr || device->DeviceLost()) return false;
         if (indirect_slice_cursor + 16ull > kIndirectSliceBytes) {
             const std::uint32_t next = (indirect_slice + 1) % kIndirectSlices;
             if ((indirect_slices_pending_mask & (1u << next)) != 0) {
@@ -659,7 +659,7 @@ struct GuestCompute::Impl {
     }
 
     d3d12::DescriptorSlice AllocateSpace1Slice() {
-        if (device->DeviceLost()) return {};
+        if (device == nullptr || device->DeviceLost()) return {};
         if (descriptor_ring == nullptr || null_template_heap == nullptr) return {};
         descriptor_ring->Collect(device->CompletedValue());
         std::optional<d3d12::DescriptorSlice> slice =

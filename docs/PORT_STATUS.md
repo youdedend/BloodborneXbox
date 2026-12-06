@@ -21,6 +21,8 @@ Implemented in this slice:
   returned on teardown/recreate without freeing another subsystem's balance.
   GuestMemory now charges the device-reported allocation footprint for its
   page table, guard, boot staging, upload/readback and copy scratch as well.
+  Readiness is published only after the entire creation/upload sequence succeeds;
+  a partially allocated page table after OOM cannot enable guest dispatches.
 * Rejected overflowing virtual/physical/page-index mappings and addresses
   outside page-table coverage before mutation. Added boundary and no-mutation
   regression tests, including the last representable page.
@@ -57,7 +59,14 @@ to the branch CI, not claimed from the local syntax check.
 The first memory/accounting slice (`1e40c44`) passed both jobs of
 [branch CI 47617265530](https://github.com/youdedend/BloodborneXbox/actions/runs/47617265530):
 374 host cases, signed shader self-test, Windows/UWP build, guest-link/map checks
-and packaging/import gate. Fence-retirement changes require the subsequent run.
+and packaging/import gate. The fence-retirement revision (`d703bd1`) passed both jobs, including the
+380-case host suite and signed shader gate, in
+[run 47617664838](https://github.com/youdedend/BloodborneXbox/actions/runs/47617664838).
+The latest branch run must additionally cover the readiness guard and this
+verification record. The 51-case budget/descriptor/page-table subset also passed
+AddressSanitizer + UndefinedBehaviorSanitizer locally with leak detection enabled;
+this covers the portable model, not the D3D12 driver. A synthetic-map symbolication
+smoke check passed; real executable/map evidence comes from Windows CI.
 The existing audit emits notices for CRT and payload DLL desktop imports; this
 slice did not weaken that audit or claim those DLLs are hardware-validated.
 No physical Xbox is attached to this environment. No fresh crash log, memory

@@ -597,7 +597,7 @@ struct GuestGraphics::Impl {
     }
 
     bool BeginBatch() {
-        if (device->DeviceLost()) return false;
+        if (device == nullptr || device->DeviceLost()) return false;
         if (batch_open) return true;
         if (!AcquireCommandList(&active_cmd)) return false;
         ResetBatchState();
@@ -672,7 +672,7 @@ struct GuestGraphics::Impl {
     }
 
     bool ReserveParamPair(std::uint32_t* out_vs_slot, std::uint32_t* out_ps_slot) {
-        if (device->DeviceLost()) return false;
+        if (device == nullptr || device->DeviceLost()) return false;
         if (param_slot_in_slice + 2 > kParamSlotsPerSlice) {
             const std::uint32_t next = (param_slice + 1) % kParamSlices;
             if ((param_slices_pending_mask & (1u << next)) != 0) {
@@ -771,7 +771,7 @@ struct GuestGraphics::Impl {
     }
 
     bool ReserveIndirectOffset(std::uint64_t aligned_bytes, std::uint64_t* out_offset) {
-        if (device->DeviceLost()) return false;
+        if (device == nullptr || device->DeviceLost()) return false;
         if (indirect_slice_cursor + aligned_bytes > kIndirectSliceBytes) {
             const std::uint32_t next = (indirect_slice + 1) % kIndirectSlices;
             if ((indirect_slices_pending_mask & (1u << next)) != 0) {
@@ -819,7 +819,7 @@ struct GuestGraphics::Impl {
     }
 
     d3d12::DescriptorSlice AllocateSpace1Slice() {
-        if (device->DeviceLost()) return {};
+        if (device == nullptr || device->DeviceLost()) return {};
         if (descriptor_ring == nullptr || compute == nullptr || compute->NullTemplateCpu().ptr == 0) return {};
         descriptor_ring->Collect(device->CompletedValue());
         std::optional<d3d12::DescriptorSlice> slice =

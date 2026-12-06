@@ -360,6 +360,7 @@ D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATE
 GuestMemory::~GuestMemory() { Destroy(); }
 
 void GuestMemory::Destroy() {
+    ready_ = false;
     if (owner_ != nullptr) {
         if (batch_open_) {
             (void)Flush();
@@ -504,6 +505,7 @@ Status GuestMemory::Create(Device& device, Budget& budget, const GuestPlan& plan
     free_allocators_.push_back(std::move(allocator));
 
     slabs_resident_ = 1;  // only the guard slab is resident until EnsureSlab commits a data slab
+    ready_ = true;
     return Status::kOk;
 }
 
@@ -528,7 +530,7 @@ D3D12_GPU_DESCRIPTOR_HANDLE GuestMemory::VisibleHandle(std::uint32_t index) cons
 }
 
 Status GuestMemory::EnsureSlab(std::uint32_t slab) {
-    if (!device_ || slab >= kGuestSlabCount) return Status::kInvalidArgument;
+    if (!Ready() || slab >= kGuestSlabCount) return Status::kInvalidArgument;
     if (slab == kGuestGuardSlab || slabs_.count(slab) != 0) return Status::kOk;  // the guard buffer is slab 0's
     // Note: Xbox Series S umd12ddi_arden.dll hits a driver DebugBreak (0x80000003)
     // inside UpdateTileMappings on D3D12_RESOURCE_DIMENSION_BUFFER reserved
@@ -708,7 +710,7 @@ Status GuestMemory::Flush() {
 }
 
 Status GuestMemory::WriteGuest(const GuestPageTable& table, std::uint64_t va, const void* data, std::size_t bytes) {
-    if (!device_ || !data || !ValidGuestRange(va, bytes) || bytes % 4 != 0) return Status::kInvalidArgument;
+    if (!Ready() || !data || !ValidGuestRange(va, bytes) || bytes % 4 != 0) return Status::kInvalidArgument;
     if (const Status ring = EnsureUploadRing(); ring != Status::kOk) return ring;
 
     const auto* src = static_cast<const std::uint8_t*>(data);
@@ -743,7 +745,7 @@ Status GuestMemory::WriteGuest(const GuestPageTable& table, std::uint64_t va, co
 }
 
 Status GuestMemory::FillGuest(const GuestPageTable& table, std::uint64_t va, std::uint32_t value, std::size_t bytes) {
-    if (!device_ || !ValidGuestRange(va, bytes) || bytes % 4 != 0) return Status::kInvalidArgument;
+    if (!Ready() || !ValidGuestRange(va, bytes) || bytes % 4 != 0) return Status::kInvalidArgument;
     if (const Status ring = EnsureUploadRing(); ring != Status::kOk) return ring;
 
     std::size_t done = 0;
@@ -779,7 +781,7 @@ Status GuestMemory::FillGuest(const GuestPageTable& table, std::uint64_t va, std
 }
 
 Status GuestMemory::ReadGuest(const GuestPageTable& table, std::uint64_t va, void* out, std::size_t bytes) {
-    if (!device_ || !out || bytes == 0 || bytes > kUploadSliceBytes) return Status::kInvalidArgument;
+    if (!Ready() || !out || bytes == 0 || bytes > kUploadSliceBytes) return Status::kInvalidArgument;
     if (!SlabRuns(table, va, bytes, &runs_scratch_)) return Status::kInvalidArgument;
     // Flush any queued async uploads/copies before reading back so readback observes them.
     if (batch_open_) {
@@ -842,7 +844,7 @@ Status GuestMemory::ReadGuest(const GuestPageTable& table, std::uint64_t va, voi
 }
 
 Status GuestMemory::CopyGuest(const GuestPageTable& table, std::uint64_t dst_va, std::uint64_t src_va, std::size_t bytes) {
-    if (!device_ || bytes == 0 || bytes % 4 != 0) return Status::kInvalidArgument;
+    if (!Ready() || bytes == 0 || bytes % 4 != 0) return Status::kInvalidArgument;
     if (dst_va == src_va) return Status::kOk;
     if (!SlabRuns(table, src_va, bytes, &runs_scratch_)) return Status::kInvalidArgument;
     if (!SlabRuns(table, dst_va, bytes, &dst_runs_scratch_)) return Status::kInvalidArgument;
