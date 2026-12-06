@@ -15,7 +15,13 @@ param(
     [string]$Root = (Resolve-Path "$PSScriptRoot\..\..").Path,
     [string]$Configuration = "Release",
     [string]$Certificate = "",
-    [string]$Password = ""
+    [string]$Password = "",
+    # The package's four-part version. CI passes `0.1.<run_number>.0` so every
+    # build is an *upgrade* over the last one: an in-place sideload/makeappx->
+    # Add-AppxPackage install replaces the app and keeps LocalState (the baked
+    # shader cache and the saves) instead of refusing the package as already
+    # installed or, worse, needing an uninstall that wipes them.
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -82,6 +88,29 @@ foreach ($dxcDll in @("dxc\dxil.dll", "dxc\dxcompiler.dll")) {
 }
 
 Copy-Item (Join-Path $Root "xbox\AppxManifest.xml") (Join-Path $layout "AppxManifest.xml")
+
+# --- the package version -----------------------------------------------------
+# The checked-in manifest stays at 0.1.0.0 so a diff is never a version bump;
+# the copy that gets packed carries the caller's version. Without -Version the
+# manifest's own version is used, which is what a local build did before.
+$packageVersion = "0.1.0.0"
+$manifestPath = Join-Path $layout "AppxManifest.xml"
+$manifestText = Get-Content -Raw -Path $manifestPath
+$manifestVersion = [regex]::Match($manifestText, 'Version="(\d+\.\d+\.\d+\.\d+)"').Groups[1].Value
+if ($manifestVersion) { $packageVersion = $manifestVersion }
+if ($Version) {
+    if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+        throw "-Version must be four numeric parts (a.b.c.d), got '$Version'"
+    }
+    foreach ($part in $Version.Split('.')) {
+        if ([int]$part -gt 65535) { throw "-Version part '$part' exceeds the 65535 an MSIX version allows" }
+    }
+    $packageVersion = $Version
+    $manifestText = [regex]::Replace($manifestText, 'Version="\d+\.\d+\.\d+\.\d+"',
+        "Version=`"$packageVersion`"", 1)
+    Set-Content -Path $manifestPath -Value $manifestText -NoNewline
+    Write-Host "package: version $packageVersion"
+}
 $assets = Join-Path $Root "xbox\Assets"
 Get-ChildItem -Path $assets -Filter *.png -ErrorAction SilentlyContinue |
     ForEach-Object { Copy-Item $_.FullName (Join-Path $layout "Assets\$($_.Name)") }
@@ -96,7 +125,7 @@ if ($LASTEXITCODE -ne 0) { throw "import audit failed; not packaging" }
 & (Join-Path $PSScriptRoot "check-manifest.ps1") -Root $Root
 if ($LASTEXITCODE -ne 0) { throw "manifest lint failed; not packaging" }
 
-$appx = Join-Path $out "bbxbox_0.1.0.0_x64.appx"
+$appx = Join-Path $out "bbxbox_${packageVersion}_x64.appx"
 # makeappx and signtool ship with the Windows SDK, side by side.
 $makeappx = Get-Command makeappx.exe -ErrorAction SilentlyContinue
 $sdkBin = ""
@@ -130,11 +159,12 @@ if (-not $vclibs) {
 Copy-Item $vclibs.FullName (Join-Path $dependencies $vclibs.Name) -Force
 
 # --- signing ----------------------------------------------------------------
-# A console will not install an unsigned package. With -Certificate the caller
-# supplies a .pfx; without it an ephemeral self-signed certificate is created for
-# this build, with the subject the manifest's Publisher states (CN=bbxbox), the
-# package is signed SHA-256, and the certificate is exported as bbxbox.cer so a
-# tester can install it on the console once.
+# A console will not install an unsigned package, and it will not upgrade one
+# whose publisher changed: the certificate's subject must match the manifest's
+# Publisher (CN=bbxbox), and the *same key* must sign every build that is meant
+# to replace the last one in place. The package is signed SHA-256 and the
+# certificate is exported as bbxbox.cer for the one-time
+# `certutil -addstore TrustedPeople bbxbox.cer` on the console.
 $signtool = if ($sdkBin) { Join-Path $sdkBin "signtool.exe" } else { "" }
 if (-not $signtool -or -not (Test-Path $signtool)) {
     $found = Get-ChildItem -Recurse -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -ErrorAction SilentlyContinue |
@@ -145,32 +175,72 @@ if (-not $signtool -or -not (Test-Path $signtool)) { throw "signtool.exe not fou
 
 $thumbprint = ""
 $cerPath = Join-Path $out "bbxbox.cer"
+
+# Where the signing key comes from, in order of authority:
+#
+#   1. -Certificate/-Password (a local build with its own key);
+#   2. XBOX_CERT_PFX_BASE64 + XBOX_CERT_PFX_PASSWORD (a repository secret, for a
+#      fork or a team that wants its own identity);
+#   3. xbox/dev-signing.pfx with password "devmode" - the checked-in Xbox Dev
+#      Mode key, so *every* CI run and every local build signs with the same
+#      identity and the console's TrustedPeople entry keeps working across
+#      upgrades (a new thumbprint per run is a new publisher to the console, and
+#      the install then needs an uninstall first - which takes LocalState, the
+#      baked shader cache and the saves with it).
+#
+# New-SelfSignedCertificate survives only as a last resort for a tree where the
+# committed key is missing, and it says so loudly: a per-run certificate is
+# exactly the failure mode this ordering exists to prevent.
+$pfxPath = ""
+$pfxPassword = ""
+$tempPfx = ""
 if ($Certificate) {
     if (-not (Test-Path $Certificate)) { throw "certificate not found: $Certificate" }
-    if ($Password) {
-        $secure = ConvertTo-SecureString -String $Password -AsPlainText -Force
-        $imported = Import-PfxCertificate -FilePath $Certificate -CertStoreLocation Cert:\CurrentUser\My -Password $secure
-    } else {
-        $imported = Import-PfxCertificate -FilePath $Certificate -CertStoreLocation Cert:\CurrentUser\My
-    }
-    $thumbprint = $imported.Thumbprint
+    $pfxPath = $Certificate
+    $pfxPassword = $Password
+} elseif ($env:XBOX_CERT_PFX_BASE64) {
+    $tempPfx = Join-Path ([System.IO.Path]::GetTempPath()) "bbxbox-ci-signing-$([guid]::NewGuid().ToString('N')).pfx"
+    [System.IO.File]::WriteAllBytes($tempPfx, [Convert]::FromBase64String($env:XBOX_CERT_PFX_BASE64))
+    $pfxPath = $tempPfx
+    $pfxPassword = if ($env:XBOX_CERT_PFX_PASSWORD) { $env:XBOX_CERT_PFX_PASSWORD } else { "" }
+    Write-Host "package: signing with XBOX_CERT_PFX_BASE64"
 } else {
-    # Reuse a certificate from an earlier build in this session rather than
-    # collecting one per push; the console only needs the first one installed.
-    $existing = Get-ChildItem Cert:\CurrentUser\My |
-        Where-Object { $_.Subject -eq "CN=bbxbox" -and $_.HasPrivateKey } | Select-Object -First 1
-    if ($existing) {
-        $thumbprint = $existing.Thumbprint
-    } else {
-        $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=bbxbox" `
-            -CertStoreLocation Cert:\CurrentUser\My -KeyUsage DigitalSignature `
-            -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(1) `
-            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
-        $thumbprint = $cert.Thumbprint
+    $committed = Join-Path $Root "xbox\dev-signing.pfx"
+    if (Test-Path $committed) {
+        $pfxPath = $committed
+        $pfxPassword = "devmode"
     }
+}
+
+try {
+    if ($pfxPath) {
+        if ($pfxPassword) {
+            $secure = ConvertTo-SecureString -String $pfxPassword -AsPlainText -Force
+            $imported = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $secure
+        } else {
+            $imported = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My
+        }
+        $thumbprint = $imported.Thumbprint
+        Write-Host "package: signing with $pfxPath (thumbprint $thumbprint)"
+    } else {
+        $existing = Get-ChildItem Cert:\CurrentUser\My |
+            Where-Object { $_.Subject -eq "CN=bbxbox" -and $_.HasPrivateKey } | Select-Object -First 1
+        if ($existing) {
+            $thumbprint = $existing.Thumbprint
+        } else {
+            Write-Warning "xbox/dev-signing.pfx is missing: generating a throwaway certificate. The console will treat this build as a different publisher and an in-place upgrade will need an uninstall, which deletes LocalState."
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=bbxbox" `
+                -CertStoreLocation Cert:\CurrentUser\My -KeyUsage DigitalSignature `
+                -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(10) `
+                -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
+            $thumbprint = $cert.Thumbprint
+        }
+    }
+    # The .cer always ships beside the package: it is what a console is told to
+    # trust once, and it must be the certificate that signed this build.
     Export-Certificate -Cert "Cert:\CurrentUser\My\$thumbprint" -FilePath $cerPath -Type CERT -Force | Out-Null
-    Write-Host "package: self-signed certificate CN=bbxbox, thumbprint $thumbprint"
-    Write-Host "package: install bbxbox.cer on the console once (certutil -addstore TrustedPeople bbxbox.cer)"
+} finally {
+    if ($tempPfx -and (Test-Path $tempPfx)) { Remove-Item -Force $tempPfx }
 }
 
 $signOut = & $signtool sign /fd SHA256 /sha1 $thumbprint $appx 2>&1

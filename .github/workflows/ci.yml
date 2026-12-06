@@ -300,11 +300,20 @@ jobs:
           exit 0
       - name: package + check imports
         shell: pwsh
+        # The package's version is the run number, so every build is an *upgrade*
+        # of the previous one: Add-AppxPackage replaces the app in place and keeps
+        # LocalState - the baked shader cache and the saves - instead of refusing
+        # the package as already installed. The signing key is repository-wide and
+        # committed (xbox/dev-signing.pfx, password "devmode"), so the certificate
+        # the console was told to trust does not change per run; XBOX_CERT_PFX_BASE64
+        # + XBOX_CERT_PFX_PASSWORD override it if a fork wants its own identity.
         env:
           GITHUB_ACTIONS: "true"
+          XBOX_CERT_PFX_BASE64: ${{ secrets.XBOX_CERT_PFX_BASE64 }}
+          XBOX_CERT_PFX_PASSWORD: ${{ secrets.XBOX_CERT_PFX_PASSWORD }}
         run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
-          & ./xbox/scripts/package.ps1 2>&1 | Tee-Object -FilePath build/package-step.log
+          & ./xbox/scripts/package.ps1 -Version "0.1.${{ github.run_number }}.0" 2>&1 | Tee-Object -FilePath build/package-step.log
           if ($LASTEXITCODE -ne 0) {
             # A parse error in the script itself never reaches its own annotation.
             $tail = (Get-Content build/package-step.log -Tail 150 -ErrorAction SilentlyContinue) -join "`n"

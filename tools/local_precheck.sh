@@ -216,6 +216,37 @@ fi
 if ! grep -q "bbxbox.cer" xbox/scripts/package.ps1; then
   fail "package.ps1 must export the signing certificate as bbxbox.cer"
 fi
+# A package that is signed by a different key every build is a package the
+# console will not upgrade in place: the install then needs an uninstall, and an
+# uninstall takes LocalState with it - the baked shader cache and the saves.
+# Hence one committed key, and a version that moves forward on every CI run.
+if [ ! -f xbox/dev-signing.pfx ]; then
+  fail "xbox/dev-signing.pfx is missing; every build would sign with a new throwaway key"
+fi
+if ! grep -q "dev-signing.pfx" xbox/scripts/package.ps1; then
+  fail "package.ps1 no longer falls back to the committed xbox/dev-signing.pfx"
+fi
+if ! grep -q 'Identity Version' xbox/scripts/check-manifest.ps1; then
+  fail "check-manifest.ps1 no longer checks the package version"
+fi
+if ! grep -q 'package.ps1 -Version "0.1.\${{ github.run_number }}.0"' .github/workflows/ci.yml; then
+  fail "ci.yml must build the package with -Version 0.1.<run_number>.0 so each run upgrades the last"
+fi
+if ! grep -q 'XBOX_CERT_PFX_BASE64' .github/workflows/ci.yml; then
+  fail "ci.yml must pass XBOX_CERT_PFX_BASE64 through to the package step"
+fi
+# The committed key has to be the manifest's publisher with a code-signing EKU,
+# or signtool signs a package the console refuses to install.
+if command -v openssl >/dev/null 2>&1; then
+  if ! openssl pkcs12 -in xbox/dev-signing.pfx -passin pass:devmode -legacy -nokeys 2>/dev/null \
+      | openssl x509 -noout -subject 2>/dev/null | grep -q "CN *= *bbxbox"; then
+    fail "xbox/dev-signing.pfx does not carry CN=bbxbox (the manifest's Publisher)"
+  fi
+  if ! openssl pkcs12 -in xbox/dev-signing.pfx -passin pass:devmode -legacy -nokeys 2>/dev/null \
+      | openssl x509 -noout -text 2>/dev/null | grep -q "Code Signing"; then
+    fail "xbox/dev-signing.pfx has no code-signing extended key usage"
+  fi
+fi
 
 # --- 5e. the shader toolchain -------------------------------------------------
 # The console app carries no shader compiler: every fixed pass is DXIL compiled on

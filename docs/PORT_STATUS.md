@@ -460,10 +460,23 @@ following are compile-verified rather than hoped for:
   `Microsoft.VCLibs.140.00` dependency the console requires), the six generated
   logos, a `.map` and a `.pdb`.
 
-The `.appx` is signed on the runner with an ephemeral self-signed certificate whose
-subject matches the manifest's publisher (`CN=bbxbox`), and `bbxbox.cer` plus the
-`Microsoft.VCLibs.x64.14.00.appx` framework package are produced next to it, so the
-artifact is the three files a console wants.
+The `.appx` is signed with the port's own committed key, `xbox/dev-signing.pfx`
+(password `devmode`, subject `CN=bbxbox`, code-signing EKU, PKCS#12 in the
+Windows-readable SHA1/3DES form). One key for every build is what makes an
+in-place upgrade work: a different thumbprint is a different publisher to the
+console, and the install then refuses the new package until the old one is
+uninstalled — which deletes `LocalState`, the baked shader cache and the saves.
+`XBOX_CERT_PFX_BASE64`/`XBOX_CERT_PFX_PASSWORD` override it if a fork wants its
+own identity; `New-SelfSignedCertificate` survives only as a last resort for a
+tree with the file deleted, and says so in the log. `bbxbox.cer`, exported from
+the certificate that signed the build, and the
+`Microsoft.VCLibs.x64.14.00.appx` framework package are produced next to it, so
+the artifact is the three files a console wants.
+
+The package version is the CI run number, `0.1.<run_number>.0`, written into the
+packed manifest by `package.ps1 -Version` (the checked-in manifest stays at
+`0.1.0.0` so a diff is never a version bump). Every run is therefore a higher
+version than the last and `Add-AppxPackage` upgrades in place.
 
 The import audit's own findings are recorded in the run's annotations: the
 notices are `LoadLibraryExW` (C++/WinRT's activation fallback, never called by
@@ -660,9 +673,11 @@ refused (or wrong) only on the console, and each one has an owner in the tree.
 The order is not negotiable, because each step's failure mode is different and
 only the previous step's log tells you which one you are looking at.
 
-1. **Install.** Sideload `bbxbox.cer` into *Trusted People*, then
+1. **Install.** Sideload `bbxbox.cer` into *Trusted People* **once** (the key
+   never changes, so this is not a per-build step), then
    `Microsoft.VCLibs.x64.14.00.appx`, then `bbxbox.appx` (Device Portal →
-   Apps, or Dev Mode). Pass: the tile appears and the app activates — that is
+   Apps, or Dev Mode). Later builds install straight over the previous one and
+   keep `LocalState`. Pass: the tile appears and the app activates — that is
    `bbxbox.App` through `bbxbox.def`, the manifest, and the framework
    dependency, nothing of the port yet.
 2. **Launch with no dump.** Pass: the view and the HUD draw, the launcher says
