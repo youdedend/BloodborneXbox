@@ -445,8 +445,14 @@ Status GuestMemory::Create(Device& device, Budget& budget, const GuestPlan& plan
     const std::vector<std::uint8_t> bytes = plan.table.Bytes();
     if (bytes.empty() || bytes.size() % 4 != 0) return Status::kInvalidArgument;
     D3D12_RESOURCE_DESC desc = RawBuffer(bytes.size());
+    // Created in the state the filling copy writes in, not COMMON. COMMON would
+    // work - D3D12 implicitly decays it for both the copy and the shader read -
+    // but it leaves the table in a state that matches neither of the two things
+    // done to it, and a debug-layer run says so. The explicit
+    // COPY_DEST -> ALL_SHADER_RESOURCE below, in the same list as the copy, is the
+    // same shape as the srv_ring's snapshots: the resource says what it is.
     if (const Status status = CreateAccountedBuffer(device_, desc, D3D12_HEAP_TYPE_DEFAULT,
-            D3D12_RESOURCE_STATE_COMMON, buffer_budget_, page_table_); status != Status::kOk) return status;
+            D3D12_RESOURCE_STATE_COPY_DEST, buffer_budget_, page_table_); status != Status::kOk) return status;
     BudgetAccount boot_upload(budget, Owner::kHeaps);
     ComPtr<ID3D12Resource> upload;
     if (const Status status = CreateAccountedBuffer(device_, desc, D3D12_HEAP_TYPE_UPLOAD,
@@ -512,6 +518,11 @@ Status GuestMemory::Create(Device& device, Budget& budget, const GuestPlan& plan
         return Status::kOutOfMemory;
     }
     list->CopyBufferRegion(page_table_.Get(), 0, upload.Get(), 0, bytes.size());
+    // Written once, then read by every dispatch until the process ends: the one
+    // barrier the table needs, in the list that fills it.
+    const D3D12_RESOURCE_BARRIER page_table_barrier =
+        Transition(page_table_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    list->ResourceBarrier(1, &page_table_barrier);
     list->Close();
     ID3D12CommandList* lists[] = {list.Get()};
     const std::uint64_t value = owner_->ExecuteAndSignal(lists, 1);

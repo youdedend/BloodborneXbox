@@ -54,6 +54,10 @@ public:
         std::uint64_t bindings_null = 0;    // space-1 plans with null V#
         std::uint64_t target_clears = 0;    // ClearRenderTargetView / ClearDepthStencilView executed
         std::uint64_t target_copies = 0;    // render-target CopyResource executed
+        // Refused because the GPU stopped: the device's progress watch latched a
+        // hang (bbx_gpu_watch.h), so a draw recorded now would only grow a queue
+        // that is already wedged.
+        std::uint64_t halted = 0;
     };
 
     GuestGraphics();
@@ -109,6 +113,22 @@ public:
                                  bbx::d3d12::ComPtr<ID3D12Resource>* out_resource, DXGI_FORMAT* out_format) const;
 
     [[nodiscard]] std::string Report() const;
+    // The counts as a copy, for the per-frame diagnostic (bbx_gpu_watch.h's
+    // GpuFrameDiag), read from the presenting thread.
+    [[nodiscard]] Counts Stats() const;
+    // Wall-clock milliseconds the last batch took to close and hand to the queue.
+    [[nodiscard]] std::uint64_t LastSubmitMs() const;
+    // Microseconds the last CreateGraphicsPipelineState took.
+    [[nodiscard]] std::uint64_t LastPsoUs() const;
+    // The cache keys of the most recent draw's two stages: what to compare
+    // against the bake's manifest when a frame goes wrong.
+    [[nodiscard]] std::uint64_t LastVsKey() const;
+    [[nodiscard]] std::uint64_t LastPsKey() const;
+    // The cumulative counts the last batch published (drawn, PSOs): the frame
+    // diagnostic's deltas are taken from these, so it never reads the recording
+    // thread's own fields.
+    [[nodiscard]] std::uint64_t Drawn() const;
+    [[nodiscard]] std::uint64_t PsosCreated() const;
     // Retires evicted PSOs, evicted targets, and completed command allocators.
     void OnFrame(std::uint64_t completed);
 

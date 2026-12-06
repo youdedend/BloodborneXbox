@@ -297,7 +297,11 @@ void host_gpu_flush() {
         if (snap.fence_submitted) target = snap.fence_submitted(snap.user);
     }
     if (target > 0 && snap.fence_wait) {
-        (void)snap.fence_wait(snap.user, target, 4000ull);
+        // The guest thread's own fence wait, on the flip's behalf: bounded at the
+        // device's 1.5 s budget (d3d12::Device::kFenceTimeoutMs) rather than 4.
+        // Four seconds spent here on a stopped GPU are four seconds in which the
+        // presenting thread's presents never happen, which is the freeze.
+        (void)snap.fence_wait(snap.user, target, 1500ull);
     }
 }
 

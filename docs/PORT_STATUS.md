@@ -194,7 +194,8 @@ when the folder exists) and `modded_eboot_ok` (`[dump] modded_eboot`, off by
 default, offered *only* with the overlay on, and marked dangerous because it
 loads a v1.09 eboot whose SHA-256 is not the pinned one — `BBHOST_ANY_EBOOT`'s
 meaning, and the digest is logged either way). Four new tests cover the four
-states. 195 host tests green.
+states, and the whole suite is green (the count lives in "Verified here", where the
+precheck compares it with what the build printed).
 **The host layer and the guest's own code compile too, as two more libraries.**
 `bbhost_host` is thirty-one translation units of `src/host` (upstream's own
 `host/gpu_stub.cpp` covers the entire `host_gpu_*` surface with no Vulkan at
@@ -566,15 +567,30 @@ run has to show before "boots" may be written down.
 
 ## Verified here (build machine)
 
-* **317 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
+* **384 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
   stream, untile, precompile, barriers, dump layout, ini, launcher, chords/keyboard, overlay, spill,
   guest-memory ledger (W^X), caps, PSO cache, tessellation policy, display plan, the shader manifest,
+  the GPU-progress watch (`tests/gpu_watch_test.cpp`: stall, hang, idle-is-not-silence, the present
+  gate, the frame diagnostic's thresholds and its format),
   and the guest core's own invariants (SHA-256 against the NIST vectors, the NID table, the TEB slot
   arithmetic, the `fs:[0]` → `gs:[disp]` rewrite over a synthetic segment including the stack-cookie
   read it must not touch, and `HostPacedFile` committing by rename), and the console's guest-memory
   map (`tests/guest_mem_test.cpp`: every window's pages walk to the slab and offset the shaders compute,
   the guard page catches the unmapped ones, the plan stays inside the slab table, and the root signature
   is 4 DWORDs with the registers the emitted shaders declare).
+* **A stopped GPU is diagnosed, not frozen.** `src/host/d3d12/bbx_gpu_watch.{h,cpp}` decides the
+  present from the fence timeline: ≤ 250 ms of silence is a normal frame, ≥ 250 ms is a stall that is
+  logged and still presented, ≥ 1500 ms is a hang that latches the device lost once and refuses new
+  work. `Present` is submitted with `DXGI_PRESENT_DO_NOT_WAIT`, so a full queue becomes a counted
+  `DXGI_ERROR_WAS_STILL_DRAWING` skip instead of a kernel-driver wait; every fence wait is bounded at
+  1.5 s and sliced at 50 ms; the frame that goes wrong writes a flushed, mirrored line naming the
+  frame, its fence, its draws and PSO keys, the batch and present milliseconds, and
+  `GetDeviceRemovedReason()`. See `docs/d3d12-backend.md` §5.
+* **The stall line no longer prints garbage.** `host_gpu_pipeline_time_us`, `host_gpu_pipeline_work`
+  and `host_gpu_texture_time_us` in `bbhost_bridge.cpp` had empty bodies over array out-parameters;
+  upstream reads the arrays unconditionally, so `loader.log.txt` carried
+  `texture ms: images 1609400428800000` — a stack address, not a duration. They zero the arrays now,
+  and `tools/local_precheck.sh` refuses an empty body over an array out-parameter (5h).
 * **The fSELF unwrapper is checked against the real dump, not only fixtures.** Eleven cases cover plain ELF,
   stored and zlib segments, blocked zlib segments, a corrupt stream, a truncated wrapper, a wrapper whose
   segments are already in place, no-inflate builds and a retail-signed SELF; each synthetic fixture zeroes the

@@ -7,6 +7,19 @@
 #include "xbox/platform/log.h"
 
 namespace bbx::d3d12 {
+namespace {
+
+// DXGI's "the compositor still owns every buffer, nothing was presented" answer
+// to the non-blocking form of Present. It is a *skip*, not a failure: the frame
+// stays on the screen and the next one replaces it.
+constexpr HRESULT kDxgiWasStillDrawing = static_cast<HRESULT>(0x887A000AL);
+// ... and the two ways a swapchain says the flags it was handed are not a legal
+// combination for it (a console that does not implement DO_NOT_WAIT answers
+// E_INVALIDARG; a swapchain in a state that refuses a flag answers
+// DXGI_ERROR_INVALID_CALL).
+constexpr HRESULT kDxgiInvalidCall = static_cast<HRESULT>(0x887A0001L);
+
+}  // namespace
 
 Swapchain::~Swapchain() { Destroy(); }
 
@@ -14,6 +27,9 @@ Status Swapchain::Create(Device& device, IUnknown* core_window, const platform::
                          bool allow_tearing) {
     Destroy();
     first_present_done_ = false;
+    non_blocking_ok_ = true;
+    presents_ = 0;
+    skipped_ = 0;
     if (core_window == nullptr) {
         bbx::platform::LogMirroredMessage(
             bbx::platform::Level::kError,
@@ -234,25 +250,76 @@ Status Swapchain::Present(bool vsync) {
             static_cast<unsigned long>(E_INVALIDARG));
         return Status::kInvalidArgument;
     }
+    // The gate first: a device the watch has latched out, or a lost device, must
+    // never reach DXGI Present. On a console that call does not fail, it waits -
+    // inside the kernel driver, behind the shell's compositor - which is the
+    // frozen console this check exists to make impossible.
+    // The gate is read before the flags are built, so the non-blocking decision
+    // and the watch cannot disagree: `do_not_wait` is the watch's answer, not a
+    // second policy set here.
+    PresentGate gate{};
+    gate.do_not_wait = true;  // no device to ask: present as the healthy case does
+    if (device_ != nullptr) {
+        bool skipped = false;
+        gate = device_->PresentDecision(&skipped);
+        if (!gate.present || device_->DeviceLost()) {
+            ++skipped_;
+            if (!gate_logged_ || last_gate_why_ != gate.why) {
+                gate_logged_ = true;
+                last_gate_why_ = gate.why;
+                Log("Present refused: %s (%s); the frame stays on the TV", gate.why,
+                    device_->DescribeHealth().c_str());
+            }
+            return Status::kDeviceLost;
+        }
+    }
+
     // A flip-model swapchain with ALLOW_TEARING may only pass the tearing flag
     // with sync interval 0; the reverse pair is E_INVALIDARG.
     const UINT sync_interval = vsync ? 1u : 0u;
-    const UINT flags = (!vsync && tearing_allowed_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+    UINT flags = (!vsync && tearing_allowed_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+    if (non_blocking_ok_ && gate.do_not_wait) { flags |= DXGI_PRESENT_DO_NOT_WAIT; }
     const bool is_first = !first_present_done_;
     if (is_first) {
         bbx::platform::LogMirroredMessage(
             bbx::platform::Level::kInfo,
-            "d3d12: first Present enter (sync_interval=%u, flags=0x%X)",
-            sync_interval, flags);
+            "d3d12: first Present enter (sync_interval=%u, flags=0x%X, do_not_wait=%d)",
+            sync_interval, flags, non_blocking_ok_ ? 1 : 0);
     }
-    const HRESULT hr = swapchain_->Present(sync_interval, flags);
+    HRESULT hr = swapchain_->Present(sync_interval, flags);
     if (is_first) {
         first_present_done_ = true;
         bbx::platform::LogMirroredMessage(
             hr == S_OK ? bbx::platform::Level::kInfo : bbx::platform::Level::kError,
             "d3d12: first Present exit (hr=0x%08lX)",
             static_cast<unsigned long>(hr));
-    } else if (hr != S_OK) {
+    }
+    // The swapchain refused the non-blocking flag outright: remember it, say so
+    // once, and present again without it (this one call may block, and nothing
+    // after it will).
+    if ((hr == E_INVALIDARG || hr == kDxgiInvalidCall) && non_blocking_ok_) {
+        non_blocking_ok_ = false;
+        flags &= ~static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT);
+        Log("Present refused DXGI_PRESENT_DO_NOT_WAIT (hr=0x%08lX); presenting synchronously from now on "
+            "(the swapchain's answer, not the port's)",
+            static_cast<unsigned long>(hr));
+        hr = swapchain_->Present(sync_interval, flags);
+    }
+    if (hr == kDxgiWasStillDrawing) {
+        // Not a failure: every back buffer is still the compositor's, so this
+        // flip is skipped and the next one replaces it. The queue is watched by
+        // the device's own fence, not by this count.
+        ++skipped_;
+        if (skipped_ <= 3 || (skipped_ % 600) == 0) {
+            bbx::platform::LogMirroredMessage(
+                bbx::platform::Level::kWarn,
+                "d3d12: present skipped (%llu so far, sync_interval=%u): the compositor still holds every "
+                "buffer",
+                static_cast<unsigned long long>(skipped_), sync_interval);
+        }
+        return Status::kOk;
+    }
+    if (hr != S_OK && !is_first) {
         bbx::platform::LogMirroredMessage(
             bbx::platform::Level::kError,
             "d3d12: Present exit (hr=0x%08lX, sync_interval=%u, flags=0x%X)",
@@ -266,6 +333,7 @@ Status Swapchain::Present(bool vsync) {
         Log("Present(%u, %u) failed: 0x%08lX", sync_interval, flags, static_cast<unsigned long>(hr));
         return FromHresult(hr);
     }
+    ++presents_;
     return Status::kOk;
 }
 
@@ -276,6 +344,8 @@ void Swapchain::Destroy() {
     swapchain_.Reset();
     device_ = nullptr;
     first_present_done_ = false;
+    gate_logged_ = false;
+    last_gate_why_ = "ok";
 }
 
 }  // namespace bbx::d3d12

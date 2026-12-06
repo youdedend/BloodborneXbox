@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 
 #include "src/host/d3d12/bbx_d3d12.h"
 #include "xbox/platform/display.h"
@@ -51,7 +52,19 @@ public:
     Status Resize(const platform::OutputPlan& plan);
 
     // `sync_interval` 1 with vsync, 0 for the tearing path when it is allowed.
+    //
+    // Never blocks: the port asks DXGI for the non-waiting form of Present
+    // (DXGI_PRESENT_DO_NOT_WAIT) and treats DXGI_ERROR_WAS_STILL_DRAWING as "the
+    // compositor still owns every buffer, skip this flip". A blocking Present on
+    // a wedged queue is a frozen console - see bbx_gpu_watch.h - so the only
+    // blocking path left is the one-time fallback for a swapchain that refuses
+    // the flag (logged, then never asked again).
     Status Present(bool vsync);
+    // Successful presents (S_OK) and flips skipped because the compositor still
+    // had every buffer (DXGI_ERROR_WAS_STILL_DRAWING), for the frame diagnostic.
+    [[nodiscard]] std::uint64_t Presents() const { return presents_; }
+    [[nodiscard]] std::uint64_t PresentSkips() const { return skipped_; }
+    [[nodiscard]] bool NonBlockingPresent() const { return non_blocking_ok_; }
 
     [[nodiscard]] IDXGISwapChain3* Get() const { return swapchain_.Get(); }
     [[nodiscard]] std::uint32_t Width() const { return width_; }
@@ -83,6 +96,15 @@ private:
     std::uint32_t buffer_count_ = kBufferCount;
     bool tearing_allowed_ = false;
     bool first_present_done_ = false;
+    // Cleared when DXGI refuses DXGI_PRESENT_DO_NOT_WAIT, so the refusal is one
+    // log line and not one per frame.
+    bool non_blocking_ok_ = true;
+    std::uint64_t presents_ = 0;
+    std::uint64_t skipped_ = 0;
+    // The gate's last refusal, so a hung device is one log line and not 60 a
+    // second while the process exits.
+    bool gate_logged_ = false;
+    std::string last_gate_why_ = "ok";
 };
 
 }  // namespace bbx::d3d12

@@ -29,6 +29,7 @@
 #include "src/host/d3d12/bbx_budget.h"
 #include "src/host/d3d12/bbx_fence.h"
 #include "src/host/d3d12/bbx_d3d12.h"
+#include "src/host/d3d12/bbx_gpu_watch.h"
 
 namespace bbx::d3d12 {
 
@@ -40,6 +41,11 @@ struct DeviceDesc {
     // The budget's limit, 5,120 MiB in Game Mode. Passed in rather than queried:
     // the console reports a *system* budget that includes the shell.
     std::uint64_t limit_bytes = kGameModeLimit;
+    // When an outstanding submission becomes a stall (a log line) and a hang (the
+    // device is latched out and the process exits). The defaults are the
+    // console's: 250 ms is a hitch worth reporting, 1500 ms with no completion at
+    // all is a wedged queue.
+    GpuHealthConfig health{};
 };
 
 class Device {
@@ -54,6 +60,10 @@ public:
     static constexpr std::uint32_t kSamplerDescriptors = 2048;
     static constexpr std::uint32_t kRtvDescriptors = 64;
     static constexpr std::uint32_t kDsvDescriptors = 16;
+    // The fence budget for every wait the port makes: 1.5 s. A GPU that has not
+    // retired a submission in a second and a half has stopped, and waiting
+    // longer is what turned a wedged queue into a frozen console.
+    static constexpr std::uint32_t kFenceTimeoutMs = 1500;
 
     Device() = default;
     ~Device();
@@ -84,13 +94,44 @@ public:
     [[nodiscard]] ID3D12CommandAllocator* FrameAllocator() const { return frames_[frame_].Get(); }
     [[nodiscard]] std::uint32_t FrameIndex() const { return frame_; }
     void MarkFrameSubmitted(std::uint64_t fence) { frame_fences_[frame_] = fence; }
-    bool WaitForFrameSlot(std::uint32_t timeout_ms = 8000) {
+    // The frame slot's allocator is recycled only when the GPU has finished the
+    // submission that used it. This wait is bounded at 1.5 s - not 8 - because it
+    // runs at the top of every presented frame: an unbounded frame-slot wait is
+    // a frozen compositor in exactly the case it exists for.
+    bool WaitForFrameSlot(std::uint32_t timeout_ms = kFenceTimeoutMs) {
         const std::uint64_t fence = frame_fences_[frame_];
         return fence == 0 || WaitFor(fence, timeout_ms);
     }
     void NextFrame() { frame_ = (frame_ + 1) % kFrameCount; }
     [[nodiscard]] Budget& Memory() { return *budget_; }
     [[nodiscard]] const Budget& Memory() const { return *budget_; }
+    // ---------------------------------------------------------------------
+    // The GPU progress watch (bbx_gpu_watch.h). `SampleHealth` reads the fence,
+    // feeds the watch, and latches the device out (DXGI_ERROR_DEVICE_HUNG) the
+    // moment the watch calls it a hang: from that point on nothing is submitted,
+    // nothing is presented, and every wait returns at once.
+    GpuHealthSample SampleHealth();
+    // The present decision for this instant: sample, then answer with the gate.
+    // A `present == false` answer is "do not touch DXGI Present this frame".
+    PresentGate PresentDecision(bool* skipped = nullptr);
+    // True once the device is lost or the watch latched a hang. Every submission
+    // path checks it, so a wedged queue stops growing.
+    [[nodiscard]] bool Halted() const {
+        return device_lost_.load(std::memory_order_acquire) ||
+               watch_hung_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] GpuHealth Health() const { return watch_.Health(); }
+    // The last sample, for a caller that wants the silence and the outstanding
+    // count as well as the verdict (the frame diagnostic does).
+    [[nodiscard]] GpuHealthSample LastHealth() const { return watch_.Last(); }
+    // True once the GPU has stopped making progress (a reportable stall) or is
+    // gone: the guest's submit paths use it to decide whether a batch is worth
+    // logging.
+    [[nodiscard]] bool Stalled() const {
+        return device_lost_.load(std::memory_order_acquire) || watch_.Stalled();
+    }
+    [[nodiscard]] std::string DescribeHealth() const { return watch_.Describe(); }
+
     [[nodiscard]] bool IsUma() const { return uma_; }
     [[nodiscard]] bool TearingSupported() const { return tearing_supported_; }
     [[nodiscard]] bool DeviceLost() const { return device_lost_.load(std::memory_order_acquire) ||
@@ -118,9 +159,10 @@ public:
     // ID3D12CommandQueue (which is not free-threaded in Direct3D 12).
     std::uint64_t ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count);
     std::uint64_t Signal();
-    // Waits until `value` is complete. False on device loss or a timeout
-    // (a hung GPU, which the caller reports as a lost device).
-    bool WaitFor(std::uint64_t value, std::uint32_t timeout_ms = 4000);
+    // Waits until `value` is complete. False on device loss, a latched hang, or
+    // the bounded timeout (`kFenceTimeoutMs` by default) - all three mean "the
+    // caller must not rely on anything the GPU was given".
+    bool WaitFor(std::uint64_t value, std::uint32_t timeout_ms = kFenceTimeoutMs);
     // Waits until everything submitted so far is done; used before releasing
     // resources and before the process exits.
     bool WaitIdle();
@@ -161,6 +203,10 @@ private:
         std::shared_ptr<void> payload;
     };
     FenceRetirement<RetiredRegion> retired_regions_;
+    // The watch's latch, mirrored as an atomic so `Halted()` is one load on the
+    // hot path instead of a mutex on every draw.
+    std::atomic<bool> watch_hung_{false};
+    GpuProgressWatch watch_;
     std::array<ComPtr<ID3D12CommandAllocator>, kFrameCount> frames_{};
     std::array<std::uint64_t, kFrameCount> frame_fences_{};
     std::uint32_t frame_ = 0;

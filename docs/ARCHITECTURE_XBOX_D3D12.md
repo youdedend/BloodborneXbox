@@ -271,3 +271,32 @@ Nothing here is free, so the budget says where it goes: no compile on the render
 writes per draw (bindless table indices), no pipeline library load, no tessellation hang, and a
 swapchain at the TV's size instead of a 1080p one upscaled twice. The frame accounting is in
 `docs/memory-budget.md` §6 and `docs/porting-plan.md` §5.
+
+## 10. A stopped GPU is diagnosed, not waited on
+
+The freeze that ended the first real guest draw was not a slow frame. `IDXGISwapChain3::Present` on a
+flip-model swapchain waits for a back buffer to come free, and on a console that wait is inside the
+kernel-mode driver: presents 58473 → 58478 → 58479, then the presenting thread sat in
+`EndFrame_Present` for five seconds until the watchdog exited the process. Nothing in the port could
+see the wait, because there was nothing to see — no fence, no HRESULT, no line of log.
+
+Two rules follow, and both are enforced in code:
+
+1. **No unbounded wait on a submission path.** Every fence wait takes `Device::kFenceTimeoutMs`
+   (1.5 s), is cut into 50 ms slices, and samples the watch between them, so a wedge is discovered in
+   one slice rather than at the end of the budget. There is no `INFINITE` in
+   `device.cpp`/`replay.cpp`/`swapchain.cpp` and `tools/local_precheck.sh` refuses one that returns.
+2. **No present while the GPU has stopped retiring work.** `src/host/d3d12/bbx_gpu_watch.{h,cpp}`
+   decides from the timeline fence alone: ≤ 250 ms of silence with work outstanding is an ordinary
+   frame (presented with `DXGI_PRESENT_DO_NOT_WAIT`), ≥ 250 ms is a stall that is logged and still
+   presented, ≥ 1500 ms latches a hang, which marks the device lost once
+   (`DXGI_ERROR_DEVICE_HUNG`), refuses new submissions and returns `Status::kDeviceLost` to the
+   presenting thread so the process can exit to the dashboard instead of holding the shell's
+   compositor hostage. An empty queue is never silence: a title between two batches is not a hang.
+
+The cost is one fence read and one present flag per frame, plus the first twenty frames' diagnostic
+lines — `FormatGpuFrameDiag` names the flip, its fence, its draws and dispatches, the PSO build that
+cost the milliseconds, and `GetDeviceRemovedReason()`, flushed and mirrored to `errors.log`. That is
+the difference between a five-second watchdog window and a line that says which flip began the hang.
+The swapchain and barrier details are in `docs/d3d12-backend.md` §5–6; the state machine's transitions
+are pinned on the build machine by `tests/gpu_watch_test.cpp`.

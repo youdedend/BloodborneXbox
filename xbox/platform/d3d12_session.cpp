@@ -11,6 +11,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/host/d3d12/bbx_gpu_watch.h"
 #include "src/host/d3d12/device.h"
 #include "src/host/d3d12/pipeline.h"
 #include "src/host/d3d12/replay.h"
@@ -330,6 +332,56 @@ struct D3d12Session::Impl {
         d3d12::SetGuestGpuBinding(&guest_binding);
     }
 
+    // The frame's own line (bbx_gpu_watch.h's GpuFrameDiag): the fence, the
+    // health the watch reported, what the guest submitted, and how long the
+    // present took. Written for the first twenty frames of a boot and for every
+    // frame that went wrong, so the next console run names the flip a hang began
+    // on instead of leaving the watchdog's five-second window as the only clue.
+    std::uint64_t diag_prev_draws = 0;
+    std::uint64_t diag_prev_dispatches = 0;
+    void LogFrameDiag(std::uint64_t end_frame_ms, bool present_skipped) {
+        d3d12::GpuFrameDiag diag{};
+        diag.frame = replay.Stats().frames;
+        const d3d12::GpuHealthSample health = device.LastHealth();
+        diag.submitted = device.SubmittedValue();
+        diag.completed = device.CompletedValue();
+        diag.end_frame_ms = end_frame_ms;
+        diag.draws = guest_graphics.Drawn();
+        diag.dispatches = guest_compute.Ran();
+        diag.draws_frame = diag.draws >= diag_prev_draws ? diag.draws - diag_prev_draws : 0;
+        diag.dispatches_frame =
+            diag.dispatches >= diag_prev_dispatches ? diag.dispatches - diag_prev_dispatches : 0;
+        diag.pso_created = guest_graphics.PsosCreated();
+        diag.pso_last_us = guest_graphics.LastPsoUs();
+        diag.untile_dispatches = replay.Stats().dispatches;
+        diag.slabs_resident = guest_memory.SlabsResident();
+        diag.vs_key = guest_graphics.LastVsKey();
+        diag.ps_key = guest_graphics.LastPsKey();
+        {
+            std::lock_guard<std::mutex> lk(frame_mutex);
+            diag.guest_frames = static_cast<std::uint32_t>(
+                guest_frames > 0xffffffffull ? 0xffffffffull : guest_frames);
+            diag.guest_frames_dropped = static_cast<std::uint32_t>(
+                guest_frames_dropped > 0xffffffffull ? 0xffffffffull : guest_frames_dropped);
+        }
+        diag.health = health.health;
+        diag.silent_ms = health.silent_ms;
+        diag.outstanding = static_cast<std::uint32_t>(
+            health.outstanding > 0xffffffffull ? 0xffffffffull : health.outstanding);
+        diag.removed_reason = static_cast<long>(device.RemovedReason());
+        diag.present_skipped = present_skipped;
+        diag_prev_draws = diag.draws;
+        diag_prev_dispatches = diag.dispatches;
+        if (!d3d12::GpuFrameDiagWanted(diag)) { return; }
+        const bool healthy = (diag.health == d3d12::GpuHealth::kOk || diag.health == d3d12::GpuHealth::kIdle) &&
+                             diag.removed_reason == 0 && diag.end_frame_ms < 250 && !diag.present_skipped;
+        // Flushed *before* the next frame: a hang takes the log with it otherwise.
+        // Mirrored and flushed: a hang takes an unflushed line with it, and this
+        // is the line that says which flip began the hang.
+        LogMirroredMessage(healthy ? Level::kInfo : Level::kWarn, "d3d12: %s",
+                           d3d12::FormatGpuFrameDiag(diag).c_str());
+    }
+
     void FillReport() {
         report.ready = ready;
         report.uma = device.IsUma();
@@ -635,7 +687,12 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         impl.ready = false;
         impl.report.ready = false;
         impl.report.status = d3d12::Status::kDeviceLost;
-        LogMessage(Level::kError, "d3d12: device removed; the HUD stops here");
+        // Mirrored and flushed: the caller terminates the process a few lines
+        // later (main.cpp's DrawFrame), and an unflushed line goes with it. The
+        // watch's own sentence is what says whether this was a hang or a driver
+        // fault, and how long the GPU had been quiet.
+        LogMirroredMessage(Level::kError, "d3d12: device removed; the HUD stops here (%s)",
+                           impl.device.DescribeHealth().c_str());
         return d3d12::Status::kDeviceLost;
     }
     impl.present_phase.store("BeginFrame", std::memory_order_relaxed);
@@ -798,7 +855,15 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         return status;
     }
     impl.present_phase.store("EndFrame_Present", std::memory_order_relaxed);
+    // The span that used to freeze the console: close + submit + Present. It is
+    // measured and reported, because "present 412 ms" next to the flip number is
+    // the difference between a diagnosis and a five-second watchdog window.
+    const auto end_frame_started = std::chrono::steady_clock::now();
     const d3d12::Status presented = impl.replay.EndFrame(vsync);
+    const std::uint64_t end_frame_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - end_frame_started)
+            .count());
     if (present_direct_rt != nullptr) {
         impl.retired_present_targets.push_back(
             {std::move(present_direct_rt), impl.device.SubmittedValue()});
@@ -828,6 +893,7 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         }
         impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
     }
+    impl.LogFrameDiag(end_frame_ms, !impl.replay.LastFramePresented());
     impl.present_phase.store("idle", std::memory_order_relaxed);
     return presented;
 }

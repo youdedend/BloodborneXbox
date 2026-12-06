@@ -654,8 +654,13 @@ Status Replay::DrawPresentDirect(ID3D12Resource* src_rt, DXGI_FORMAT format, std
     state = D3D12_RESOURCE_STATE_RENDER_TARGET;
 
     // Sample the native GPU render target directly without CPU copy or UntileCs.
-    (void)TransitionBarrier(src_rt, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    // Both halves of this trip are checked and both are undone: GuestGraphics
+    // hands the target in as an RTV and expects it back that way, so a barrier
+    // that failed here would leave a texture in a state the next draw into it does
+    // not name - which is the shape of a genuine GPU hang, not a cosmetic one.
+    const Status to_srv = TransitionBarrier(src_rt, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (to_srv != Status::kOk) { return to_srv; }
 
     const std::uint32_t slot = device_->FrameIndex() % static_cast<std::uint32_t>(direct_frame_srvs_.size());
     const Slice& direct_srv = direct_frame_srvs_[slot];
@@ -690,9 +695,8 @@ Status Replay::DrawPresentDirect(ID3D12Resource* src_rt, DXGI_FORMAT format, std
     command_list_->DrawInstanced(3, 1, 0, 0);
 
     // Restore the native render target to GuestGraphics' invariant RENDER_TARGET state.
-    (void)TransitionBarrier(src_rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                            D3D12_RESOURCE_STATE_RENDER_TARGET);
-    return Status::kOk;
+    return TransitionBarrier(src_rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                             D3D12_RESOURCE_STATE_RENDER_TARGET);
 }
 
 Status Replay::UploadGlyphAtlas(const std::uint8_t* coverage, std::uint32_t width,
@@ -940,8 +944,14 @@ Status Replay::DispatchUntile(const UntilePlan& plan, ID3D12Resource* tiled_sour
 Status Replay::EndFrame(bool vsync) {
     if (!in_frame_) { return Status::kInvalidArgument; }
     in_frame_ = false;
+    last_frame_presented_ = false;
     ID3D12Resource* buffer = swapchain_->CurrentBackBuffer();
     if (buffer == nullptr) { return Status::kUnavailable; }
+    // A device the watch has latched out (or one DXGI removed) gets no more work
+    // from this frame: the command list stays closed, the allocator it used is
+    // recycled when the device is destroyed, and the caller is told the truth so
+    // the process can exit instead of feeding a wedged queue.
+    if (device_->Halted()) { return Status::kDeviceLost; }
     const std::uint32_t index = swapchain_->CurrentIndex();
     D3D12_RESOURCE_STATES& state = buffer_state_[index % buffer_state_.size()];
     const Status transition = TransitionBarrier(buffer, state, D3D12_RESOURCE_STATE_PRESENT);
@@ -949,9 +959,11 @@ Status Replay::EndFrame(bool vsync) {
     state = D3D12_RESOURCE_STATE_PRESENT;
     const Status submitted = CloseAndSubmit();
     if (submitted != Status::kOk) { return submitted; }
-    if (device_->DeviceLost()) { return Status::kDeviceLost; }
+    if (device_->Halted()) { return Status::kDeviceLost; }
+    const std::uint64_t presents_before = swapchain_->Presents();
     const Status present = swapchain_->Present(vsync);
     if (present != Status::kOk) { return present; }
+    last_frame_presented_ = swapchain_->Presents() > presents_before;
     ++stats_.frames;
     device_->NextFrame();
     return Status::kOk;

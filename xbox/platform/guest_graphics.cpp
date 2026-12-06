@@ -32,6 +32,7 @@
 #include "xbox/platform/guest_graphics.h"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -67,6 +68,8 @@ namespace bbx::platform {
 namespace {
 
 using bbx::d3d12::ComPtr;
+using bbx::d3d12::GpuHealthName;
+using bbx::d3d12::GpuHealthSample;
 using bbx::d3d12::ConsoleContainerStage;
 using bbx::d3d12::ConsoleStageKey;
 using bbx::d3d12::DrawBlendFactor;
@@ -522,6 +525,25 @@ struct GuestGraphics::Impl {
     std::unordered_set<std::uint64_t> logged_binding_refusals;
     Counts counts;
     std::uint64_t completed = 0;
+    // The last batch's close+submit, the last PSO build and the keys of the last
+    // draw: guest_graphics.h's diagnostic accessors.
+    std::uint64_t last_submit_ms = 0;
+    std::uint64_t last_pso_us = 0;
+    std::uint64_t last_vs_key = 0;
+    std::uint64_t last_ps_key = 0;
+    // The same numbers again as single atomics, published at the end of every
+    // batch: the presenting thread reads them for the frame's diagnostic line
+    // (bbx_gpu_watch.h's GpuFrameDiag) while this thread keeps recording, and a
+    // read of one word is not a data race. Everything above stays this thread's.
+    std::atomic<std::uint64_t> diag_drawn{0};
+    std::atomic<std::uint64_t> diag_psos{0};
+    std::atomic<std::uint64_t> diag_pso_us{0};
+    std::atomic<std::uint64_t> diag_vs_key{0};
+    std::atomic<std::uint64_t> diag_ps_key{0};
+    std::atomic<std::uint64_t> diag_submit_ms{0};
+    // Bounded diagnostics: the first 20 batches of a boot, and then only the ones
+    // that went wrong, with a ceiling so a loop cannot flood the log.
+    std::uint32_t diag_lines = 0;
 
     static void FlushThunk(void* user) {
         if (user != nullptr) static_cast<Impl*>(user)->FlushBatch();
@@ -601,6 +623,8 @@ struct GuestGraphics::Impl {
     bool BeginBatch() {
         if (device == nullptr || device->DeviceLost()) return false;
         if (batch_open) return true;
+        // A latched hang or a lost device gets no new command lists.
+        if (device == nullptr || device->Halted()) return false;
         if (!AcquireCommandList(&active_cmd)) return false;
         ResetBatchState();
         batch_open = true;
@@ -609,6 +633,7 @@ struct GuestGraphics::Impl {
 
     void FlushBatch() {
         if (!batch_open) return;
+        const auto submit_started = std::chrono::steady_clock::now();
         ID3D12GraphicsCommandList* list = active_cmd.list.Get();
         const HRESULT close_hr = list->Close();
         ResetBatchState();
@@ -672,6 +697,53 @@ struct GuestGraphics::Impl {
             }
             batch_retired_psos.clear();
         }
+        last_submit_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - submit_started)
+                .count());
+        diag_drawn.store(counts.drawn, std::memory_order_relaxed);
+        diag_psos.store(counts.created_psos, std::memory_order_relaxed);
+        diag_pso_us.store(last_pso_us, std::memory_order_relaxed);
+        diag_vs_key.store(last_vs_key, std::memory_order_relaxed);
+        diag_ps_key.store(last_ps_key, std::memory_order_relaxed);
+        diag_submit_ms.store(last_submit_ms, std::memory_order_relaxed);
+        LogSubmitDiag(fence);
+    }
+
+    // One line for the batches that matter - the first twenty of a boot, any
+    // batch whose close+submit cost 250 ms, and anything at all once the GPU has
+    // stopped - so the next console run says which draw was in flight when the
+    // presents collapsed, instead of leaving it to the watchdog's thread dump.
+    void LogSubmitDiag(std::uint64_t fence) {
+        if (diag_lines >= 200) return;
+        const bool early = counts.batches <= 20;
+        const bool slow = last_submit_ms >= 250;
+        const bool stalled = device != nullptr && device->Stalled();
+        if (!early && !slow && !stalled) return;
+        ++diag_lines;
+        const GpuHealthSample health = device != nullptr ? device->LastHealth() : GpuHealthSample{};
+        char line[512];
+        std::snprintf(
+            line, sizeof(line),
+            "guest graphics submit %llu: %llu draw(s), %llu PSO(s) (last %llu us), vs %016llx ps %016llx; "
+            "batch %llu ms, fence %llu/%llu, gpu %s (%llu outstanding, silent %llu ms), %u/%u slab(s) "
+            "resident, removed 0x%08lX",
+            static_cast<unsigned long long>(counts.batches),
+            static_cast<unsigned long long>(counts.drawn),
+            static_cast<unsigned long long>(counts.created_psos),
+            static_cast<unsigned long long>(last_pso_us),
+            static_cast<unsigned long long>(last_vs_key),
+            static_cast<unsigned long long>(last_ps_key),
+            static_cast<unsigned long long>(last_submit_ms),
+            static_cast<unsigned long long>(device != nullptr ? device->CompletedValue() : 0),
+            static_cast<unsigned long long>(fence),
+            GpuHealthName(health.health),
+            static_cast<unsigned long long>(health.outstanding),
+            static_cast<unsigned long long>(health.silent_ms),
+            memory != nullptr ? memory->SlabsResident() : 0u, d3d12::kGuestSlabCount,
+            static_cast<unsigned long>(
+                static_cast<std::uint32_t>(device != nullptr ? device->RemovedReason() : 0)));
+        LogMirroredMessage(early && !slow && !stalled ? Level::kInfo : Level::kWarn, "%s", line);
     }
 
     bool ReserveParamPair(std::uint32_t* out_vs_slot, std::uint32_t* out_ps_slot) {
@@ -1323,7 +1395,14 @@ struct GuestGraphics::Impl {
         desc.SampleDesc.Quality = 0;
 
         ID3D12PipelineState* pso = nullptr;
+        // Timed: a first draw whose PSO build costs 120 ms inside the driver is a
+        // frame the TV noticed, and the frame diagnostic names it.
+        const auto pso_started = std::chrono::steady_clock::now();
         const HRESULT hr = device->Get()->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
+        last_pso_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - pso_started)
+                .count());
         if (FAILED(hr) || pso == nullptr) {
             ++counts.bad_pso;
             failed_psos.insert(map_key);
@@ -1688,6 +1767,12 @@ void GuestGraphics::NoteShaderCreated(int /*creator*/, const std::uint8_t* conta
 bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
     if (impl_ == nullptr || !Ready()) return false;
     Impl& impl = *impl_;
+    if (impl.device == nullptr || impl.device->Halted()) {
+        // The GPU stopped: refuse before PSO lookup, target creation and any ring
+        // cursor moves, so nothing is recorded for a queue that will not run it.
+        ++impl.counts.halted;
+        return false;
+    }
     impl.compute->EnsureCacheLoaded();
     if (!impl.compute->CacheReady()) {
         ++impl.counts.no_cache;
@@ -1735,6 +1820,8 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         return false;
     }
 
+    // The diagnostic's keys are the two stage keys this draw resolved, recorded
+    // after the PSO exists so a refused draw does not claim them.
     // Check the live PSO table FIRST so cached draws skip both bbx_shaders.cache
     // lookups and zlib decompression completely.
     const PsoKey pso_key = d3d12::GraphicsPsoKey(vs_key, ps_key, id);
@@ -1773,6 +1860,12 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         pso = impl.EnsureGraphicsPso(pso_key, vs_dxil, ps_dxil, vs_elements, id, topo);
         if (pso == nullptr) return false;
     }
+
+    // The draw is going to be recorded: its two stage keys are what a "this
+    // frame went wrong" line quotes, so they are recorded here and not before the
+    // PSO existed.
+    impl.last_vs_key = vs_key;
+    impl.last_ps_key = ps_key;
 
     // Ensure native 2D render targets (marking them GPU-rendered for zero-copy
     // direct scanout) and optional depth-stencil target. Initialize all 8 slots
@@ -2161,6 +2254,10 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
 bool GuestGraphics::ClearView(const bbx::d3d12::DecodedClearView& view, bool apply, bool* out_created) {
     if (impl_ == nullptr || !Ready() || !view.ok) return false;
     Impl& impl = *impl_;
+    if (impl.device == nullptr || impl.device->Halted()) {
+        ++impl.counts.halted;
+        return false;
+    }
 
     if (!view.depth) {
         const TargetKey key{view.base, view.format, view.width, view.height};
@@ -2220,6 +2317,10 @@ bool GuestGraphics::ClearView(const bbx::d3d12::DecodedClearView& view, bool app
 bool GuestGraphics::ClearTargetAt(std::uint64_t va, std::uint32_t value, std::size_t bytes) {
     if (impl_ == nullptr || !Ready() || va == 0 || bytes == 0) return false;
     Impl& impl = *impl_;
+    if (impl.device == nullptr || impl.device->Halted()) {
+        ++impl.counts.halted;
+        return false;
+    }
     const std::uint64_t hi = va + bytes;
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtvs[Impl::kMaxRtvs];
@@ -2281,6 +2382,10 @@ bool GuestGraphics::ClearTargetAt(std::uint64_t va, std::uint32_t value, std::si
 bool GuestGraphics::CopyTarget(std::uint64_t dst_va, std::uint64_t src_va, std::size_t bytes) {
     if (impl_ == nullptr || !Ready() || dst_va == 0 || src_va == 0 || dst_va == src_va || bytes == 0) return false;
     Impl& impl = *impl_;
+    if (impl.device == nullptr || impl.device->Halted()) {
+        ++impl.counts.halted;
+        return false;
+    }
 
     // Check color RTV pool for a target rooted at `src_va`.
     auto best_rtv = impl.rtv_pool.end();
@@ -2449,6 +2554,9 @@ void GuestGraphics::InvalidatePrograms(std::uint64_t lo, std::uint64_t hi) {
 
 void GuestGraphics::Flush() {
     if (impl_ == nullptr) return;
+    // A hung device still gets its already-recorded batch closed (the command
+    // list must not be left open for the allocator's sake), but
+    // ExecuteAndSignal refuses to hand it to the queue.
     impl_->FlushBatch();
 }
 
@@ -2526,7 +2634,51 @@ std::string GuestGraphics::Report() const {
                   static_cast<unsigned long long>(impl.counts.bindings_written),
                   static_cast<unsigned long long>(impl.counts.bindings_srv),
                   static_cast<unsigned long long>(impl.counts.bindings_refused));
-    return line;
+    std::string out = line;
+    if (impl.counts.halted != 0) {
+        // A drop on purpose, and named: the GPU stopped, so these draws were
+        // refused instead of queued behind work that will never retire.
+        out += " (" + std::to_string(impl.counts.halted) + " refused after the GPU stopped)";
+    }
+    return out;
+}
+
+GuestGraphics::Counts GuestGraphics::Stats() const {
+    if (impl_ == nullptr) return Counts{};
+    return impl_->counts;
+}
+
+// The four below are read from the presenting thread while the guest thread
+// records, so they read the atomics published at the end of the last batch
+// rather than the recording thread's own fields.
+std::uint64_t GuestGraphics::LastSubmitMs() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_submit_ms.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestGraphics::LastPsoUs() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_pso_us.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestGraphics::LastVsKey() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_vs_key.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestGraphics::LastPsKey() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_ps_key.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestGraphics::Drawn() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_drawn.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestGraphics::PsosCreated() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_psos.load(std::memory_order_relaxed);
 }
 
 void GuestGraphics::OnFrame(std::uint64_t completed) {

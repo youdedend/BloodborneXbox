@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Is the GPU still making progress? The one question that decides whether the
+// presenting thread is allowed to call DXGI Present, and whether the guest's
+// threads are allowed to submit anything else.
+//
+// Why this exists (docs/ARCHITECTURE_XBOX_D3D12.md §10, docs/d3d12-backend.md §5):
+//
+//   `IDXGISwapChain3::Present` is a *blocking* call. On a flip-model swapchain
+//   the runtime waits for a back buffer to become free, and on a console that
+//   wait is inside the kernel-mode driver: if the GPU never retires the work a
+//   buffer holds, Present never returns. The thread that called it is the
+//   launcher's only presenting thread, so the television keeps the last picture
+//   and the shell's compositor - which shares the same GPU - is waiting behind
+//   it. That is a frozen console, not a dropped frame, and it is what a first
+//   real guest draw produced on Series S: presents 58473 -> 58478 -> 58479, then
+//   `ui_phase=EndFrame_Present` for five seconds until the watchdog exited.
+//
+//   The fix has two halves and this file is the decision half:
+//
+//   * never let a wait be unbounded (the callers pass a budget to every fence
+//     wait), and
+//   * never *present* while the GPU has stopped retiring submissions, so a
+//     wedged queue is noticed by this watch and not by the compositor.
+//
+// What it watches is the only thing a driver cannot lie about: the timeline
+// fence. `submitted` is a monotonic count of submissions the CPU has handed to
+// the queue, `completed` the value the GPU has signalled. If `submitted` is
+// ahead of `completed` and `completed` has not moved for `hang_ms`, the queue is
+// wedged: not "slow", not "a big upload" - a submission older than a second and
+// a half that has produced no completion at all.
+//
+// The thresholds are deliberately far apart (default 250 ms to *report* a stall,
+// 1500 ms to declare a hang) because the two answers are different: a stall is
+// a diagnostic line ("this frame waited 380 ms on the GPU"), a hang latches the
+// device out and the process exits to protect the console. A legitimate
+// 300 ms GPU hitch is therefore a log line, not an exit.
+//
+// Device-free on purpose: `tests/gpu_watch_test.cpp` pins every transition on
+// the build machine with an injected clock, so the state machine that decides
+// whether a console freezes is tested without a console.
+#pragma once
+
+#include <cstdint>
+#include <mutex>
+#include <string>
+
+namespace bbx::d3d12 {
+
+// What the watch says about the queue. kIdle and kOk are the healthy pair.
+enum class GpuHealth : std::uint8_t {
+    kIdle = 0,   // nothing outstanding: the last sample saw submitted <= completed
+    kOk,         // work is outstanding and the GPU is retiring it
+    kStalled,    // outstanding work has not retired for `stall_ms` (report it)
+    kHung,       // ... for `hang_ms`, and this latches until Reset()
+};
+
+[[nodiscard]] const char* GpuHealthName(GpuHealth health);
+
+// Whether a caller may present, and whether the present must be the
+// non-blocking form. `do_not_wait` is what keeps a *stalled* queue from turning
+// into a frozen compositor: the fence watchdog has the lead time of one frame.
+struct PresentGate {
+    bool present = true;      // false: skip this present entirely
+    bool do_not_wait = false; // true: pass DXGI_PRESENT_DO_NOT_WAIT
+    const char* why = "ok";   // a static string, for the log
+    [[nodiscard]] bool operator==(const PresentGate& other) const {
+        return present == other.present && do_not_wait == other.do_not_wait;
+    }
+};
+
+struct GpuHealthConfig {
+    // Outstanding work older than this is a *stall*: the frame waited, the log
+    // says how long, and the present becomes non-blocking.
+    std::uint64_t stall_ms = 250;
+    // Outstanding work with no completion at all for this long is a hang. The
+    // callers latch the device out on it (DXGI_ERROR_DEVICE_HUNG) and stop
+    // submitting, which is what lets the watchdog exit cleanly.
+    std::uint64_t hang_ms = 1500;
+};
+
+struct GpuHealthSample {
+    GpuHealth health = GpuHealth::kIdle;
+    std::uint64_t submitted = 0;
+    std::uint64_t completed = 0;
+    std::uint64_t outstanding = 0;  // submissions the GPU has not retired
+    std::uint64_t silent_ms = 0;    // how long `completed` has stood still
+    bool progressed = false;        // `completed` moved since the previous sample
+    bool latched = false;           // the watch declared a hang (sticky)
+    // The gate this sample implies, so a caller cannot read the health and then
+    // decide something else: one answer, one place.
+    PresentGate gate{};
+};
+
+// The state machine. Thread-safe: the guest thread samples it on every submit
+// and the presenting thread on every frame, and neither may see the other's
+// half-written sample.
+class GpuProgressWatch {
+public:
+    explicit GpuProgressWatch(GpuHealthConfig config = {});
+
+    // A sample with the caller's monotonic millisecond clock (`now_ms` must not
+    // go backwards; a caller whose clock does is clamped, not trusted).
+    GpuHealthSample Sample(std::uint64_t now_ms, std::uint64_t submitted, std::uint64_t completed);
+
+    // The gate for `now_ms` without a new fence reading: what a caller that has
+    // no fresher numbers (a second wait in the same frame) should ask.
+    PresentGate Gate(std::uint64_t now_ms) const;
+
+    [[nodiscard]] GpuHealth Health() const;
+    [[nodiscard]] bool Hung() const;
+    // kStalled or kHung: anything but "the queue is healthy".
+    [[nodiscard]] bool Stalled() const;
+    [[nodiscard]] GpuHealthSample Last() const;
+    [[nodiscard]] GpuHealthConfig config() const;
+    // Clears the latch and the progress history. Only a new device calls it: a
+    // queue that wedged once is not trusted again by the same boot.
+    void Reset();
+    // A new device's thresholds: the watch is a member of the device, so a
+    // second Create() reconfigures this one instead of assigning a new one.
+    void Configure(GpuHealthConfig config);
+    [[nodiscard]] std::string Describe() const;
+
+private:
+    PresentGate GateLocked(std::uint64_t now_ms) const;
+
+    mutable std::mutex mutex_;
+    GpuHealthConfig config_;
+    GpuHealthSample last_{};
+    bool have_sample_ = false;
+    // The last `now_ms` that saw either progress or an empty queue.
+    std::uint64_t quiet_since_ms_ = 0;
+    std::uint64_t last_completed_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// The per-frame diagnostic line: what a frame submitted, how long its present
+// took, and what the queue looked like at the end of it.
+//
+// Written for the first frames of a boot and for every frame that went wrong
+// (a present over 250 ms, a stalled or hung queue): the next console run then
+// carries the flip number, the draws and dispatches it recorded, the PSO build
+// that cost the time, and the device's removed reason - in the log, next to the
+// watchdog line, instead of in a stack trace.
+// ---------------------------------------------------------------------------
+struct GpuFrameDiag {
+    std::uint64_t frame = 0;          // flips presented (Replay::Stats().frames)
+    std::uint64_t submitted = 0;      // the device fence, at the end of the frame
+    std::uint64_t completed = 0;
+    std::uint64_t end_frame_ms = 0;   // submit + Present, wall clock
+    std::uint64_t draws = 0;          // guest draws recorded, cumulative
+    std::uint64_t dispatches = 0;     // guest dispatches recorded, cumulative
+    std::uint64_t draws_frame = 0;    // ... in this frame
+    std::uint64_t dispatches_frame = 0;
+    std::uint64_t pso_created = 0;    // graphics PSOs built, cumulative
+    std::uint64_t pso_last_us = 0;    // the last one's CreateGraphicsPipelineState
+    std::uint64_t untile_dispatches = 0;  // UntileCs dispatches, cumulative
+    std::uint64_t slabs_resident = 0;     // guest slabs the page table can name
+    std::uint64_t vs_key = 0;         // the last draw's VS/PS cache keys
+    std::uint64_t ps_key = 0;
+    std::uint32_t guest_frames = 0;   // flips the guest submitted (zero-copy or uploaded)
+    std::uint32_t guest_frames_dropped = 0;
+    GpuHealth health = GpuHealth::kIdle;
+    std::uint64_t silent_ms = 0;
+    std::uint32_t outstanding = 0;
+    long removed_reason = 0;          // GetDeviceRemovedReason(), 0 when S_OK
+    bool present_skipped = false;     // the gate said "do not present"
+};
+
+// One line, no allocation beyond the string: the log has one line's budget.
+[[nodiscard]] std::string FormatGpuFrameDiag(const GpuFrameDiag& diag);
+
+// Whether a frame's numbers deserve the line: the first `first_frames` of a
+// boot, or any frame that was slow, stalled, hung, or skipped a present.
+[[nodiscard]] bool GpuFrameDiagWanted(const GpuFrameDiag& diag, std::uint64_t first_frames = 20,
+                                      std::uint64_t slow_ms = 250);
+
+}  // namespace bbx::d3d12

@@ -18,6 +18,7 @@
 //    the moment it is noticed, because DXGI forgets it after the next call.
 #include "src/host/d3d12/device.h"
 
+#include <chrono>
 #include <cstdio>
 
 #include "src/host/d3d12/bbx_caps.h"
@@ -26,6 +27,20 @@
 namespace bbx::d3d12 {
 namespace {
 std::atomic<bool> g_guest_retirement_quarantined{false};
+
+// The watch's clock: monotonic milliseconds, never the wall clock, so a console
+// whose time is adjusted mid-frame cannot reset a stall.
+std::uint64_t SteadyMs() {
+    using Clock = std::chrono::steady_clock;
+    static const Clock::time_point epoch = Clock::now();
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - epoch).count());
+}
+
+// DXGI's own code for "the GPU stopped responding", used as the removed reason
+// when the watch is the one that noticed the wedge (GetDeviceRemovedReason can
+// still say S_OK for as long as the driver has not finished its own recovery).
+constexpr HRESULT kDeviceHung = static_cast<HRESULT>(0x887A0006L);
 
 // The port's shader-model constants and the SDK's enumerators are the same
 // units (6.4 is 0x64, i.e. one hundred), and this is where that is proved rather
@@ -94,6 +109,11 @@ Status Device::Create(const DeviceDesc& desc) {
         return Status::kDeviceLost;
     }
     budget_ = std::make_shared<Budget>(desc.limit_bytes);
+    // A new device gets a clean watch (thresholds, latch and progress history):
+    // the queue it owns has never wedged. Configure, not assignment - the watch
+    // holds a mutex and so is not assignable.
+    watch_.Configure(desc.health);
+    watch_hung_.store(false, std::memory_order_release);
 
     const Status adapter = PickAdapter(desc.enable_debug_layer);
     if (adapter != Status::kOk) { return adapter; }
@@ -142,7 +162,8 @@ Status Device::Create(const DeviceDesc& desc) {
     status = CreateDescriptorHeaps();
     if (status != Status::kOk) { return status; }
 
-    Log("device ready: %s, %s", uma_ ? "UMA" : "discrete", budget_->Describe().c_str());
+    Log("device ready: %s, %s; %s", uma_ ? "UMA" : "discrete", budget_->Describe().c_str(),
+        watch_.Describe().c_str());
     return Status::kOk;
 }
 
@@ -446,11 +467,15 @@ void Device::Destroy() {
     frame_ = 0;
     tearing_supported_ = false;
     device_lost_.store(false, std::memory_order_release);
+    watch_hung_.store(false, std::memory_order_release);
+    watch_.Reset();
 }
 
 std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count) {
     std::lock_guard<std::mutex> lk(signal_mutex_);
-    if (fence_ == nullptr || graphics_ == nullptr || device_lost_.load(std::memory_order_acquire)) {
+    // A latched hang or a lost device refuses new work: the queue a wedged GPU
+    // holds must not grow, or the driver's own recovery never gets to run.
+    if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
     if (lists != nullptr && count > 0) {
@@ -460,12 +485,15 @@ std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT cou
     submitted_.store(value, std::memory_order_release);
     const HRESULT hr = graphics_->Signal(fence_.Get(), value);
     if (FAILED(hr)) { NoteDeviceLost(hr); }
+    // Feed the watch on every submission: the presenting thread samples it once
+    // a frame, and the silence it measures starts here.
+    (void)SampleHealth();
     return value;
 }
 
 std::uint64_t Device::Signal() {
     std::lock_guard<std::mutex> lk(signal_mutex_);
-    if (fence_ == nullptr || graphics_ == nullptr || device_lost_.load(std::memory_order_acquire)) {
+    if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
     const std::uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
@@ -477,7 +505,7 @@ std::uint64_t Device::Signal() {
 
 bool Device::WaitFor(std::uint64_t value, std::uint32_t timeout_ms) {
     if (fence_ == nullptr) { return true; }
-    if (device_lost_.load(std::memory_order_acquire)) { return false; }
+    if (Halted()) { return false; }
     const auto completed = fence_->GetCompletedValue();
     if (completed == kFenceDeviceRemoved) {
         NoteDeviceLost(DXGI_ERROR_DEVICE_REMOVED);
@@ -486,67 +514,126 @@ bool Device::WaitFor(std::uint64_t value, std::uint32_t timeout_ms) {
     if (FenceReached(completed, value)) { return true; }
     if (timeout_ms == 0) { return false; }
 
-    // Acquire a dedicated auto-reset event from the pool so concurrent waiters
-    // (guest thread and UI thread) never collide on a single event handle.
-    HANDLE ev = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(wait_events_mutex_);
-        if (!wait_events_.empty()) {
-            ev = wait_events_.back();
-            wait_events_.pop_back();
+    // The wait is cut into slices so a latched hang ends it at once instead of at
+    // the end of the budget: the point of the bound is that a wedged queue costs
+    // one slice of discovery, not 1.5 s per waiting thread. The sentinel checks
+    // are ce1b1f1's: a fence value that reads back as DXGI_DEVICE_REMOVED is not
+    // "retired", and `FenceReached` is the only comparison allowed to say so.
+    constexpr std::uint32_t kSliceMs = 50;
+    std::uint32_t remaining = timeout_ms;
+    DWORD last_wait = 0;
+    while (true) {
+        const std::uint32_t slice = remaining < kSliceMs ? remaining : kSliceMs;
+
+        // Acquire a dedicated auto-reset event from the pool so concurrent waiters
+        // (guest thread and UI thread) never collide on a single event handle.
+        HANDLE ev = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(wait_events_mutex_);
+            if (!wait_events_.empty()) {
+                ev = wait_events_.back();
+                wait_events_.pop_back();
+            }
         }
-    }
-    if (ev == nullptr) {
-        ev = CreateEventExW(nullptr, nullptr, 0, 0x1F0003);
         if (ev == nullptr) {
-            Log("cannot create fence wait event (win32 %lu)", static_cast<unsigned long>(GetLastError()));
-            NoteDeviceLost(E_OUTOFMEMORY);
+            ev = CreateEventExW(nullptr, nullptr, 0, 0x1F0003);
+            if (ev == nullptr) {
+                Log("cannot create fence wait event (win32 %lu)", static_cast<unsigned long>(GetLastError()));
+                NoteDeviceLost(E_OUTOFMEMORY);
+                return false;
+            }
+        }
+
+        // SetEventOnCompletion + a bounded wait: an unbounded wait on a hung GPU is
+        // how a console app stops responding to the shell.
+        if (FAILED(fence_->SetEventOnCompletion(value, ev))) {
+            CloseHandle(ev);
+            NoteDeviceLost(E_FAIL);
             return false;
         }
-    }
-
-    // SetEventOnCompletion + a bounded wait: an unbounded wait on a hung GPU is how
-    // a console app stops responding to the shell.
-    if (FAILED(fence_->SetEventOnCompletion(value, ev))) {
-        CloseHandle(ev);
-        NoteDeviceLost(E_FAIL);
-        return false;
-    }
-    const DWORD waited = WaitForSingleObjectEx(ev, timeout_ms, FALSE);
-    if (waited != WAIT_OBJECT_0) {
+        last_wait = WaitForSingleObjectEx(ev, slice, FALSE);
+        if (last_wait == WAIT_OBJECT_0) {
+            const auto after_wait = fence_->GetCompletedValue();
+            if (!FenceReached(after_wait, value)) {
+                CloseHandle(ev);
+                Log("fence %llu event signaled without retirement (completed %llu)",
+                    static_cast<unsigned long long>(value),
+                    static_cast<unsigned long long>(after_wait));
+                NoteDeviceLost(after_wait == kFenceDeviceRemoved ? DXGI_ERROR_DEVICE_REMOVED : E_FAIL);
+                return false;
+            }
+            std::lock_guard<std::mutex> lk(wait_events_mutex_);
+            if (wait_events_.size() < 8) {
+                wait_events_.push_back(ev);
+            } else {
+                CloseHandle(ev);
+            }
+            return true;
+        }
         // Do not recycle an event that still has a pending completion callback.
         CloseHandle(ev);
-        Log("fence %llu did not complete within %u ms (wait %lu)",
-            static_cast<unsigned long long>(value), timeout_ms, static_cast<unsigned long>(waited));
-        if (const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : S_OK; FAILED(reason)) {
-            NoteDeviceLost(reason);
-        } else if (timeout_ms >= 4000u) {
-            // Treat a >=4s GPU fence timeout as a hung GPU immediately so no
-            // thread keeps piling work onto a wedged SraKmd_arden queue.
-            NoteDeviceLost(static_cast<HRESULT>(0x887A0006L));  // DXGI_ERROR_DEVICE_HUNG
+        // The fence may have passed between the timeout and this read.
+        const auto after = fence_->GetCompletedValue();
+        if (after == kFenceDeviceRemoved) {
+            NoteDeviceLost(DXGI_ERROR_DEVICE_REMOVED);
+            return false;
         }
-        return false;
-    }
-    const auto after_wait = fence_->GetCompletedValue();
-    if (!FenceReached(after_wait, value)) {
-        CloseHandle(ev);
-        Log("fence %llu event signaled without retirement (completed %llu)",
-            static_cast<unsigned long long>(value), static_cast<unsigned long long>(after_wait));
-        NoteDeviceLost(after_wait == kFenceDeviceRemoved ? DXGI_ERROR_DEVICE_REMOVED : E_FAIL);
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> lk(wait_events_mutex_);
-        if (wait_events_.size() < 8) {
-            wait_events_.push_back(ev);
-        } else {
-            CloseHandle(ev);
+        if (FenceReached(after, value)) { return true; }
+        // Sample the watch between slices: this reports the stall and latches a
+        // hang, which makes the next iteration return immediately.
+        (void)SampleHealth();
+        if (Halted()) {
+            Log("fence %llu did not complete within %u ms (wait %lu): %s",
+                static_cast<unsigned long long>(value), timeout_ms,
+                static_cast<unsigned long>(last_wait), watch_.Describe().c_str());
+            return false;
         }
+        if (remaining <= slice) { break; }
+        remaining -= slice;
     }
-    return true;
+
+    Log("fence %llu did not complete within %u ms (wait %lu); %s",
+        static_cast<unsigned long long>(value), timeout_ms, static_cast<unsigned long>(last_wait),
+        watch_.Describe().c_str());
+    if (const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : S_OK; FAILED(reason)) {
+        NoteDeviceLost(reason);
+    }
+    return false;
 }
 
-bool Device::WaitIdle() { return WaitFor(submitted_.load(std::memory_order_acquire), 4000); }
+GpuHealthSample Device::SampleHealth() {
+    if (fence_ == nullptr) {
+        GpuHealthSample idle{};
+        idle.health = GpuHealth::kIdle;
+        idle.gate.present = true;
+        idle.gate.why = "no device";
+        return idle;
+    }
+    const GpuHealthSample sample =
+        watch_.Sample(SteadyMs(), submitted_.load(std::memory_order_acquire), CompletedValue());
+    if (sample.health == GpuHealth::kHung && !watch_hung_.exchange(true, std::memory_order_acq_rel)) {
+        // The watch is the authority on "the GPU stopped": latch the device out so
+        // every submission path and every present refuses, then let the watchdog
+        // exit the process with the reason in the log.
+        Log("gpu hung: %s", watch_.Describe().c_str());
+        NoteDeviceLost(kDeviceHung);
+    }
+    return sample;
+}
+
+PresentGate Device::PresentDecision(bool* skipped) {
+    const GpuHealthSample sample = SampleHealth();
+    if (skipped != nullptr) { *skipped = !sample.gate.present; }
+    return sample.gate;
+}
+
+bool Device::WaitIdle() {
+    // A latched hang has nothing to wait for: the fence will never pass, and a
+    // teardown path that blocks here is a console that will not return to the
+    // shell. Report it and let the caller release resources anyway.
+    if (Halted()) { return false; }
+    return WaitFor(submitted_.load(std::memory_order_acquire), kFenceTimeoutMs);
+}
 
 void Device::NoteDeviceLost(HRESULT hr) {
     if (device_lost_.exchange(true, std::memory_order_acq_rel)) { return; }

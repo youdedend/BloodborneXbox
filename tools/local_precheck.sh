@@ -95,12 +95,23 @@ for pair in "memory-budget.md:4,480" "memory-budget.md:5,120" "porting-plan.md:8
             "precompile-cache.md:precompile_inflight.txt" "console-ux.md:FutureAccessList" \
             "d3d12-backend.md:CreateSwapChainForCoreWindow" "d3d12-backend.md:6_4" \
             "ARCHITECTURE_XBOX_D3D12.md:3840" "ARCHITECTURE_XBOX_D3D12.md:pipeline library" \
-            "PORT_STATUS.md:317 host tests" ; do
+            "PORT_STATUS.md:host tests" ; do
   file="${pair%%:*}"; needle="${pair#*:}"
   if ! grep -q -- "$needle" "docs/$file" 2>/dev/null; then
     fail "docs/$file no longer mentions $needle"
   fi
 done
+# The test count is a promise, and it went stale by sixty-five cases before anyone
+# noticed (317 in the doc, 382 on the build machine). Compare it with the number
+# the build above actually printed instead of trusting the sentence.
+# Read from the "Verified here" section: the narrative above it quotes historical
+# counts on purpose ("four new tests"), and those are not promises about today.
+noted_tests=$(sed -n '/^## Verified here/,$p' docs/PORT_STATUS.md 2>/dev/null \
+  | grep -oE '[0-9]+ host tests' | head -1 | grep -oE '^[0-9]+' || true)
+built_tests=$(grep -oE '^[0-9]+ case\(s\)' "$root/build/precheck-tests.log" 2>/dev/null | tail -1 | grep -oE '^[0-9]+' || true)
+if [ -n "$noted_tests" ] && [ -n "$built_tests" ] && [ "$noted_tests" != "$built_tests" ]; then
+  fail "docs/PORT_STATUS.md says $noted_tests host tests; the build ran $built_tests - update the sentence with the tests"
+fi
 if ! grep -q "allocatable" src/host/d3d12/bbx_budget.h; then
   fail "bbx_budget.h lost allocatable()"
 fi
@@ -288,6 +299,31 @@ if ! grep -q "D3D_FEATURE_LEVEL_11_0" src/host/d3d12/device.cpp; then
 fi
 if ! grep -q "XboxSeriesCaps()" src/host/d3d12/device.cpp; then
   fail "device.cpp must validate against bbx_caps::XboxSeriesCaps()"
+fi
+# Present is a blocking call that waits inside the kernel driver, so the two
+# things that keep a wedged queue from freezing the console have to stay:
+# the non-blocking present flag, and a bounded wait on every fence.
+if ! grep -q "DXGI_PRESENT_DO_NOT_WAIT" src/host/d3d12/swapchain.cpp; then
+  fail "swapchain.cpp must present with DXGI_PRESENT_DO_NOT_WAIT (a blocking Present is the freeze)"
+fi
+if ! grep -q "bbx_gpu_watch.h" src/host/d3d12/device.h; then
+  fail "device.h lost the GPU progress watch; Present would have no gate"
+fi
+if grep -n "INFINITE" src/host/d3d12/device.cpp src/host/d3d12/replay.cpp src/host/d3d12/swapchain.cpp 2>/dev/null \
+    | grep -v ':\s*//' >/dev/null; then
+  fail "an INFINITE wait is back in the present path"
+fi
+
+# --- 5h. no stub leaves its out-parameters unwritten --------------------------
+# `void host_gpu_texture_time_us(std::uint64_t out[5]) {  }` is a legal body and a
+# wrong answer: upstream reads all five values without checking anything, so
+# loader.log.txt printed a stack address as "texture ms: images
+# 1609400428800000" and every stall delta after it was noise. A stub with an array
+# out-parameter has to fill it.
+if hits=$(grep -nE 'void +[A-Za-z0-9_]+\(.*[A-Za-z0-9_]+\[[0-9]+\]\) *\{ *\}' \
+    xbox/platform/bbhost_bridge.cpp 2>/dev/null); then
+  printf '%s\n' "$hits" | head -3
+  fail "a bbhost stub takes an array out-parameter and writes nothing (see PORT_STATUS: stall line)"
 fi
 
 # A source-level gate is needed for driver-crashing D3D12 COM methods: they do

@@ -44,6 +44,7 @@ sources=(
   "$root"/xbox/platform/hud.cpp
   "$root"/src/host/d3d12/bbx_psocache.cpp
   "$root"/src/host/d3d12/bbx_tess.cpp
+  "$root"/src/host/d3d12/bbx_gpu_watch.cpp
   "$root"/src/host/core/bbx_self.cpp
   "$root"/src/host/core/bbx_fault_filter.cpp
   "$root"/src/host/core/bbx_redzone.cpp
@@ -80,6 +81,7 @@ sources=(
   "$root"/tests/caps_test.cpp
   "$root"/tests/psocache_test.cpp
   "$root"/tests/tess_test.cpp
+  "$root"/tests/gpu_watch_test.cpp
   "$root"/tests/display_test.cpp
   "$root"/tests/protocol_uri_test.cpp
   "$root"/tests/hud_test.cpp

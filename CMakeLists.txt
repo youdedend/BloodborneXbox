@@ -76,6 +76,7 @@ add_library(bbx_d3d12_core STATIC
     src/host/d3d12/bbx_guest_root.cpp
     src/host/d3d12/bbx_psocache.cpp
     src/host/d3d12/bbx_tess.cpp
+    src/host/d3d12/bbx_gpu_watch.cpp
     src/host/core/bbx_self.cpp
     src/host/core/bbx_fault_filter.cpp
     src/host/core/bbx_redzone.cpp
@@ -181,6 +182,7 @@ if(BBX_BUILD_TESTS)
         tests/shaders_test.cpp
         tests/shader_bake_test.cpp
         tests/guest_core_test.cpp
+        tests/gpu_watch_test.cpp
         tests/guest_core_stubs.cpp
     )
     # The vendored guest core, as tests/guest_core_test.cpp exercises it: the real

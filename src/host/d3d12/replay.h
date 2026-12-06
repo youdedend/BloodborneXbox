@@ -128,6 +128,13 @@ public:
     [[nodiscard]] const std::string& SelftestReport() const { return selftest_report_; }
 
     [[nodiscard]] const ReplayStats& Stats() const { return stats_; }
+    // Whether the last EndFrame's flip actually reached the compositor: a
+    // non-blocking Present answers DXGI_ERROR_WAS_STILL_DRAWING when every buffer
+    // is still the compositor's, and that is a skip, not a frame.
+    [[nodiscard]] bool LastFramePresented() const { return last_frame_presented_; }
+    // The swapchain this replay presents into (its present/skip counters are what
+    // the frame diagnostic quotes).
+    [[nodiscard]] const Swapchain* Chain() const { return swapchain_; }
     [[nodiscard]] std::string Describe() const;
 
 private:
@@ -203,6 +210,7 @@ private:
     std::uint32_t frame_width_ = 0;
     std::uint32_t frame_height_ = 0;
     bool in_frame_ = false;
+    bool last_frame_presented_ = false;
     bool selftest_passed_ = false;
     std::string selftest_report_ = "not run";
     ReplayStats stats_{};

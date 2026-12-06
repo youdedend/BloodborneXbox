@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -88,6 +89,8 @@ namespace {
 
 using bbx::d3d12::ComPtr;
 using bbx::d3d12::ConsoleStageKey;
+using bbx::d3d12::GpuHealthName;
+using bbx::d3d12::GpuHealthSample;
 using bbx::d3d12::GuestHeapLayout;
 using bbx::d3d12::GuestStage;
 using bbx::d3d12::PsoKey;
@@ -400,6 +403,19 @@ struct GuestCompute::Impl {
     ComPtr<ID3D12CommandSignature> indirect;
 
     Counts counts;
+    // The last batch's close+submit cost and the last PSO build, for the frame
+    // diagnostic (guest_compute.h's LastSubmitMs/LastPsoUs).
+    std::uint64_t last_submit_ms = 0;
+    std::uint64_t last_pso_us = 0;
+    std::uint64_t last_key = 0;
+    // Published for the presenting thread's frame line (bbx_gpu_watch.h's
+    // GpuFrameDiag): single atomics, so a read is a read of one word and not a
+    // race with the recording thread.
+    std::atomic<std::uint64_t> diag_ran{0};
+    std::atomic<std::uint64_t> diag_pso_us{0};
+    std::atomic<std::uint64_t> diag_key{0};
+    std::atomic<std::uint64_t> diag_submit_ms{0};
+    std::uint32_t diag_lines = 0;
 
     void ReclaimCompleted(std::uint64_t done) {
         for (std::size_t i = 0; i < in_flight.size();) {
@@ -449,6 +465,9 @@ struct GuestCompute::Impl {
     bool BeginBatch() {
         if (device == nullptr || device->DeviceLost()) return false;
         if (batch_open) return true;
+        // A latched hang or a lost device gets no new command lists: the state a
+        // batch would record is bound for a queue that is not consuming.
+        if (device == nullptr || device->Halted()) return false;
         if (!AcquireCommandList(&active_cmd)) return false;
         batch_open = true;
         batch_dispatches = 0;
@@ -480,6 +499,7 @@ struct GuestCompute::Impl {
 
     void FlushBatch() {
         if (!batch_open) return;
+        const auto started = std::chrono::steady_clock::now();
         ID3D12GraphicsCommandList* list = active_cmd.list.Get();
         const HRESULT close_hr = list->Close();
         batch_open = false;
@@ -534,6 +554,47 @@ struct GuestCompute::Impl {
             }
             batch_retired_psos.clear();
         }
+        last_submit_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started)
+                .count());
+        diag_ran.store(counts.ran, std::memory_order_relaxed);
+        diag_pso_us.store(last_pso_us, std::memory_order_relaxed);
+        diag_key.store(last_key, std::memory_order_relaxed);
+        diag_submit_ms.store(last_submit_ms, std::memory_order_relaxed);
+        LogSubmitDiag(fence);
+    }
+
+    // The first twenty compute batches of a boot, any batch that cost 250 ms, and
+    // everything once the GPU has stopped: the dispatch half of the frame
+    // diagnostic (the graphics half has the same line).
+    void LogSubmitDiag(std::uint64_t fence) {
+        if (diag_lines >= 200) return;
+        const bool early = counts.batches <= 20;
+        const bool slow = last_submit_ms >= 250;
+        const bool stalled = device != nullptr && device->Stalled();
+        if (!early && !slow && !stalled) return;
+        ++diag_lines;
+        const GpuHealthSample health = device != nullptr ? device->LastHealth() : GpuHealthSample{};
+        char line[448];
+        std::snprintf(
+            line, sizeof(line),
+            "guest compute submit %llu: %llu dispatch(es), PSO key %016llx (last build %llu us); batch "
+            "%llu ms, fence %llu/%llu, gpu %s (%llu outstanding, silent %llu ms), %u/%u slab(s) resident, "
+            "removed 0x%08lX",
+            static_cast<unsigned long long>(counts.batches),
+            static_cast<unsigned long long>(counts.ran),
+            static_cast<unsigned long long>(last_key),
+            static_cast<unsigned long long>(last_pso_us),
+            static_cast<unsigned long long>(last_submit_ms),
+            static_cast<unsigned long long>(device != nullptr ? device->CompletedValue() : 0),
+            static_cast<unsigned long long>(fence), GpuHealthName(health.health),
+            static_cast<unsigned long long>(health.outstanding),
+            static_cast<unsigned long long>(health.silent_ms),
+            memory != nullptr ? memory->SlabsResident() : 0u, d3d12::kGuestSlabCount,
+            static_cast<unsigned long>(
+                static_cast<std::uint32_t>(device != nullptr ? device->RemovedReason() : 0)));
+        LogMirroredMessage(early && !slow && !stalled ? Level::kInfo : Level::kWarn, "%s", line);
     }
 
     bool ReserveParamSlot(std::uint32_t* out_slot) {
@@ -1421,6 +1482,14 @@ std::uint64_t GuestCompute::KeyFor(const GpuDispatch& d) {
 bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
     if (impl_ == nullptr || !Ready() || impl_->device == nullptr) return false;
     Impl& impl = *impl_;
+    if (impl.device->Halted()) {
+        // The GPU stopped: refuse before touching a ring cursor, a PSO or the
+        // command list, so nothing is left half-recorded for a queue that will
+        // never execute it.
+        ++impl.counts.halted;
+        return false;
+    }
+    impl.last_key = key;
     impl.LoadCache();
     impl.LoadPaths();
     ++impl.clock;
@@ -1458,8 +1527,16 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
         desc.CS.pShaderBytecode = dxil.data();
         desc.CS.BytecodeLength = dxil.size();
         ComPtr<ID3D12PipelineState> created;
+        // The build is timed: a first dispatch that costs 90 ms inside
+        // CreateComputePipelineState is a frame the TV noticed, and the frame
+        // diagnostic says so by name (guest_compute.h's LastPsoUs).
+        const auto pso_started = std::chrono::steady_clock::now();
         const HRESULT hr = impl.device->Get()->CreateComputePipelineState(
             &desc, IID_PPV_ARGS(created.GetAddressOf()));
+        impl.last_pso_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - pso_started)
+                .count());
         if (FAILED(hr)) {
             ++impl.counts.bad_pso;
             bool log_first = false;
@@ -1808,7 +1885,39 @@ std::string GuestCompute::Report() const {
                   static_cast<unsigned long long>(impl.counts.bindings_refused),
                   static_cast<unsigned long long>(impl.counts.bindings_null),
                   static_cast<unsigned long long>(impl.counts.keys_without_plans));
-    return impl.cache_line + "\n" + impl.paths_line + "\n" + line;
+    std::string out = impl.cache_line + "\n" + impl.paths_line + "\n" + line;
+    if (impl.counts.halted != 0) {
+        // Not a silent refusal: the GPU stopped, and these dispatches were
+        // dropped on purpose rather than queued behind a wedged one.
+        out += " (" + std::to_string(impl.counts.halted) + " refused after the GPU stopped)";
+    }
+    return out;
+}
+
+GuestCompute::Counts GuestCompute::Stats() const {
+    if (impl_ == nullptr) return Counts{};
+    return impl_->counts;
+}
+
+// Read from the presenting thread: the atomics the last batch published.
+std::uint64_t GuestCompute::LastSubmitMs() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_submit_ms.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestCompute::LastPsoUs() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_pso_us.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestCompute::LastKey() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_key.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestCompute::Ran() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_ran.load(std::memory_order_relaxed);
 }
 
 void GuestCompute::OnFrame(std::uint64_t completed) {

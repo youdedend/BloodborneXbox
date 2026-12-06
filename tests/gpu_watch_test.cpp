@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The GPU progress watch (src/host/d3d12/bbx_gpu_watch.h): every transition of
+// the state machine that decides whether a console presents, stalls or exits.
+//
+// The clock is injected, so these run at build-machine speed and not at the
+// speed of a wedged Xbox. What they pin is the rule the first real guest draw
+// broke: a queue that has stopped retiring work must never reach Present().
+#include "harness.h"
+#include "src/host/d3d12/bbx_gpu_watch.h"
+
+#include <string>
+
+using bbx::d3d12::FormatGpuFrameDiag;
+using bbx::d3d12::GpuFrameDiag;
+using bbx::d3d12::GpuFrameDiagWanted;
+using bbx::d3d12::GpuHealth;
+using bbx::d3d12::GpuHealthConfig;
+using bbx::d3d12::GpuHealthName;
+using bbx::d3d12::GpuProgressWatch;
+using bbx::d3d12::PresentGate;
+
+namespace {
+
+// The defaults the console runs with: a stall is a log line at 250 ms, a hang
+// latches at 1500 ms.
+GpuProgressWatch DefaultWatch() { return GpuProgressWatch{}; }
+
+}  // namespace
+
+TEST(GpuWatchAnEmptyQueueIsIdleAndPresents) {
+    GpuProgressWatch watch = DefaultWatch();
+    const auto sample = watch.Sample(0, 0, 0);
+    CHECK(sample.health == GpuHealth::kIdle);
+    CHECK_EQ(sample.outstanding, std::uint64_t{0});
+    CHECK(sample.gate.present);
+    // Even a healthy present is non-blocking: the port never issues a Present
+    // that can wait inside the kernel driver.
+    CHECK(sample.gate.do_not_wait);
+    CHECK(!watch.Hung());
+    CHECK(!watch.Stalled());
+}
+
+TEST(GpuWatchOutstandingWorkThatCompletesIsOk) {
+    GpuProgressWatch watch = DefaultWatch();
+    const auto first = watch.Sample(1000, 7, 6);
+    CHECK(first.health == GpuHealth::kOk);
+    CHECK_EQ(first.outstanding, std::uint64_t{1});
+    CHECK(first.gate.present);
+    CHECK(!watch.Stalled());  // a stall needs time, not one outstanding submission
+    CHECK(!watch.Hung());
+
+    const auto second = watch.Sample(1016, 7, 7);
+    CHECK(second.health == GpuHealth::kIdle);
+    CHECK(second.progressed);
+    CHECK_EQ(second.silent_ms, std::uint64_t{0});
+}
+
+TEST(GpuWatchAStallIsReportedAndThePresentStopsBlocking) {
+    GpuProgressWatch watch = DefaultWatch();
+    (void)watch.Sample(0, 4, 3);
+    const auto stalled = watch.Sample(300, 4, 3);  // 300 ms with nothing retired
+    CHECK(stalled.health == GpuHealth::kStalled);
+    CHECK_EQ(stalled.silent_ms, std::uint64_t{300});
+    CHECK(stalled.gate.present);       // a stall is not yet a hang: keep drawing
+    CHECK(stalled.gate.do_not_wait);   // ... but never block the compositor
+    CHECK(watch.Stalled());
+    CHECK(!watch.Hung());
+}
+
+TEST(GpuWatchAHangLatchesAndStopsPresenting) {
+    GpuProgressWatch watch = DefaultWatch();
+    (void)watch.Sample(0, 9, 8);
+    const auto hung = watch.Sample(1500, 9, 8);
+    CHECK(hung.health == GpuHealth::kHung);
+    CHECK(hung.latched);
+    CHECK(!hung.gate.present);  // the one decision this whole file exists for
+    CHECK(watch.Hung());
+    CHECK(watch.Stalled());
+
+    // A fence that moves again after the latch is the driver recovering, not a
+    // queue that is safe to present into: the latch is final for this device.
+    const auto recovered = watch.Sample(2000, 10, 10);
+    CHECK(recovered.health == GpuHealth::kHung);
+    CHECK(!recovered.gate.present);
+    CHECK(watch.Hung());
+}
+
+TEST(GpuWatchProgressRestartsTheSilenceClock) {
+    GpuProgressWatch watch = DefaultWatch();
+    (void)watch.Sample(0, 12, 10);
+    const auto stalled = watch.Sample(600, 12, 10);
+    CHECK(stalled.health == GpuHealth::kStalled);
+    const auto moving = watch.Sample(650, 12, 11);  // one completion
+    CHECK(moving.progressed);
+    CHECK(moving.health == GpuHealth::kOk);
+    CHECK_EQ(moving.silent_ms, std::uint64_t{0});
+}
+
+TEST(GpuWatchABackwardsClockDoesNotEraseAStall) {
+    GpuProgressWatch watch = DefaultWatch();
+    (void)watch.Sample(0, 5, 4);
+    const auto stalled = watch.Sample(1000, 5, 4);
+    CHECK(stalled.health == GpuHealth::kStalled);
+    // A timer that adjusts backwards must not be read as progress.
+    const auto again = watch.Sample(900, 5, 4);
+    CHECK(again.health == GpuHealth::kStalled);
+    CHECK(again.silent_ms >= std::uint64_t{900});
+}
+
+TEST(GpuWatchAnIdleGapIsNotAHang) {
+    GpuProgressWatch watch = DefaultWatch();
+    (void)watch.Sample(0, 3, 3);                       // idle
+    (void)watch.Sample(5000, 3, 3);                    // still idle, five seconds later
+    const auto first_work = watch.Sample(5016, 4, 3);  // the frame after the gap
+    CHECK(first_work.health == GpuHealth::kOk);
+    CHECK_EQ(first_work.silent_ms, std::uint64_t{0});
+}
+
+TEST(GpuWatchTheFirstSampleOfWorkCanNeverBeAHang) {
+    // A boot that submits at t=0 and samples at t=1500 without the queue having
+    // been seen empty before is still the *first* observation: the silence is
+    // measured from it, not from the epoch.
+    GpuProgressWatch watch = DefaultWatch();
+    const auto sample = watch.Sample(1500, 1, 0);
+    CHECK(sample.health == GpuHealth::kOk);
+    CHECK_EQ(sample.silent_ms, std::uint64_t{0});
+}
+
+TEST(GpuWatchTheThresholdOrderIsEnforced) {
+    GpuHealthConfig config{};
+    config.stall_ms = 500;
+    config.hang_ms = 100;
+    const GpuProgressWatch watch(config);
+    CHECK_EQ(watch.config().stall_ms, std::uint64_t{500});
+    CHECK_EQ(watch.config().hang_ms, std::uint64_t{500});
+}
+
+TEST(GpuWatchTheGateCatchesAHangWithoutANewSample) {
+    // The presenting thread samples before it submits and then asks the gate
+    // again after: the second answer must already know the queue wedged.
+    GpuProgressWatch watch = DefaultWatch();
+    (void)watch.Sample(0, 2, 1);
+    const PresentGate early = watch.Gate(100);
+    CHECK(early.present);
+    CHECK(early.do_not_wait);
+    const PresentGate late = watch.Gate(1600);
+    CHECK(!late.present);
+    CHECK(std::string(late.why) == "gpu hung");
+}
+
+TEST(GpuWatchResetClearsTheLatch) {
+    GpuProgressWatch watch = DefaultWatch();
+    (void)watch.Sample(0, 2, 1);
+    (void)watch.Sample(1600, 2, 1);
+    CHECK(watch.Hung());
+    watch.Reset();
+    CHECK(!watch.Hung());
+    const auto fresh = watch.Sample(5000, 0, 0);
+    CHECK(fresh.health == GpuHealth::kIdle);
+    CHECK(fresh.gate.present);
+}
+
+TEST(GpuWatchNameCoversEveryState) {
+    CHECK(std::string(GpuHealthName(GpuHealth::kIdle)) == "idle");
+    CHECK(std::string(GpuHealthName(GpuHealth::kOk)) == "ok");
+    CHECK(std::string(GpuHealthName(GpuHealth::kStalled)) == "stalled");
+    CHECK(std::string(GpuHealthName(GpuHealth::kHung)) == "hung");
+}
+
+TEST(GpuWatchDescribeQuotesTheFenceAndTheThresholds) {
+    GpuProgressWatch watch = DefaultWatch();
+    (void)watch.Sample(0, 40, 39);
+    const std::string line = watch.Describe();
+    CHECK(line.find("fence 39/40") != std::string::npos);
+    CHECK(line.find("stall 250") != std::string::npos);
+    CHECK(line.find("hang 1500") != std::string::npos);
+}
+
+TEST(GpuFrameDiagWantsTheFirstFramesAndEveryBadOne) {
+    GpuFrameDiag diag{};
+    diag.frame = 3;
+    CHECK(GpuFrameDiagWanted(diag));
+
+    diag.frame = 500;
+    diag.end_frame_ms = 16;
+    CHECK(!GpuFrameDiagWanted(diag));
+
+    diag.end_frame_ms = 380;  // a slow present
+    CHECK(GpuFrameDiagWanted(diag));
+
+    diag.end_frame_ms = 16;
+    diag.health = GpuHealth::kStalled;
+    CHECK(GpuFrameDiagWanted(diag));
+
+    diag.health = GpuHealth::kIdle;
+    diag.present_skipped = true;
+    CHECK(GpuFrameDiagWanted(diag));
+
+    diag.present_skipped = false;
+    diag.removed_reason = 0x887A0005L;
+    CHECK(GpuFrameDiagWanted(diag));
+
+    // The first-frame window is a parameter, not a constant: a boot that wants
+    // more of them asks for more.
+    diag.removed_reason = 0;
+    diag.frame = 40;
+    CHECK(!GpuFrameDiagWanted(diag, 20));
+    CHECK(GpuFrameDiagWanted(diag, 64));
+}
+
+TEST(GpuFrameDiagIsOneLineWithTheNumbersInIt) {
+    GpuFrameDiag diag{};
+    diag.frame = 33;
+    diag.submitted = 412;
+    diag.completed = 410;
+    diag.end_frame_ms = 21;
+    diag.draws = 1200;
+    diag.draws_frame = 340;
+    diag.dispatches = 260;
+    diag.dispatches_frame = 12;
+    diag.pso_created = 7;
+    diag.pso_last_us = 4300;
+    diag.untile_dispatches = 2;
+    diag.slabs_resident = 21;
+    diag.guest_frames = 33;
+    diag.guest_frames_dropped = 1;
+    diag.health = GpuHealth::kOk;
+    diag.outstanding = 2;
+    diag.silent_ms = 18;
+    diag.vs_key = 0x1122334455667788ull;
+    diag.ps_key = 0x99aabbccddeeff00ull;
+    const std::string line = FormatGpuFrameDiag(diag);
+    CHECK(line.find('\n') == std::string::npos);
+    CHECK(line.find("gpu frame 33") == 0);  // starts with the frame number
+    CHECK(line.find("present 21 ms") != std::string::npos);
+    CHECK(line.find("fence 410/412") != std::string::npos);
+    CHECK(line.find("draws 1200 (+340)") != std::string::npos);
+    CHECK(line.find("dispatches 260 (+12)") != std::string::npos);
+    CHECK(line.find("PSOs 7 (last 4300 us)") != std::string::npos);
+    CHECK(line.find("21 slab(s) resident") != std::string::npos);
+    CHECK(line.find("guest frames 33 (+1 dropped)") != std::string::npos);
+    CHECK(line.find("vs 1122334455667788 ps 99aabbccddeeff00") != std::string::npos);
+}
+
+TEST(GpuFrameDiagSaysWhenThePresentWasSkipped) {
+    GpuFrameDiag diag{};
+    diag.frame = 34;
+    diag.present_skipped = true;
+    diag.health = GpuHealth::kHung;
+    diag.removed_reason = 0x887A0006L;
+    const std::string line = FormatGpuFrameDiag(diag);
+    CHECK(line.find("skipped: gpu hung") != std::string::npos);
+    CHECK(line.find("hung") != std::string::npos);
+    CHECK(line.find("0x887A0006") != std::string::npos);
+    // No draw has been decoded yet: no key tail rather than a zero pair.
+    CHECK(line.find("last draw") == std::string::npos);
+}
+
+TEST(GpuWatchASecondDeviceStartsWithACleanWatch) {
+    // Device::Create calls Configure, not Reset, because the watch is a member and
+    // a mutex makes it non-assignable. A latch from the first device must not
+    // survive into the second one: the new queue has never wedged.
+    GpuProgressWatch watch;
+    (void)watch.Sample(0, 10, 0);
+    (void)watch.Sample(2000, 10, 0);
+    CHECK(watch.Hung());
+    CHECK(!watch.Gate(2000).present);
+
+    GpuHealthConfig tighter{};
+    tighter.stall_ms = 100;
+    tighter.hang_ms = 400;
+    watch.Configure(tighter);
+    CHECK(!watch.Hung());
+    CHECK(watch.Health() == GpuHealth::kIdle);
+    CHECK(watch.config().stall_ms == 100 && watch.config().hang_ms == 400);
+
+    // ... and the new thresholds are the ones enforced: 150 ms is a stall here,
+    // where the default watch would still call it healthy.
+    (void)watch.Sample(5000, 11, 10);
+    const auto stalled = watch.Sample(5150, 12, 10);
+    CHECK(stalled.health == GpuHealth::kStalled);
+    CHECK(stalled.gate.present && stalled.gate.do_not_wait);
+    CHECK(watch.Sample(5400, 12, 10).health == GpuHealth::kHung);
+}
+
+TEST(GpuWatchACompletedFenceAheadOfTheSubmissionIsNotAHang) {
+    // A fresh device's fence starts at zero and the first sample can see the
+    // completed value ahead of the submitted one (a signal raced the sample, or a
+    // new device reused the watch). That is an empty queue, never silence.
+    GpuProgressWatch watch;
+    const auto sample = watch.Sample(0, 3, 7);
+    CHECK(sample.outstanding == 0);
+    CHECK(sample.health == GpuHealth::kIdle);
+    CHECK(sample.gate.present);
+    CHECK(watch.Sample(9000, 3, 7).health == GpuHealth::kIdle);
+}

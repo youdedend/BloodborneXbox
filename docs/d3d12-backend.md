@@ -22,6 +22,26 @@ See `PORT_STATUS.md` for verification and remaining work.
 * `xbox/platform/d3d12_session.cpp` connects the guest hooks, replay, compute and
   graphics executors. Preserve its `gpu_mutex`, `gpu_mutex_owner` and `present_phase`
   diagnostics when changing submission or allocation.
+* **Present is gated, and the gate is the fence timeline.** `bbx_gpu_watch.{h,cpp}`
+  decides from the timeline alone: work outstanding and retired within 250 ms is an
+  ordinary frame; 250 ms of silence is a *stall* (logged, still presented); 1500 ms
+  is a *hang* that latches the device lost once (`DXGI_ERROR_DEVICE_HUNG`) and
+  refuses new work. An empty queue is never silence. Every fence wait takes
+  `Device::kFenceTimeoutMs` (1.5 s) in 50 ms slices and samples the watch between
+  them; there is no `INFINITE` wait on any submission path.
+* **`Present` is submitted with `DXGI_PRESENT_DO_NOT_WAIT`, and
+  `DXGI_ERROR_WAS_STILL_DRAWING` is pacing, not a hang.** A loop that runs faster
+  than 60 Hz on a `sync_interval=1` flip-model swapchain legitimately gets that
+  code whenever every back buffer is still the compositor's: the flip is skipped,
+  the previous picture stays, and the next frame replaces it. It is counted
+  (`Swapchain::PresentSkips()`), reported once per 600 skips, and returns
+  `Status::kOk`. It is **never** labelled `gpu hung` - that word belongs to the
+  watch, which latches only on 1500 ms of silence or a removed device.
+* A present refused by the gate returns `Status::kDeviceLost`, and the frame that
+  went wrong writes a flushed, mirrored `FormatGpuFrameDiag` line (frame, fence,
+  draws, dispatches, PSO build time, batch and present milliseconds, health,
+  `GetDeviceRemovedReason()`) for the first twenty frames of a boot and for every
+  frame that stalls, skips a present or takes 250 ms.
 
 ## Memory and the 5,120 MiB ceiling
 
@@ -83,6 +103,19 @@ Agility SDK interfaces are not console alternatives. `bbx_barriers.*` models the
 state rules; `bbx_untile.*`, replay shaders, and `replay.cpp` implement the untiling
 path. Host tests cover format/address calculations and barrier policy; they do
 not prove Xbox texture output or absence of an untile/replay race.
+
+Two resources are named explicitly because they were not:
+
+* The guest page table (`bbx_guest_mem.cpp`) is created `COPY_DEST`, filled by one
+  `CopyBufferRegion`, and transitioned once to `ALL_SHADER_RESOURCE` in that same
+  list. It used to live in `COMMON` and never be transitioned: legal (D3D12 decays
+  `COMMON` implicitly) but a state matching neither use, which a debug-layer run
+  reports.
+* The native render target the direct present samples is an RTV;
+  `Replay::DrawPresentDirect` moves it to `PIXEL_SHADER_RESOURCE` and back, and
+  checks both barriers instead of discarding their status. A failed barrier there
+  leaves a texture in a state the next draw does not name, which is the shape of a
+  real GPU hang.
 
 ## Verification gates
 

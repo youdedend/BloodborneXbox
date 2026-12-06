@@ -184,6 +184,9 @@ set(BBX_D3D12_SOURCES
     ../src/host/d3d12/bbx_guest_draw.cpp
     ../src/host/d3d12/bbx_guest_root.cpp
     ../src/host/d3d12/bbx_shader_bake.cpp
+    # The GPU progress watch: the state machine that decides whether a console
+    # may present (device.cpp, swapchain.cpp and replay.cpp all read it).
+    ../src/host/d3d12/bbx_gpu_watch.cpp
     platform/guest_compute.cpp
     platform/guest_graphics.cpp
 )
