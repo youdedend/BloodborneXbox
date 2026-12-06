@@ -1494,7 +1494,7 @@ void GuestGraphics::Destroy() {
     if (impl_ == nullptr) return;
     Impl& impl = *impl_;
     if (!impl.retirement_confirmed && impl.device != nullptr) {
-        
+
         impl.FlushBatch();
         const auto fence = impl.device->SubmittedValue();
         if (!d3d12::WaitForRetirement(*impl.device, fence)) {
