@@ -321,6 +321,40 @@ jobs:
             Write-Output "::error title=package step failed::$enc"
             exit 1
           }
+      - name: package is an in-place upgrade of the last one
+        shell: pwsh
+        # The upgrade path is a promise CI has to keep, not a comment: the packed
+        # manifest must carry this run's version (higher than the installed one),
+        # the .cer beside the package must be the certificate that signed it, and
+        # the artifact name must say which version it is. A package signed by a
+        # per-run certificate, or stamped with a frozen version, installs only
+        # after an uninstall - and the uninstall takes LocalState with it.
+        run: |
+          $expected = "0.1.${{ github.run_number }}.0"
+          $packed = "build/package/AppxManifest.xml"
+          if (-not (Test-Path $packed)) { Write-Output "::error title=package version::no $packed"; exit 1 }
+          $text = Get-Content -Raw -Path $packed
+          $version = [regex]::Match($text, 'Identity[^>]*Version="([^"]+)"').Groups[1].Value
+          if ($version -ne $expected) {
+            Write-Output "::error title=package version::packed manifest says '$version', expected '$expected'"
+            exit 1
+          }
+          $appx = Get-ChildItem build/appx -Filter "bbxbox_$($expected)_x64.appx" | Select-Object -First 1
+          if (-not $appx) {
+            Write-Output ("::error title=package version::no bbxbox_$($expected)_x64.appx in build/appx: " + ((Get-ChildItem build/appx | ForEach-Object Name) -join ", "))
+            exit 1
+          }
+          $cer = "build/appx/bbxbox.cer"
+          if (-not (Test-Path $cer)) { Write-Output "::error title=package cert::bbxbox.cer was not exported"; exit 1 }
+          # sha1 of the certificate the package was signed with, so two runs can
+          # be compared in the log without downloading either artifact.
+          $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($cer)
+          $signature = Get-AuthenticodeSignature $appx.FullName
+          if ($signature.SignerCertificate -and $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+            Write-Output "::error title=package cert::bbxbox.cer is not the certificate that signed the package"
+            exit 1
+          }
+          Write-Output ("::notice title=package identity::version $expected, appx $($appx.Name) $([math]::Round($appx.Length/1MB,1)) MiB, signing cert CN=$($cert.Subject) thumbprint $($cert.Thumbprint)")
       - name: compiler cache -- save
         if: always()
         uses: actions/cache/save@v4

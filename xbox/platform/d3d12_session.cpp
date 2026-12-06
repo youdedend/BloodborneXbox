@@ -339,6 +339,11 @@ struct D3d12Session::Impl {
     // on instead of leaving the watchdog's five-second window as the only clue.
     std::uint64_t diag_prev_draws = 0;
     std::uint64_t diag_prev_dispatches = 0;
+    // A ceiling on the frame lines, so "diagnostics on anomalies" can never become
+    // "diagnostics on every frame" again: the run that produced 12,000 false
+    // "gpu hung" lines is why this exists.
+    static constexpr std::uint64_t kMaxDiagLines = 400;
+    std::uint64_t diag_lines = 0;
     void LogFrameDiag(std::uint64_t end_frame_ms, d3d12::PresentOutcome outcome) {
         d3d12::GpuFrameDiag diag{};
         diag.frame = replay.Stats().frames;
@@ -373,6 +378,17 @@ struct D3d12Session::Impl {
         diag_prev_draws = diag.draws;
         diag_prev_dispatches = diag.dispatches;
         if (!d3d12::GpuFrameDiagWanted(diag)) { return; }
+        if (diag_lines >= kMaxDiagLines) {
+            if (diag_lines == kMaxDiagLines) {
+                ++diag_lines;
+                LogMirroredMessage(Level::kWarn,
+                                   "d3d12: %llu frame diagnostic line(s) written; further ones are "
+                                   "suppressed until the next boot",
+                                   static_cast<unsigned long long>(kMaxDiagLines));
+            }
+            return;
+        }
+        ++diag_lines;
         const bool healthy = (diag.health == d3d12::GpuHealth::kOk || diag.health == d3d12::GpuHealth::kIdle) &&
                              diag.removed_reason == 0 && diag.end_frame_ms < 250 &&
                              diag.present != d3d12::PresentOutcome::kRefusedHung;

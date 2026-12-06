@@ -96,8 +96,15 @@ Copy-Item (Join-Path $Root "xbox\AppxManifest.xml") (Join-Path $layout "AppxMani
 $packageVersion = "0.1.0.0"
 $manifestPath = Join-Path $layout "AppxManifest.xml"
 $manifestText = Get-Content -Raw -Path $manifestPath
-$manifestVersion = [regex]::Match($manifestText, 'Version="(\d+\.\d+\.\d+\.\d+)"').Groups[1].Value
-if ($manifestVersion) { $packageVersion = $manifestVersion }
+# Anchored to the Identity element on purpose: `MinVersion="10.0.19041.0"` in
+# TargetDeviceFamily and the VCLibs dependency also contain `Version="a.b.c.d"`,
+# and a bare match would rewrite the minimum OS instead of the package version.
+$identityVersion = New-Object System.Text.RegularExpressions.Regex(
+    '(?<identity><Identity\b[^>]*?\bVersion=")\d+\.\d+\.\d+\.\d+(?<close>")')
+$foundVersion = $identityVersion.Match($manifestText)
+if ($foundVersion.Success) {
+    $packageVersion = [regex]::Match($foundVersion.Value, '\d+\.\d+\.\d+\.\d+').Value
+}
 if ($Version) {
     if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
         throw "-Version must be four numeric parts (a.b.c.d), got '$Version'"
@@ -105,9 +112,9 @@ if ($Version) {
     foreach ($part in $Version.Split('.')) {
         if ([int]$part -gt 65535) { throw "-Version part '$part' exceeds the 65535 an MSIX version allows" }
     }
+    $manifestText = $identityVersion.Replace($manifestText,
+        '${identity}' + $Version + '${close}', 1)
     $packageVersion = $Version
-    $manifestText = [regex]::Replace($manifestText, 'Version="\d+\.\d+\.\d+\.\d+"',
-        "Version=`"$packageVersion`"", 1)
     Set-Content -Path $manifestPath -Value $manifestText -NoNewline
     Write-Host "package: version $packageVersion"
 }
