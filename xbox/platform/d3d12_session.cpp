@@ -484,7 +484,7 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
     // failed device: the rest of the port still runs.
     impl.guest_plan = d3d12::PlanConsoleGuestMemory();
     impl.guest_memory_line = impl.guest_plan.Report();
-    // The guest arena's descriptors first: space 3 (the page table and 32 slabs)
+    // The guest arena's descriptors first: space 3 (eight versions of the page table and 249 slab views)
     // and one region per stage, out of the device's single shader-visible heap
     // (bbx_guest_root.h's rule 4 - one heap per command list, and a copy may not
     // come from a shader-visible source).
@@ -523,6 +523,7 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
     } else {
         LogMessage(Level::kError, "d3d12: %s", impl.guest_plan.refused.c_str());
     }
+    impl.guest_memory.SetFlushCallback([&impl] { impl.FlushAllLocked(); });
     if (impl.guest_memory.Ready()) {
         const d3d12::Status compute = impl.guest_compute.Create(
             impl.device, impl.pipelines, impl.guest_memory, impl.guest_arena.get(),

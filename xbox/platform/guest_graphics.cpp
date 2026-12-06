@@ -375,6 +375,8 @@ struct GuestGraphics::Impl {
     static constexpr std::uint32_t kMaxBatchOps = 256;
 
     d3d12::Device* device = nullptr;
+    bool retirement_confirmed = false;
+    ComPtr<ID3D12RootSignature> retirement_root;
     d3d12::PipelineSet* pipelines = nullptr;
     d3d12::GuestMemory* memory = nullptr;
     GuestCompute* compute = nullptr;
@@ -615,6 +617,7 @@ struct GuestGraphics::Impl {
         if (SUCCEEDED(close_hr)) {
             ID3D12CommandList* lists[1] = {list};
             fence = device->ExecuteAndSignal(lists, 1);
+            memory->Submitted(fence);
             active_cmd.fence = fence;
             last_draw_fence = fence;
             in_flight.push_back(std::move(active_cmd));
@@ -899,18 +902,13 @@ struct GuestGraphics::Impl {
     // otherwise allocates a fresh 191-slot slice and retires the previous one
     // with the batch fence, eliminating every per-draw GPU WaitFor stall.
     std::uint32_t BindStageResources(std::uint32_t stage_idx, std::uint64_t stage_key,
-                                     const std::uint32_t user_data[16]) {
+                                     const std::uint32_t user_data[16], std::uint64_t metadata_offset) {
         const std::uint32_t static_null_offset = arena_base + GuestHeapLayout::StageRegion(stage_idx);
         if (compute->Paths().status() != d3d12::PathTableStatus::kOk) return static_null_offset;
 
         StageBindState& st = stage_state[stage_idx];
-        const std::uint64_t current_gen = compute->SrvRingGeneration();
-        const bool same_user = std::memcmp(st.user_data.data(), user_data, sizeof(st.user_data)) == 0;
-        const bool srv_valid = st.srv_copies.empty() || st.srv_ring_gen == current_gen;
-        if (st.valid && st.key == stage_key && same_user && srv_valid) {
-            return st.slice.valid() ? st.slice.offset : static_null_offset;
-        }
-
+        // Every view carries a pointer in this operation's fenced params slice;
+        // never reuse a descriptor naming an earlier operation's upload bytes.
         const d3d12::BindingPlan* active_plans[GuestHeapLayout::kSpace1Count];
         std::uint32_t active_bindings[GuestHeapLayout::kSpace1Count];
         std::uint32_t planned = 0;
@@ -941,7 +939,7 @@ struct GuestGraphics::Impl {
         const d3d12::DescriptorSlice new_slice = AllocateSpace1Slice();
         if (!new_slice.valid()) {
             st.valid = false;
-            return static_null_offset;
+            return UINT32_MAX;
         }
 
         for (std::uint32_t i = 0; i < planned; ++i) {
@@ -949,41 +947,39 @@ struct GuestGraphics::Impl {
             const std::uint32_t binding = active_bindings[i];
             d3d12::GuestHeapSlot slot{};
             const d3d12::GuestRangeKind kind =
-                plan->kind == d3d12::BindingKind::kUav ? d3d12::GuestRangeKind::kUav : d3d12::GuestRangeKind::kSrv;
+                d3d12::GuestRangeKind::kSrv;
             if (!d3d12::GuestHeapSlotFor(GuestStage::kGraphics, kind, binding, d3d12::kGuestParamsSpace, &slot)) {
                 ++counts.bindings_refused;
                 continue;
             }
             const d3d12::BindingWrite write =
-                d3d12::DecideBindingWrite(*plan, user_data, memory->Table(), ReadGuestMemory, nullptr);
+                d3d12::DecideBindingWrite(*plan, user_data, memory->Table(), ReadGuestMemory, nullptr, d3d12::kGuestWindowBytes, true);
             switch (write.verdict) {
             case d3d12::BindingVerdict::kNull:
                 ++counts.bindings_null;
                 break;
-            case d3d12::BindingVerdict::kWrite:
-                if (binding >= gcn::kBindingStorageBuffer0 &&
-                    binding < gcn::kBindingStorageBuffer0 + gcn::kMaxBuffers) {
-                    const std::uint32_t buf_idx = binding - gcn::kBindingStorageBuffer0;
-                    st.cb_stride[buf_idx] = write.view.stride != 0 ? write.view.stride : write.dwords;
-                    st.cb_w3[buf_idx] = write.view.word3;
+            case d3d12::BindingVerdict::kWrite: {
+                if (binding < gcn::kBindingStorageBuffer0 || binding >= gcn::kBindingStorageBuffer0 + gcn::kMaxBuffers ||
+                    memory->EnsureRange(write.view.base, write.view.bytes) != d3d12::Status::kOk) {
+                    RetireSlice(new_slice);
+                    return UINT32_MAX;
                 }
-                if (write.kind == d3d12::BindingKind::kUav) {
-                    if (WriteBufferUav(new_slice.offset, slot.index, write)) {
-                        ++counts.bindings_written;
-                    } else {
-                        ++counts.bindings_refused;
-                    }
-                } else {
-                    SrvCopy copy{};
-                    if (WriteBufferSrv(new_slice.offset, slot.index, write, &copy)) {
-                        st.srv_copies.push_back(copy);
-                        ++counts.bindings_written;
-                        ++counts.bindings_srv;
-                    } else {
-                        ++counts.bindings_refused;
-                    }
-                }
+                const auto buf_idx = binding - gcn::kBindingStorageBuffer0;
+                st.cb_stride[buf_idx] = write.view.stride != 0 ? write.view.stride : write.dwords;
+                st.cb_w3[buf_idx] = write.view.word3;
+                const auto header = d3d12::BufferHeaderFor(write);
+                std::memcpy(static_cast<std::uint8_t*>(params_mapped) + metadata_offset + buf_idx * d3d12::kGuestBufferHeaderBytes, &header, sizeof(header));
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                srv.Format = DXGI_FORMAT_R32_TYPELESS;
+                srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srv.Buffer.FirstElement = (metadata_offset + buf_idx * d3d12::kGuestBufferHeaderBytes) / 4;
+                srv.Buffer.NumElements = 4;
+                srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                device->Get()->CreateShaderResourceView(params.Get(), &srv, VisibleCpu(new_slice.offset + slot.index));
+                ++counts.bindings_written;
                 break;
+            }
             default:
                 ++counts.bindings_refused;
                 if (logged_binding_refusals.insert(stage_key ^ binding).second) {
@@ -1497,11 +1493,29 @@ d3d12::Status GuestGraphics::Create(d3d12::Device& device, d3d12::PipelineSet& p
 void GuestGraphics::Destroy() {
     if (impl_ == nullptr) return;
     Impl& impl = *impl_;
+    if (!impl.retirement_confirmed && impl.device != nullptr) {
+        
+        impl.FlushBatch();
+        const auto fence = impl.device->SubmittedValue();
+        if (!d3d12::WaitForRetirement(*impl.device, fence)) {
+            // The pointer headers, stage descriptors, command lists, PSOs and
+            // staging are as live as the space3 table. Do not tear them down on
+            // timeout/removal. The device's tested retirement queue owns them.
+            impl.retirement_confirmed = true; // deleter is called only on proven completion
+            impl.retirement_root = impl.root;
+            auto* device = impl.device;
+            std::shared_ptr<void> keep(impl_.release(), [](void* raw) {
+                GuestGraphics retired;
+                retired.impl_.reset(static_cast<Impl*>(raw));
+                retired.Destroy();
+            });
+            device->RetireGuestRegion(0, d3d12::Device::kCbvSrvUavDescriptors, fence, std::move(keep));
+            return;
+        }
+    }
+
     impl.ResetBatchState();
     impl.active_cmd = Impl::CommandSlot{};
-    if (impl.device != nullptr) {
-        (void)impl.device->WaitIdle();
-    }
     for (ID3D12PipelineState* pso : impl.batch_retired_psos) {
         if (pso != nullptr) pso->Release();
     }
@@ -1799,8 +1813,7 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
     // Resolve indexed and indirect draw buffers before recording.
     const bool indexed = d.index_va != 0;
     const bool indirect = d.indirect_va != 0;
-    ID3D12Resource* ib_slab = nullptr;
-    std::uint64_t ib_slab_off = 0;
+    std::vector<d3d12::GuestRun> ib_runs;
     std::uint64_t ib_staged_off = 0;
     std::uint64_t ib_bytes = 0;
     bool ib_from_slab = false;
@@ -1814,12 +1827,9 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
             ++impl.counts.bad_index;
             return false;
         }
-        std::uint32_t slab_idx = 0;
-        if (impl.memory->Table().ContiguousSlab(d.index_va, ib_bytes, &slab_idx, &ib_slab_off) &&
-            impl.memory->EnsureSlab(slab_idx) == d3d12::Status::kOk &&
-            impl.memory->SlabBuffer(slab_idx) != nullptr &&
-            impl.ReserveIndexStaging(ib_bytes, &ib_staged_off)) {
-            ib_slab = impl.memory->SlabBuffer(slab_idx);
+        if (d3d12::SlabRuns(impl.memory->Table(), d.index_va, ib_bytes, &ib_runs)) {
+            if (impl.memory->EnsureRange(d.index_va, ib_bytes) != d3d12::Status::kOk ||
+                !impl.ReserveIndexStaging(ib_bytes, &ib_staged_off)) return false;
             ib_from_slab = true;
             ibv.BufferLocation = impl.index_staging->GetGPUVirtualAddress() + ib_staged_off;
             ibv.SizeInBytes = static_cast<UINT>(ib_bytes);
@@ -1839,28 +1849,16 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         }
     }
 
-    ID3D12Resource* indirect_slab = nullptr;
-    std::uint64_t indirect_src_off = 0;
+    std::vector<d3d12::GuestRun> indirect_runs;
     std::uint64_t indirect_dst_off = 0;
     const std::uint64_t indirect_bytes = indexed ? 5u * sizeof(std::uint32_t) : 4u * sizeof(std::uint32_t);
-    ID3D12CommandSignature* indirect_sig =
-        indexed ? impl.indirect_draw_indexed_sig.Get() : impl.indirect_draw_sig.Get();
+    ID3D12CommandSignature* indirect_sig = indexed ? impl.indirect_draw_indexed_sig.Get() : impl.indirect_draw_sig.Get();
     if (indirect) {
-        std::uint32_t slab_idx = 0;
-        if (indirect_sig == nullptr || impl.indirect_staging == nullptr ||
-            !impl.memory->Table().ContiguousSlab(d.indirect_va, indirect_bytes, &slab_idx, &indirect_src_off) ||
-            impl.memory->EnsureSlab(slab_idx) != d3d12::Status::kOk) {
+        if (!indirect_sig || !impl.indirect_staging ||
+            !d3d12::SlabRuns(impl.memory->Table(), d.indirect_va, indirect_bytes, &indirect_runs) ||
+            impl.memory->EnsureRange(d.indirect_va, indirect_bytes) != d3d12::Status::kOk ||
+            !impl.ReserveIndirectOffset((indirect_bytes + 15ull) & ~15ull, &indirect_dst_off)) {
             ++impl.counts.bad_index;
-            return false;
-        }
-        indirect_slab = impl.memory->SlabBuffer(slab_idx);
-        if (indirect_slab == nullptr) {
-            ++impl.counts.bad_index;
-            return false;
-        }
-        const std::uint64_t aligned = (indirect_bytes + 15ull) & ~15ull;
-        if (!impl.ReserveIndirectOffset(aligned, &indirect_dst_off)) {
-            ++impl.counts.record_failed;
             return false;
         }
     }
@@ -1881,8 +1879,9 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
     std::memcpy(ps_params + 16, id.ps.user, sizeof(id.ps.user));
 
     // Ring-buffered VS (stage 0) and PS (stage 1) space-1 descriptor tables.
-    const std::uint32_t vs_table_off = impl.BindStageResources(0, vs_key, id.vs.user);
-    const std::uint32_t ps_table_off = impl.BindStageResources(1, ps_key, id.ps.user);
+    const std::uint32_t vs_table_off = impl.BindStageResources(0, vs_key, id.vs.user, static_cast<std::uint64_t>(vs_slot) * d3d12::kStageParamsBytes + d3d12::kGuestBufferHeaderOffset);
+    const std::uint32_t ps_table_off = impl.BindStageResources(1, ps_key, id.ps.user, static_cast<std::uint64_t>(ps_slot) * d3d12::kStageParamsBytes + d3d12::kGuestBufferHeaderOffset);
+    if (vs_table_off == UINT32_MAX || ps_table_off == UINT32_MAX) return false;
     std::memcpy(vs_params + 160, impl.stage_state[0].cb_stride.data(), 64);
     std::memcpy(vs_params + 224, impl.stage_state[0].cb_w3.data(), 64);
     std::memcpy(ps_params + 160, impl.stage_state[1].cb_stride.data(), 64);
@@ -1924,14 +1923,14 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
 
     // Pre-draw copies from space-3 slabs into SRV snapshot ring, IB staging, and
     // indirect staging using stack arrays (zero heap allocations per draw).
-    ID3D12Resource* copy_slabs[34];
+    ID3D12Resource* copy_slabs[d3d12::kGuestSlabCount + 2];
     std::uint32_t copy_slab_count = 0;
     const auto add_slab = [&copy_slabs, &copy_slab_count](ID3D12Resource* res) {
         if (res == nullptr) return;
         for (std::uint32_t i = 0; i < copy_slab_count; ++i) {
             if (copy_slabs[i] == res) return;
         }
-        if (copy_slab_count < 34) copy_slabs[copy_slab_count++] = res;
+        if (copy_slab_count < d3d12::kGuestSlabCount + 2) copy_slabs[copy_slab_count++] = res;
     };
     const bool has_srv_copies =
         (!vs_copies.empty() || !ps_copies.empty()) && impl.compute->SrvSnapshotRing() != nullptr;
@@ -1939,12 +1938,12 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         for (const Impl::SrvCopy& copy : vs_copies) add_slab(impl.memory->SlabBuffer(copy.slab));
         for (const Impl::SrvCopy& copy : ps_copies) add_slab(impl.memory->SlabBuffer(copy.slab));
     }
-    if (ib_from_slab) add_slab(ib_slab);
-    if (indirect) add_slab(indirect_slab);
+    if (ib_from_slab) for (const auto& run : ib_runs) add_slab(impl.memory->SlabBuffer(run.slab));
+    if (indirect) for (const auto& run : indirect_runs) add_slab(impl.memory->SlabBuffer(run.slab));
 
     bool srv_ring_transitioned = false;
     if (copy_slab_count != 0) {
-        D3D12_RESOURCE_BARRIER pre[34];
+        D3D12_RESOURCE_BARRIER pre[d3d12::kGuestSlabCount + 2];
         for (std::uint32_t i = 0; i < copy_slab_count; ++i) {
             pre[i] = TransitionBarrier(copy_slabs[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                        D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1965,14 +1964,21 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
             }
         }
         if (ib_from_slab) {
-            list->CopyBufferRegion(impl.index_staging.Get(), ib_staged_off, ib_slab, ib_slab_off, ib_bytes);
+            std::uint64_t at = ib_staged_off;
+            for (const auto& run : ib_runs) {
+                list->CopyBufferRegion(impl.index_staging.Get(), at, impl.memory->SlabBuffer(run.slab), run.offset, run.bytes);
+                at += run.bytes;
+            }
         }
         if (indirect) {
-            list->CopyBufferRegion(impl.indirect_staging.Get(), indirect_dst_off, indirect_slab, indirect_src_off,
-                                   indirect_bytes);
+            std::uint64_t at = indirect_dst_off;
+            for (const auto& run : indirect_runs) {
+                list->CopyBufferRegion(impl.indirect_staging.Get(), at, impl.memory->SlabBuffer(run.slab), run.offset, run.bytes);
+                at += run.bytes;
+            }
         }
 
-        D3D12_RESOURCE_BARRIER post[37];
+        D3D12_RESOURCE_BARRIER post[d3d12::kGuestSlabCount + 5];
         std::uint32_t post_count = 0;
         for (std::uint32_t i = 0; i < copy_slab_count; ++i) {
             post[post_count++] = TransitionBarrier(copy_slabs[i], D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -2039,7 +2045,7 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         list->SetGraphicsRootDescriptorTable(5, ps_smp);
         impl.batch_samplers_bound = true;
     }
-    if (!impl.batch_space3_bound) {
+    {  // Each operation names the current immutable space3 generation.
         list->SetGraphicsRootDescriptorTable(6, impl.memory->TableHandle());
         impl.batch_space3_bound = true;
     }

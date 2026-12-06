@@ -219,7 +219,7 @@ GuestPlan PlanConsoleGuestMemory() {
         plan.refused = why;
         return plan;
     };
-    // Direct memory identity window [0x100000000, 0x240000000) -> slabs 1..20 (5 GiB).
+    // Direct memory identity window [0x100000000, 0x240000000) -> slabs 1..1280 (5 GiB).
     constexpr std::uint64_t kDmemBase = 0x100000000ull;
     for (std::uint64_t at = 0; at < kGuestRamBytes; at += kL1RegionBytes) {
         const std::uint64_t va = kDmemBase + at;
@@ -231,13 +231,13 @@ GuestPlan PlanConsoleGuestMemory() {
         plan.windows.push_back(
             GuestWindow{va, bytes, first.slab, first.offset, false, at ? "dmem above 8 GiB" : "dmem"});
     }
-    // GPU alias window [0xff00000000, 0xff00000000 + 4 GiB) mirrors the first 4 GiB of dmem (slabs 1..16).
+    // GPU alias window [0xff00000000, 0xff00000000 + 4 GiB) mirrors the first 4 GiB of dmem (slabs 1..128).
     if (!plan.table.MapAlias(kGuestGpuAliasBase, kDmemBase, kGuestGpuAliasBytes)) {
         return refuse("the GPU alias does not mirror the first 4 GiB of dmem");
     }
     plan.windows.push_back(
         GuestWindow{kGuestGpuAliasBase, kGuestGpuAliasBytes, SlotForPage(0).slab, SlotForPage(0).offset, true, "gpu alias"});
-    // Low window [0, 2.75 GiB) -> slabs 21..31 (11 slabs) for eboot / flexible mappings below 4 GiB.
+    // Low window [0, 2.75 GiB) -> slabs 161..248 (88 compact slabs) for eboot / flexible mappings below 4 GiB.
     constexpr std::uint64_t kLowFirstPage = kGuestRamBytes / kPageBytes;
     constexpr std::uint64_t kLowBytes = kGuestAddressableBytes - kGuestRamBytes;
     if (kLowBytes != 0) {
@@ -361,50 +361,62 @@ GuestMemory::~GuestMemory() { Destroy(); }
 
 void GuestMemory::Destroy() {
     ready_ = false;
-    if (owner_ != nullptr) {
-        if (batch_open_) {
-            (void)Flush();
-        }
-        (void)owner_->WaitIdle();
+    if (owner_) {
+        if (flush_recorders_) flush_recorders_();
+        if (batch_open_) (void)Flush();
+        // All guest recorders must be closed before selecting the retirement
+        // fence. The session owns their ordering and invokes this under gpu_mutex.
+        const auto fence = versions_.HasRecorded() ? kFenceDeviceRemoved : owner_->SubmittedValue();
+        struct Lifetime {
+            BudgetAccount slabs_charge, buffers_charge;
+            FenceRetirement<RetiredSlab> discarded;
+            std::map<std::uint32_t, ComPtr<ID3D12Resource>> slabs;
+            ComPtr<ID3D12Resource> table, guard, upload, scratch, readback;
+            ComPtr<ID3D12DescriptorHeap> descriptors;
+            ComPtr<ID3D12GraphicsCommandList> list;
+            ComPtr<ID3D12CommandAllocator> active;
+            std::vector<ComPtr<ID3D12CommandAllocator>> free;
+            std::vector<PendingAllocator> pending;
+        };
+        auto lifetime = std::make_shared<Lifetime>();
+        lifetime->slabs_charge = std::move(slab_budget_);
+        lifetime->buffers_charge = std::move(buffer_budget_);
+        lifetime->discarded = std::move(retired_slabs_);
+        lifetime->slabs = std::move(slabs_);
+        lifetime->table = std::move(page_table_);
+        lifetime->guard = std::move(guard_);
+        lifetime->upload = std::move(upload_);
+        lifetime->scratch = std::move(copy_scratch_);
+        lifetime->readback = std::move(readback_);
+        lifetime->descriptors = std::move(heap_);
+        lifetime->list = std::move(active_list_);
+        lifetime->active = std::move(active_allocator_);
+        lifetime->free = std::move(free_allocators_);
+        lifetime->pending = std::move(pending_allocators_);
+        // Keep persistently mapped upload data mapped and untouched until the
+        // retained resource retires. Releasing a mapped resource is legal.
+        owner_->RetireGuestRegion(visible_base_, kVisibleDescriptorCount, fence, std::move(lifetime));
     }
-    if (upload_ != nullptr && upload_mapped_ != nullptr) {
-        upload_->Unmap(0, nullptr);
-        upload_mapped_ = nullptr;
-    }
-    slabs_.clear();
-    // Slab resources are gone after the queue-drain attempt above. Release only
-    // this instance's charges, including a partially initialized lifetime.
-    slab_budget_.Reset();
-    free_allocators_.clear();
-    pending_allocators_.clear();
-    active_list_.Reset();
-    active_allocator_.Reset();
-    copy_scratch_.Reset();
     owner_ = nullptr;
-    page_table_.Reset();
-    guard_.Reset();
-    upload_.Reset();
-    readback_.Reset();
-    readback_bytes_ = 0;
-    readback_allocation_ = 0;
-    buffer_budget_.Reset();
-    heap_.Reset();
     device_ = nullptr;
+    flush_recorders_ = {};
+    versions_ = {};
+    upload_mapped_ = nullptr;
+    readback_bytes_ = readback_allocation_ = 0;
     upload_slice_ = 0;
     upload_slice_cursor_ = 0;
     upload_slice_fence_.fill(0);
     batch_open_ = false;
     batch_ops_ = 0;
     slab_batch_state_.fill(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    slab_batch_dirty_mask_ = 0;
+    slab_batch_dirty_mask_.reset();
+    slab_footprints_.fill(0);
     slabs_resident_ = 0;
-    uploads_ = 0;
-    upload_bytes_ = 0;
-    flushes_ = 0;
+    uploads_ = upload_bytes_ = flushes_ = 0;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE GuestMemory::SlabUav(std::uint32_t slab) const {
-    // Descriptor 0 is the page table's SRV; u0..u31 follow it.
+    // Descriptor 0 is the page table's SRV; u0..u248 follow it.
     D3D12_CPU_DESCRIPTOR_HANDLE handle = heap_->GetCPUDescriptorHandleForHeapStart();
     handle.ptr += static_cast<SIZE_T>(1 + (slab < kGuestSlabCount ? slab : 0)) * slab_uav_stride_;
     return handle;
@@ -414,6 +426,7 @@ Status GuestMemory::Create(Device& device, Budget& budget, const GuestPlan& plan
     Destroy();
     if (!device.Get()) return Status::kUnavailable;
     if (!plan.ok()) return Status::kInvalidArgument;
+    if (!device.GuestRegionAvailable(visible_base, kVisibleDescriptorCount)) return Status::kUnavailable;
     owner_ = &device;
     device_ = device.Get();
     slab_budget_.Bind(budget, Owner::kGuest);
@@ -439,7 +452,7 @@ Status GuestMemory::Create(Device& device, Budget& budget, const GuestPlan& plan
         upload->Unmap(0, nullptr);
     }
     // The guard page: 64 KiB that is never the title's data. Slab 0's UAV and
-    // every slab not yet resident point at it, so all 32 descriptors are valid
+    // every slab not yet resident point at it, so all 249 descriptors are valid
     // from the first dispatch while an untouched table costs 64 KiB, not 8 GiB.
     const D3D12_RESOURCE_DESC guard_desc = RawBuffer(kGuardBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     if (const Status status = CreateAccountedBuffer(device_, guard_desc, D3D12_HEAP_TYPE_DEFAULT,
@@ -455,7 +468,7 @@ Status GuestMemory::Create(Device& device, Budget& budget, const GuestPlan& plan
     // Where those descriptors are published: the device's one shader-visible
     // CBV/SRV/UAV heap, at the offset the arena reserved for space 3.
     if (device.CbvSrvUavHeap() == nullptr) return Status::kInvalidArgument;
-    if (visible_base + GuestMemory::kDescriptorCount > Device::kCbvSrvUavDescriptors) return Status::kInvalidArgument;
+    if (std::uint64_t{visible_base} + GuestMemory::kVisibleDescriptorCount > Device::kCbvSrvUavDescriptors) return Status::kInvalidArgument;
     visible_base_ = visible_base;
     visible_stride_ = device.CbvSrvUavStride();
     slab_uav_stride_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -498,7 +511,19 @@ Status GuestMemory::Create(Device& device, Budget& budget, const GuestPlan& plan
     list->Close();
     ID3D12CommandList* lists[] = {list.Get()};
     const std::uint64_t value = owner_->ExecuteAndSignal(lists, 1);
-    if (!owner_->WaitFor(value)) return owner_->DeviceLost() ? Status::kDeviceLost : Status::kUnavailable;
+    if (!WaitForRetirement(*owner_, value)) {
+        struct BootUpload {
+            BudgetAccount charge;
+            ComPtr<ID3D12Resource> upload;
+            ComPtr<ID3D12CommandAllocator> allocator;
+            ComPtr<ID3D12GraphicsCommandList> list;
+        };
+        auto keep = std::make_shared<BootUpload>();
+        keep->charge = std::move(boot_upload); keep->upload = std::move(upload);
+        keep->allocator = std::move(allocator); keep->list = std::move(list);
+        owner_->RetireGuestRegion(visible_base_, kVisibleDescriptorCount, value, std::move(keep));
+        return owner_->DeviceLost() ? Status::kDeviceLost : Status::kUnavailable;
+    }
 
     // Keep the boot allocator and list in the pool so future async batches reuse them.
     active_list_ = std::move(list);
@@ -521,7 +546,58 @@ D3D12_CPU_DESCRIPTOR_HANDLE GuestMemory::VisibleCpu(std::uint32_t index) const {
     return handle;
 }
 
-D3D12_GPU_DESCRIPTOR_HANDLE GuestMemory::TableHandle() const { return VisibleHandle(0); }
+D3D12_GPU_DESCRIPTOR_HANDLE GuestMemory::TableHandle() {
+    versions_.Reference();
+    return VisibleHandle(versions_.current() * kDescriptorCount);
+}
+
+Status GuestMemory::PrepareTable(std::uint32_t* slot) {
+    if (!owner_ || owner_->DeviceLost()) return Status::kDeviceLost;
+    *slot = versions_.Writable(owner_->CompletedValue(), owner_->DeviceLost());
+    if (*slot != GuestTableVersions::kUnavailable) return Status::kOk;
+    // Bounded backpressure, never overwrite a recorded or in-flight table.
+    if (flush_recorders_) flush_recorders_();
+    if (versions_.HasRecorded()) return Status::kUnavailable;
+    if (!WaitForRetirement(*owner_, versions_.LastFence())) return Status::kUnavailable;
+    *slot = versions_.Writable(owner_->CompletedValue(), owner_->DeviceLost());
+    return *slot == GuestTableVersions::kUnavailable ? Status::kUnavailable : Status::kOk;
+}
+
+void GuestMemory::PublishTable(std::uint32_t slot) {
+    device_->CopyDescriptorsSimple(kDescriptorCount, VisibleCpu(slot * kDescriptorCount), page_table_srv_,
+                                   D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    versions_.Publish(slot);
+}
+
+Status GuestMemory::EnsureRange(std::uint64_t va, std::uint64_t bytes) {
+    std::vector<GuestRun> runs;
+    if (bytes > SIZE_MAX || !SlabRuns(table_, va, static_cast<std::size_t>(bytes), &runs)) return Status::kInvalidArgument;
+    for (const auto& run : runs) {
+        const auto status = EnsureSlab(run.slab);
+        if (status != Status::kOk) return status;
+    }
+    return Status::kOk;
+}
+
+Status GuestMemory::DiscardSlab(std::uint32_t slab) {
+    if (!Ready() || slab == kGuestGuardSlab || slab >= kGuestSlabCount) return Status::kInvalidArgument;
+    auto it = slabs_.find(slab);
+    if (it == slabs_.end()) return Status::kOk;
+    // Discard is an explicit contents-destruction operation, not a pager. Flush
+    // copy lists and shader recorders before severing the old resource identity.
+    if (flush_recorders_) flush_recorders_();
+    if (Flush() != Status::kOk || versions_.HasRecorded()) return Status::kUnavailable;
+    std::uint32_t slot;
+    if (const auto status = PrepareTable(&slot); status != Status::kOk) return status;
+    device_->CopyDescriptorsSimple(1, SlabUav(slab), SlabUav(0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    PublishTable(slot);
+    retired_slabs_.Retire(owner_->SubmittedValue(), RetiredSlab{std::move(it->second), slab_budget_.Extract(slab_footprints_[slab])});
+    slabs_.erase(it);
+    slab_footprints_[slab] = 0;
+    slabs_resident_ = static_cast<std::uint32_t>(slabs_.size() + 1);
+    OnFrame(owner_->CompletedValue());
+    return Status::kOk;
+}
 
 D3D12_GPU_DESCRIPTOR_HANDLE GuestMemory::VisibleHandle(std::uint32_t index) const {
     D3D12_GPU_DESCRIPTOR_HANDLE handle = owner_->CbvSrvUavHeap()->GetGPUDescriptorHandleForHeapStart();
@@ -531,14 +607,23 @@ D3D12_GPU_DESCRIPTOR_HANDLE GuestMemory::VisibleHandle(std::uint32_t index) cons
 
 Status GuestMemory::EnsureSlab(std::uint32_t slab) {
     if (!Ready() || slab >= kGuestSlabCount) return Status::kInvalidArgument;
+    if (owner_->DeviceLost()) return Status::kDeviceLost;
     if (slab == kGuestGuardSlab || slabs_.count(slab) != 0) return Status::kOk;  // the guard buffer is slab 0's
     // Note: Xbox Series S umd12ddi_arden.dll hits a driver DebugBreak (0x80000003)
     // inside UpdateTileMappings on D3D12_RESOURCE_DIMENSION_BUFFER reserved
     // resources, so slabs must use standard committed DEFAULT buffers.
+    std::uint32_t slot;
+    if (const auto status = PrepareTable(&slot); status != Status::kOk) return status;
     ComPtr<ID3D12Resource> buffer;
     const D3D12_RESOURCE_DESC desc = RawBuffer(kGuestSlabBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (const Status status = CreateAccountedBuffer(device_, desc, D3D12_HEAP_TYPE_DEFAULT,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, slab_budget_, buffer); status != Status::kOk) return status;
+    const auto info = device_->GetResourceAllocationInfo(0, 1, &desc);
+    if (!CommitGuestSlab(slab, info.SizeInBytes, slab_budget_, [&](std::uint64_t bytes) {
+        if (bytes != desc.Width) return false;
+        D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        return SUCCEEDED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(buffer.GetAddressOf())));
+    })) return Status::kOutOfMemory;
+    slab_footprints_[slab] = info.SizeInBytes;
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
     uav.Format = DXGI_FORMAT_R32_TYPELESS;
     uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -547,7 +632,7 @@ Status GuestMemory::EnsureSlab(std::uint32_t slab) {
     device_->CreateUnorderedAccessView(buffer.Get(), nullptr, &uav, SlabUav(slab));
     // Publish it: a slot the shader-visible table still pointed at the guard
     // buffer would read zeros where the guest wrote its data.
-    device_->CopyDescriptorsSimple(1, VisibleCpu(1 + slab), SlabUav(slab), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    PublishTable(slot);
     slabs_.emplace(slab, std::move(buffer));
     slabs_resident_ = static_cast<std::uint32_t>(slabs_.size() + 1);
     return Status::kOk;
@@ -562,6 +647,9 @@ std::string GuestMemory::Describe() const {
 }
 
 void GuestMemory::OnFrame(std::uint64_t completed) {
+    if (!owner_ || owner_->DeviceLost() || completed == kFenceDeviceRemoved) return;
+    owner_->CollectGuestRegions();
+    retired_slabs_.Collect(completed, owner_->DeviceLost());
     if (pending_allocators_.empty()) return;
     std::size_t write = 0;
     for (std::size_t read = 0; read < pending_allocators_.size(); ++read) {
@@ -655,7 +743,7 @@ Status GuestMemory::BeginBatch() {
     }
     active_allocator_ = std::move(allocator);
     slab_batch_state_.fill(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    slab_batch_dirty_mask_ = 0;
+    slab_batch_dirty_mask_.reset();
     batch_open_ = true;
     batch_ops_ = 0;
     return Status::kOk;
@@ -671,9 +759,9 @@ void GuestMemory::TransitionSlab(std::uint32_t slab, D3D12_RESOURCE_STATES targe
     active_list_->ResourceBarrier(1, &b);
     slab_batch_state_[slab] = target_state;
     if (target_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-        slab_batch_dirty_mask_ &= ~(1u << slab);
+        slab_batch_dirty_mask_.reset(slab);
     } else {
-        slab_batch_dirty_mask_ |= (1u << slab);
+        slab_batch_dirty_mask_.set(slab);
     }
 }
 
@@ -681,9 +769,8 @@ Status GuestMemory::Flush() {
     if (!batch_open_) return Status::kOk;
     D3D12_RESOURCE_BARRIER barriers[kGuestSlabCount];
     UINT barrier_count = 0;
-    std::uint32_t mask = slab_batch_dirty_mask_;
-    for (std::uint32_t slab = 0; mask != 0 && slab < kGuestSlabCount; ++slab, mask >>= 1u) {
-        if ((mask & 1u) == 0u) continue;
+    for (std::uint32_t slab = 0; slab < kGuestSlabCount; ++slab) {
+        if (!slab_batch_dirty_mask_.test(slab)) continue;
         ID3D12Resource* res = SlabBuffer(slab);
         if (res != nullptr && slab_batch_state_[slab] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
             barriers[barrier_count++] =
@@ -691,7 +778,7 @@ Status GuestMemory::Flush() {
         }
         slab_batch_state_[slab] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     }
-    slab_batch_dirty_mask_ = 0;
+    slab_batch_dirty_mask_.reset();
     if (barrier_count > 0) {
         active_list_->ResourceBarrier(barrier_count, barriers);
     }
@@ -907,7 +994,7 @@ Status GuestMemory::CopyGuest(const GuestPageTable& table, std::uint64_t dst_va,
                 };
                 active_list_->ResourceBarrier(2, mid);
                 slab_batch_state_[sr.slab] = D3D12_RESOURCE_STATE_COPY_DEST;
-                slab_batch_dirty_mask_ |= (1u << sr.slab);
+                slab_batch_dirty_mask_.set(sr.slab);
                 active_list_->CopyBufferRegion(slab_res, dr.offset + d_off + c_done, copy_scratch_.Get(), 0, sub);
                 const D3D12_RESOURCE_BARRIER restore =
                     Transition(copy_scratch_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);

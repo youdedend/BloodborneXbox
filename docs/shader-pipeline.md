@@ -81,3 +81,22 @@ proof of smooth frame pacing under streaming pressure.
   gameplay frame-time traces remain required. Unsupported shaders, rendering
   errors or device removals must be diagnosed by program hash and exact upstream
   source; neither compilation nor a signed blob proves visual parity.
+
+## Compact-buffer ABI revision (2026-12-06)
+
+The console printer preserves the upstream translation/lift's buffer, stride,
+format and EXEC decisions. It lowers bound space1 buffer accesses through a
+16-byte SRV header (two-dword guest base and dword bound), then the existing
+SM 6.4 space3 walk into 249 UAV slots (one guard and 248 possible 32 MiB data
+resources). This applies to loads, stores and atomic adds, in both lifted and
+reference modules; it does not enable 64-bit shader integers or direct heap
+indexing. Null/OOB header accesses read zero and drop stores/atomics. Vulkan
+printer output is unchanged. No contiguous space1 view is required for a V#
+spanning compact resources. Runtime index/indirect staging uses slab run lists.
+
+`kConsoleHlslEmitter` and `kConsoleRootSignature` changed together, so old
+256 MiB caches/path tables cannot be reused with this ABI. Signed CI now adds
+bound-buffer compute and pixel containers to the original four self-tests.
+The portable printer regression covers load/store/atomic lowering and the
+`tools/test_compact_memory.sh --sanitize` subset runs the same printer under
+ASan/UBSan. Signed compilation is still build evidence, not Xbox visual parity.

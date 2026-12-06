@@ -36,6 +36,9 @@ jobs:
           path: ~/.cache/ccache
           key: ccache-host-${{ runner.os }}-${{ github.sha }}
 
+      - name: compact memory ASan and UBSan regressions
+        run: ./tools/test_compact_memory.sh --sanitize
+
       # The prebaked cache is worth an hour of a machine's time only if the blobs
       # in it are signed, and signing is a property of one build of the compiler:
       # libdxil.so must sit beside libdxcompiler.so, or DXC returns DXBC

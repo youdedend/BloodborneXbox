@@ -523,3 +523,44 @@ TEST(ConsoleDialectEmitsWaveGetLaneIndexForBuiltIn41) {
 
 
 
+
+TEST(ConsoleDialectVirtualBufferLoadStoreAtomicUseCompactPageTable) {
+    // Real storage-buffer SPIR-V, not a string-only shader mock. The Vulkan
+    // dialect stays direct; the console reads a bounded virtual-pointer header.
+    std::vector<std::uint32_t> m = {0x07230203u, 0x00010600u, 0u, 64u, 0u};
+    auto op = [&](std::uint32_t code, std::initializer_list<std::uint32_t> args) {
+        m.push_back((static_cast<std::uint32_t>(args.size() + 1) << 16) | code);
+        m.insert(m.end(), args);
+    };
+    op(17, {1}); op(14, {0, 1});
+    op(15, {5, 20, 0x6e69616du, 0u, 10}); // compute
+    op(16, {20, 17, 1, 1, 1});
+    op(71, {10, 34, 1}); op(71, {10, 33, 112});
+    op(71, {5, 2}); op(71, {4, 6, 4}); op(72, {5, 0, 35, 0});
+    op(19, {1}); op(33, {2, 1}); op(21, {3, 32, 0});
+    op(29, {4, 3}); op(30, {5, 4});
+    op(32, {6, 12, 5}); op(32, {7, 12, 3});
+    op(43, {3, 8, 0}); op(43, {3, 9, 1});
+    op(59, {6, 10, 12});
+    op(54, {1, 20, 0, 2}); op(248, {21});
+    op(65, {7, 22, 10, 8, 9});
+    op(61, {3, 23, 22});
+    op(62, {22, 23});
+    op(234, {3, 24, 22, 9, 8, 9}); // atomic add, device scope, no semantics
+    op(253, {}); op(56, {});
+    gcn::HlslOptions options; options.dxil_sm64 = true;
+    const auto result = gcn::emit_hlsl(m, options);
+    CHECK(result.ok());
+    CHECK(result.source.find("g_guest_slabs[249]") != std::string::npos);
+    CHECK(result.source.find("cb_buffer_load(") != std::string::npos);
+    CHECK(result.source.find("cb_buffer_store(") != std::string::npos);
+    CHECK(result.source.find("cb_buffer_atomic_add(") != std::string::npos);
+    CHECK(result.source.find("header.Load(8)") != std::string::npos); // null/OOB checks
+    CHECK(result.source.find("register(t112, space1)") != std::string::npos);
+    CHECK(result.source.find("register(u112, space1)") == std::string::npos);
+    CHECK(result.source.find("uint64_t") == std::string::npos);
+    const auto vulkan = gcn::emit_hlsl(m, {});
+    CHECK(vulkan.ok());
+    CHECK(vulkan.source.find("RWByteAddressBuffer") != std::string::npos);
+    CHECK(vulkan.source.find("cb_buffer_load") == std::string::npos);
+}

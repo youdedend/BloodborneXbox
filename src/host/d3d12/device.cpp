@@ -25,6 +25,7 @@
 
 namespace bbx::d3d12 {
 namespace {
+std::atomic<bool> g_guest_retirement_quarantined{false};
 
 // The port's shader-model constants and the SDK's enumerators are the same
 // units (6.4 is 0x64, i.e. one hundred), and this is where that is proved rather
@@ -88,7 +89,11 @@ Device::~Device() { Destroy(); }
 
 Status Device::Create(const DeviceDesc& desc) {
     Destroy();
-    budget_ = Budget(desc.limit_bytes);
+    if (g_guest_retirement_quarantined.load(std::memory_order_acquire)) {
+        Log("guest memory: restart required after unconfirmed GPU retirement; refusing another device");
+        return Status::kDeviceLost;
+    }
+    budget_ = std::make_shared<Budget>(desc.limit_bytes);
 
     const Status adapter = PickAdapter(desc.enable_debug_layer);
     if (adapter != Status::kOk) { return adapter; }
@@ -137,7 +142,7 @@ Status Device::Create(const DeviceDesc& desc) {
     status = CreateDescriptorHeaps();
     if (status != Status::kOk) { return status; }
 
-    Log("device ready: %s, %s", uma_ ? "UMA" : "discrete", budget_.Describe().c_str());
+    Log("device ready: %s, %s", uma_ ? "UMA" : "discrete", budget_->Describe().c_str());
     return Status::kOk;
 }
 
@@ -349,7 +354,7 @@ Status Device::CreateDescriptorHeaps() {
         static_cast<std::uint64_t>(kSamplerDescriptors) * sampler_stride_ +
         static_cast<std::uint64_t>(kRtvDescriptors) * rtv_stride_ +
         static_cast<std::uint64_t>(kDsvDescriptors) * dsv_stride_;
-    const AllocationResult result = budget_.Allocate(Owner::kHeaps, bytes);
+    const AllocationResult result = budget_->Allocate(Owner::kHeaps, bytes);
     if (!result.ok) {
         // Descriptor memory is already committed by the device; failing here would
         // leak it. Report it and let the first real allocation decide.
@@ -358,6 +363,23 @@ Status Device::CreateDescriptorHeaps() {
             result.reason.c_str());
     }
     return Status::kOk;
+}
+
+void Device::RetireGuestRegion(std::uint32_t base, std::uint32_t count, std::uint64_t fence, std::shared_ptr<void> payload) {
+    retired_regions_.Retire(fence, {base, count, budget_, std::move(payload)});
+    CollectGuestRegions();
+}
+void Device::CollectGuestRegions() {
+    if (DeviceLost() || !fence_) return;
+    const auto completed = fence_->GetCompletedValue();
+    if (completed == kFenceDeviceRemoved) return;
+    retired_regions_.Collect(completed, DeviceLost());
+}
+bool Device::GuestRegionAvailable(std::uint32_t base, std::uint32_t count) {
+    CollectGuestRegions();
+    return !DeviceLost() && !retired_regions_.Any([&](const auto& r) {
+        return DescriptorRegionsOverlap(base, count, r.base, r.count);
+    });
 }
 
 void Device::Destroy() {
@@ -378,6 +400,24 @@ void Device::Destroy() {
     // Everything the GPU was given must be finished before the device goes away,
     // or the next device is created on a driver that is still tearing down.
     (void)WaitIdle();
+    CollectGuestRegions();
+    if (!retired_regions_.empty()) {
+        // Fail-closed terminal quarantine, NOT fence completion. A removed/hung
+        // device may never signal again. Keep the resources, descriptor heap and
+        // accounting alive for process lifetime rather than return them to a pool.
+        // This deliberately has no reuse path; normal completed teardown is empty.
+        struct Quarantine {
+            FenceRetirement<RetiredRegion> regions;
+            ComPtr<ID3D12DescriptorHeap> heap;
+            ComPtr<ID3D12CommandQueue> queue;
+            ComPtr<ID3D12Fence> fence;
+        };
+        static auto* quarantines = new std::vector<std::unique_ptr<Quarantine>>;
+        quarantines->push_back(std::unique_ptr<Quarantine>(new Quarantine{
+            std::move(retired_regions_), cbv_srv_uav_heap_, graphics_, fence_}));
+        g_guest_retirement_quarantined.store(true, std::memory_order_release);
+        Log("guest memory: unconfirmed GPU retirement quarantined until process exit");
+    }
     for (auto& frame : frames_) { frame.Reset(); }
     sampler_heap_.Reset();
     rtv_heap_.Reset();
@@ -516,6 +556,6 @@ void Device::NoteDeviceLost(HRESULT hr) {
         static_cast<unsigned long>(hr), static_cast<unsigned long>(reason));
 }
 
-std::string Device::DescribeMemory() const { return budget_.Describe(); }
+std::string Device::DescribeMemory() const { return budget_->Describe(); }
 
 }  // namespace bbx::d3d12

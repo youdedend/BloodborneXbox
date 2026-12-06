@@ -7,6 +7,7 @@
 // "no, and here is what to degrade". Nothing in the backend allocates outside
 // an owner, which is what makes the budget line in loader.log.txt add up.
 #pragma once
+#include <utility>
 
 #include <cstdint>
 #include <string>
@@ -136,12 +137,25 @@ public:
     ~BudgetAccount() { Reset(); }
     BudgetAccount(const BudgetAccount&) = delete;
     BudgetAccount& operator=(const BudgetAccount&) = delete;
+    BudgetAccount(BudgetAccount&& other) noexcept { *this = std::move(other); }
+    BudgetAccount& operator=(BudgetAccount&& other) noexcept {
+        if (this != &other) {
+            Reset(); budget_ = other.budget_; owner_ = other.owner_; bytes_ = other.bytes_;
+            other.budget_ = nullptr; other.bytes_ = 0;
+        }
+        return *this;
+    }
 
     // Rebinding is only valid after the previous resources have been released.
     void Bind(Budget& budget, Owner owner) { Reset(); budget_ = &budget; owner_ = owner; }
     [[nodiscard]] bool Acquire(std::uint64_t bytes);
     void Release(std::uint64_t bytes);
     void Reset();
+    BudgetAccount Extract(std::uint64_t bytes) {
+        BudgetAccount out;
+        if (bytes <= bytes_) { out.budget_ = budget_; out.owner_ = owner_; out.bytes_ = bytes; bytes_ -= bytes; }
+        return out;
+    }
     [[nodiscard]] std::uint64_t bytes() const { return bytes_; }
 
 private:

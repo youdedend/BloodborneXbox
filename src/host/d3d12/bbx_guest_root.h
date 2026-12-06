@@ -17,7 +17,7 @@
 //     the Vulkan *binding number*, which is why the ranges below start at 0 and
 //     are as wide as a guest shader can reach rather than as wide as one shader
 //     uses: two programs' t3 are different resources in the same register;
-//   * the guest memory's two tables - `t0, space3` and `u0..u31, space3` - from
+//   * the guest memory's two tables - `t0, space3` and `u0..u248, space3` - from
 //     the console's guest-memory lowering (bbx_guest_mem.h, ARCHITECTURE §3.3).
 //
 // ---------------------------------------------------------------------------
@@ -78,10 +78,14 @@ enum class GuestStage : std::uint8_t { kCompute = 0, kGraphics };
 // StageParams: one constant buffer, `b0` in the console's descriptor set.
 inline constexpr std::uint32_t kGuestParamsSpace = 1;
 inline constexpr std::uint32_t kGuestParamsRegister = 0;
-// gcn/translate.h StageParams: 448 bytes of members (through cb_w3), padded to
-// the 512 a constant buffer rounds to. The shader reads it as `params`, so the
-// root CBV's size has to be at least this or DXC's layout and the root's differ.
-inline constexpr std::uint32_t kStageParamsBytes = 512;
+// StageParams occupies bytes [0,512). Bytes [512,768) hold sixteen aligned
+// virtual-buffer headers (uint2 base, uint dwords, uint pad). The root CBV reads
+// the unchanged first 512 bytes; space1 SRVs read these fenced pointer headers.
+inline constexpr std::uint32_t kGuestBufferHeaderOffset = 512;
+inline constexpr std::uint32_t kGuestBufferHeaderBytes = 16;
+inline constexpr std::uint32_t kGuestBufferHeaders = 16;
+inline constexpr std::uint32_t kStageParamsBytes = kGuestBufferHeaderOffset + kGuestBufferHeaders * kGuestBufferHeaderBytes;
+static_assert(kStageParamsBytes % 256 == 0);
 
 // The stage's own resources, in the same space: the bounds a guest shader's
 // register numbers are held to. A shader that names t64 stops the bake by name
@@ -120,7 +124,7 @@ enum class GuestRootParamKind : std::uint8_t {
     kParamsCbv = 0,   // the root CBV: StageParams at b0, space1
     kStageResources,  // space 1: b1..b63, t0..t63, u0..u63 (rule 2)
     kStageSamplers,   // space 1: s0..s63, alone (rule 1)
-    kGuestMemory,     // space 3: the page table and the 32 slabs
+    kGuestMemory,     // space 3: the page table and the 249 slabs
 };
 
 struct GuestRootParam {
@@ -137,9 +141,9 @@ struct GuestRootParam {
 // heap; the same numbers are relative offsets into the CPU-visible heap the views
 // are made in, so a copy moves a slot to the slot of the same name.
 struct GuestHeapLayout {
-    // space 3: the page table followed by the 32 slabs (bbx_guest_mem.h).
+    // space 3: the page table followed by the 249 slabs (bbx_guest_mem.h).
     static constexpr std::uint32_t kSpace3Base = 0;
-    static constexpr std::uint32_t kSpace3Count = 1 + kGuestSlabCount;  // 33
+    static constexpr std::uint32_t kSpace3Count = (1 + kGuestSlabCount) * GuestTableVersions::kCount;  // 8 immutable table versions
     // space 1: one region per stage, because two stages' t0 are two resources
     // (rule 3). Inside a region the three classes are contiguous and in the
     // order the table's ranges are written: CBV, then SRV, then UAV.

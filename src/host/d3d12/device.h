@@ -16,6 +16,8 @@
 //    last submitted label. A driver reset during a shader compile is exactly the
 //    case Lesson #6 exists for.
 #pragma once
+#include <memory>
+#include "src/host/d3d12/bbx_retirement.h"
 
 #include <array>
 #include <atomic>
@@ -87,11 +89,12 @@ public:
         return fence == 0 || WaitFor(fence, timeout_ms);
     }
     void NextFrame() { frame_ = (frame_ + 1) % kFrameCount; }
-    [[nodiscard]] Budget& Memory() { return budget_; }
-    [[nodiscard]] const Budget& Memory() const { return budget_; }
+    [[nodiscard]] Budget& Memory() { return *budget_; }
+    [[nodiscard]] const Budget& Memory() const { return *budget_; }
     [[nodiscard]] bool IsUma() const { return uma_; }
     [[nodiscard]] bool TearingSupported() const { return tearing_supported_; }
-    [[nodiscard]] bool DeviceLost() const { return device_lost_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool DeviceLost() const { return device_lost_.load(std::memory_order_acquire) ||
+        (fence_ && fence_->GetCompletedValue() == kFenceDeviceRemoved); }
     // GetDeviceRemovedReason() as captured when the loss was noticed: the
     // crash report carries it, because "device lost 0x887A0006" and "removed
     // reason 0x887A0005" (an actual GPU hang) mean different bugs.
@@ -123,6 +126,9 @@ public:
     bool WaitIdle();
 
     void NoteDeviceLost(HRESULT hr);
+    void RetireGuestRegion(std::uint32_t base, std::uint32_t count, std::uint64_t fence, std::shared_ptr<void> payload);
+    bool GuestRegionAvailable(std::uint32_t base, std::uint32_t count);
+    void CollectGuestRegions();
 
     // The memory the port has actually committed, across owners, in MiB. Fed to
     // the labels' per-frame row so a 60 FPS drop has a number next to it.
@@ -148,7 +154,13 @@ private:
     bool uma_ = false;
     bool tearing_supported_ = false;
     std::atomic<bool> device_lost_{false};
-    Budget budget_;
+    std::shared_ptr<Budget> budget_ = std::make_shared<Budget>();
+    struct RetiredRegion {
+        std::uint32_t base, count;
+        std::shared_ptr<Budget> budget;
+        std::shared_ptr<void> payload;
+    };
+    FenceRetirement<RetiredRegion> retired_regions_;
     std::array<ComPtr<ID3D12CommandAllocator>, kFrameCount> frames_{};
     std::array<std::uint64_t, kFrameCount> frame_fences_{};
     std::uint32_t frame_ = 0;

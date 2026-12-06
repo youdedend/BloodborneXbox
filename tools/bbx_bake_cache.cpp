@@ -1136,6 +1136,14 @@ int SelfTest(const Options& options) {
          {0xa1u, 0xc0u, 0u, {8, 8, 1}, 0x43533032u},
          Stage::kCompute},
     };
+    // Bound V# accesses use virtual-pointer SRVs and space3 for their data.
+    // Exercise the exact printer path on the signed compiler in every CI run.
+    cases.push_back({"cs_bound", 4,
+        {0xc2020100u, 0xbf8c0000u, 0x7e000204u, 0xe0700004u, 0x80000000u, 0xbf810000u},
+        {0xa1u, 0xc8u, 0u, {8, 8, 1}, 0x43534231u}, Stage::kCompute});
+    cases.push_back({"ps_bound", 2,
+        {0xc2020100u, 0xbf8c0000u, 0x7e000204u, 0xf800080fu, 0x00000000u, 0xbf810000u},
+        {0u, 0xc8u, 3u, {}, 0x50534231u}, Stage::kPixel});
     std::printf("bbx_bake_cache: self-test, %zu console container(s)\n", cases.size());
     Compiler compiler;
     bool have_compiler = false;
@@ -1178,6 +1186,13 @@ int SelfTest(const Options& options) {
         Compiled built = Build(analysed.program, have_compiler ? &compiler : nullptr);
         if (!built.hlsl_ok) {
             std::fprintf(stderr, "  FAIL %-8s %s\n", c.name, built.reason.c_str());
+            ++failures;
+            continue;
+        }
+        if (std::string(c.name).find("_bound") != std::string::npos &&
+            (built.bindings.empty() || built.source.find("cb_buffer_load(") == std::string::npos ||
+             built.source.find("g_guest_slabs[249]") == std::string::npos)) {
+            std::fprintf(stderr, "  FAIL %-8s compact virtual-buffer path was not exercised\n", c.name);
             ++failures;
             continue;
         }

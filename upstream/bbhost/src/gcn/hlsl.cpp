@@ -708,6 +708,7 @@ private:
     // Whether the module calls the console's guest-memory functions: the prelude
     // (and its two space-3 bindings) is printed only for a stage that does.
     bool console_memory = false;
+    std::set<std::string> virtual_buffers;
     std::set<std::uint32_t> compare_samplers, plain_samplers;  // samplers used for depth-compare / other samples
     std::set<std::uint32_t> written_buffers;
     std::map<std::uint32_t, std::string> buffer_names;  // storage buffer variable -> name
@@ -936,7 +937,15 @@ private:
                     if (!b.name.empty() && b.name == given && !b.elements.empty()) buffer_members[n] = &b.elements;
                 }
             }
-            resource_decls.push_back(binding_attr() + (written_buffers.count(v) ? "RWByteAddressBuffer " : "ByteAddressBuffer ") + n + ";");
+            if (dxil) {
+                // A space1 buffer carries an eight-byte virtual base, not a
+                // single-resource view. Its data may span compact space3 slabs.
+                virtual_buffers.insert(n);
+                console_memory = true;
+                resource_decls.push_back(binding_attr() + "ByteAddressBuffer " + n + ";");
+            } else {
+                resource_decls.push_back(binding_attr() + (written_buffers.count(v) ? "RWByteAddressBuffer " : "ByteAddressBuffer ") + n + ";");
+            }
             return;
         }
         case spv::ScUniformConstant: {
@@ -1491,7 +1500,9 @@ private:
         }
         if (h->second.kind == Handle::Kind::BufferWord) {
             for (const std::uint32_t u : h->second.uses) use(u);
-            const std::string e = h->second.lvalue + ".Load(4u * " + as(h->second.index, 'u') + ")";
+            const auto& name = h->second.lvalue;
+            const std::string offset = "4u * " + as(h->second.index, 'u');
+            const std::string e = virtual_buffers.count(name) ? "cb_buffer_load(" + name + ", " + offset + ")" : name + ".Load(" + offset + ")";
             const char k = kind_of(in.type);
             if (lanes_of(in.type) != 1) fail("a buffer load of a vector");
             return define(in, k == 'u' ? e : k == 'i' ? "asint(" + e + ")" : k == 'f' ? "asfloat(" + e + ")" : (fail("a buffer load of this type"), ""),
@@ -1551,7 +1562,10 @@ private:
         if (hull_early_cp_read.count(p)) fail("a control point output written at an index other than the invocation's");
         for (const std::uint32_t u : h->second.uses) use(u);
         if (h->second.kind == Handle::Kind::BufferWord) {
-            line(h->second.lvalue + ".Store(4u * " + as(h->second.index, 'u') + ", " + as(v, 'u') + ");");
+            if (virtual_buffers.count(h->second.lvalue))
+                line("cb_buffer_store(" + h->second.lvalue + ", 4u * " + as(h->second.index, 'u') + ", " + as(v, 'u') + ");");
+            else
+                line(h->second.lvalue + ".Store(4u * " + as(h->second.index, 'u') + ", " + as(v, 'u') + ");");
             return;
         }
         line(h->second.lvalue + " = " + ref(v) + ";");
@@ -1687,7 +1701,10 @@ private:
             hv202x = true;
             line("InterlockedAdd(vk::BufferPointer<" + type_name(in.type) + ", 4>(" + h->second.address + ").Get(), " + as(v, k) + ", " + orig + ");");
         } else if (h->second.kind == Handle::Kind::BufferWord) {
-            line(h->second.lvalue + ".InterlockedAdd(4u * " + as(h->second.index, 'u') + ", " + as(v, 'u') + ", " + orig + ");");
+            if (virtual_buffers.count(h->second.lvalue))
+                line(orig + " = cb_buffer_atomic_add(" + h->second.lvalue + ", 4u * " + as(h->second.index, 'u') + ", " + as(v, 'u') + ");");
+            else
+                line(h->second.lvalue + ".InterlockedAdd(4u * " + as(h->second.index, 'u') + ", " + as(v, 'u') + ", " + orig + ");");
         } else {
             fail("an atomic on a variable");
         }
@@ -2574,8 +2591,8 @@ private:
             "static const uint kL1Entries = 4096u;    // one dword per 4 GiB region of the VA\n"
             "static const uint kL2Entries = 65536u;   // one 8-byte entry per 64 KiB page\n"
             "ByteAddressBuffer g_page_table : register(t0, space3);\n"
-            "// 32 slabs of 256 MiB: the 8 GiB a guest sees, each buffer under 4 GiB.\n"
-            "RWByteAddressBuffer g_guest_slabs[32] : register(u0, space3);\n"
+            "// 248 data slabs of 32 MiB plus the guard: 7.75 GiB, each offset under 4 GiB.\n"
+            "RWByteAddressBuffer g_guest_slabs[249] : register(u0, space3);\n"
             "\n"
             "// xlate(va) -> (slab, byte offset of the page inside it), the reference's walk:\n"
             "// l1[min(va_hi, kL1Entries - 1)] is the L2 table's dword base; l2[(va_lo >> 16)]\n"
@@ -2743,6 +2760,20 @@ private:
         for (const std::string& d : resource_decls) s += d + "\n";
         if (!resource_decls.empty()) s += "\n";
         if (dxil && console_memory) s += console_memory_prelude();
+        if (!virtual_buffers.empty()) {
+            s += "uint2 cb_buffer_address(ByteAddressBuffer header, uint offset) {\n"
+                 "    uint2 base = header.Load2(0);\n"
+                 "    uint lo = base.x + offset;\n"
+                 "    return uint2(lo, base.y + (lo < base.x ? 1u : 0u));\n}\n\n"
+                 "uint cb_buffer_load(ByteAddressBuffer header, uint offset) {\n"
+                 "    if ((offset >> 2u) >= header.Load(8)) return 0u;\n"
+                 "    return guest_load(cb_buffer_address(header, offset));\n}\n"
+                 "void cb_buffer_store(ByteAddressBuffer header, uint offset, uint value) {\n"
+                 "    if ((offset >> 2u) < header.Load(8)) guest_store(cb_buffer_address(header, offset), value);\n}\n"
+                 "uint cb_buffer_atomic_add(ByteAddressBuffer header, uint offset, uint value) {\n"
+                 "    if ((offset >> 2u) >= header.Load(8)) return 0u;\n"
+                 "    return guest_atomic_add(cb_buffer_address(header, offset), value);\n}\n\n";
+        }
         for (const std::string& d : spec_decls) s += d + "\n";
         if (!spec_decls.empty()) s += "\n";
 

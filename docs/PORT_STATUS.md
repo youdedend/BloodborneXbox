@@ -6,6 +6,33 @@ console versus only on the build machine.
 
 Last updated with the Xbox hardware rules folded in (`docs/ARCHITECTURE_XBOX_D3D12.md`).
 
+## 2026-12-06 compact backing and retirement follow-up
+
+**Priorities 1–2 still require physical console acceptance; Priority 3 is deferred.**
+The earlier audit below is historical. Its remaining 256 MiB slab replacement
+is now implemented: 32 MiB committed DEFAULT resources, 248 data slots plus a
+64 KiB guard, unchanged 7.75 GiB mapping coverage and shared aliases. Sparse
+4 GiB allocation-request tests demonstrate 512 MiB versus 4,096 MiB for sixteen
+scattered old-slab touches, without increasing the guest or process budget.
+
+Space1 buffer pointer headers preserve cross-slab V# loads/stores/atomics;
+index/indirect staging uses run lists too. No 16 MiB SRV data snapshot ring is
+allocated. Eight copy-on-write space3 descriptor tables pin both recorded lists
+and actual submission fences. Page-table/slab/descriptor/staging lifetimes and
+budget charges survive in a device-owned retirement queue until confirmed
+completion. Discard is explicit contents discard, not lossless eviction.
+A failed wait/device-removal sentinel never frees or recycles those objects;
+unconfirmed terminal teardown is quarantined, not reported as completion.
+See `memory-budget.md` §10 for the precise scope and failure policy.
+
+Local verification: **390 host cases, zero failures**, **81 ASan/UBSan cases,
+zero failures** (leak detection enabled), **20 Windows syntax units** and the
+four console API-guard self-tests pass. The local real GCN/bake self-test passes
+all six containers through HLSL generation; signed DXC and the real Windows
+SDK/UWP/package/import gates are delegated to branch CI and recorded below.
+No physical Xbox results are claimed: process AppMemoryUsage, Yharnam streaming,
+GPU timing/visual parity and device-loss behavior still need Series S/X captures.
+
 ## 2026-12-06 stability audit
 
 **Priorities 1 and 2 are not complete. Priority 3 remains deferred.** Historical
@@ -74,10 +101,9 @@ trace or capture was supplied for this revision. Compilation cannot establish
 boot completion, Yharnam playability, GX/YEBIS parity, audio stability, or safe
 operation under the 5,120 MiB hardware ceiling on either console.
 
-Open Priority 1 work includes the **compact, fence-safe replacement for full
-256 MiB guest GPU slabs** and whole-process memory telemetry/acceptance. This
-slice fixes accounting and input-validation defects; it does not claim those
-slabs have been compacted, paged or safely evicted. Required hardware evidence:
+At the end of that earlier slice the compact replacement was still open; the
+follow-up above supersedes that status. Whole-process memory telemetry and
+physical hardware acceptance remain open. Required hardware evidence:
 Series S and Series X cold boot and Central Yharnam/travel logs, AppMemoryUsage
 and limit, slab/budget counters, frame times, and any `ui_phase`/`gpu_mutex`
 watchdog or device-removal report (symbolicated against the matching build).

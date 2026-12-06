@@ -32,23 +32,23 @@ buffer twin is additional memory, not a free view of the CPU guest arena.
 `bbx_guest_mem.{h,cpp}` implements the space-3 memory walk:
 
 * L1: 4,096 region entries; L2: one `(slab, offset)` pair per 64 KiB page.
-* Slab 0 is a separate 64 KiB guard. Data slabs 1–31 have a logical size of
-  256 MiB. Uncreated descriptors initially name the guard.
+* Slab 0 is a separate 64 KiB guard. Data slabs 1–248 each commit 32 MiB on demand. Uncreated descriptors initially name the guard.
 * The CPU page-table builder rejects wrapped ranges, addresses beyond table
   coverage, overflowing physical offsets and invalid linear page indices before
   changing the table. Guest windows remain below 1 TiB; the table's larger
   representable range does not change the UWP VM contract.
-* A touched data slab currently uses a **256 MiB committed buffer**. This is
-  bounded by `Budget`, but it is **not** a compact or reclaimable slab pool.
-  Reducing this granularity remains Priority 1 work.
+* A touched data slab uses a **32 MiB committed buffer**, with unchanged 7.75 GiB
+  maximum mapping coverage. The production allocation seam has deterministic
+  sparse-touch, driver-OOM and budget-refusal tests. It is not a live-data pager.
 * `CreateAccountedBuffer` charges D3D12's `GetResourceAllocationInfo` footprint
   before resource creation and rolls it back on failure. Data slabs retain the
   existing `kGuest` owner; page table, guard, upload/readback and copy scratch
   use `kHeaps`. These are allocator counters, not measured AppMemoryUsage.
-* `BudgetAccount` tracks this instance's charges independently of other users
-  of the same owner. Teardown releases resources after the existing queue-drain
-  attempt and then returns their charges. A timeout/device-loss path is not
-  evidence of successful GPU retirement.
+* `BudgetAccount` tracks this instance's charges independently of other users.
+  `FenceRetirement` retains resources and charges through actual completion.
+  Eight immutable descriptor-table versions protect recorded and submitted lists;
+  their publication and teardown contracts are detailed in `memory-budget.md` §10.
+  Device removal/failed waits cannot reclaim resources or descriptor regions.
 
 **Forbidden:** reserved buffers and buffer tile mapping. Xbox's
 `umd12ddi_arden` asserts in that path; the dormant tile allocator and its queue
@@ -62,6 +62,10 @@ pools must preserve contents, bounds and fence/descriptor lifetimes; replacing a
 * Guest root signatures use version 1.0 with explicit register spaces and descriptor
   tables (`bbx_guest_root.*`, `pipeline.cpp`). Stage params are a root CBV at
   `b0, space1`; stage resources are in space 1; the memory table is in space 3.
+  A params-ring slot is 768 bytes: unchanged 512-byte StageParams plus sixteen
+  16-byte virtual-buffer headers. Buffer SRVs carry these headers, while all
+  actual buffer loads/stores/atomics use the shared compact space3 mapping.
+  The unused 16 MiB buffer snapshot allocation is no longer created.
 * Vertex and pixel bindings have separate visibility/tables. Samplers have their own
   heap and tables. `ResourceDescriptorHeap` and directly-indexed root flags are not
   console paths.
