@@ -1231,6 +1231,7 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     };
     std::vector<WorkerActivity> activity(workers);
     std::atomic<std::size_t> next_work{0};
+    std::uint32_t checkpoint_signed_count = resumed_count;
     std::uint32_t newly_signed_since_checkpoint = 0;
     std::uint32_t newly_processed_since_checkpoint = 0;
     std::vector<bbx::d3d12::WorkerInflightSlot> worker_slots(std::max<std::uint32_t>(1u, workers));
@@ -1255,10 +1256,12 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
                        entries.size(), completed_total, unique_programs.size(),
                        static_cast<double>(cp_bytes.size()) / 1048576.0);
             snap.pause_checkpoint_saved = progress.CancelRequested();
+            checkpoint_signed_count = signed_count;
             newly_signed_since_checkpoint = 0;
             newly_processed_since_checkpoint = 0;
             return true;
         }
+        snap.pause_checkpoint_saved = false;
         LogMessage(Level::kWarn, "shader_baker: checkpoint write failed; keeping previous checkpoint");
         return false;
     };
@@ -1481,19 +1484,21 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     (void)bbx::hostfs::Unlink(inflight_path);
 
     if (progress.CancelRequested()) {
+        bool saved = true;
         if (!entries.empty()) {
             std::lock_guard<std::mutex> lock(merge_mu);
-            save_checkpoint_locked();
+            saved = save_checkpoint_locked();
         }
         compiler.Unload();
         result.cancelled = true;
-        result.entries_written = signed_count;
+        result.entries_written = checkpoint_signed_count;
         result.resumed_count = resumed_count;
         result.refused_count = compile_refused;
         result.quarantined_count = quarantined_count;
         result.elapsed_seconds = elapsed_sec();
-        result.summary = "shader_baker: cancelled (" + std::to_string(signed_count) +
-                         " shaders saved in checkpoint for resume)";
+        result.summary = "shader_baker: cancelled (" + std::to_string(checkpoint_signed_count) +
+                         " shaders in checkpoint for resume)";
+        if (!saved) result.summary += "; latest checkpoint WRITE FAILED";
         LogMessage(Level::kInfo, "%s", result.summary.c_str());
         return result;
     }
