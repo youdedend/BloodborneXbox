@@ -1298,6 +1298,10 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
             {
                 std::lock_guard<std::mutex> lock(merge_mu);
                 if (worker_id < worker_slots.size()) {
+                    // Reset age under the same lock that publishes the new
+                    // active key; never attribute the previous shader's age
+                    // to this one in the coordinator's watchdog.
+                    activity[worker_id] = WorkerActivity{};
                     bbx::d3d12::WorkerInflightSlot& ws = worker_slots[worker_id];
                     ws.waiting_for_dxc = false;
                     ws.active = true;
@@ -1325,10 +1329,6 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
                 }
             }
 
-            {
-                std::lock_guard<std::mutex> lock(merge_mu);
-                activity[worker_id] = WorkerActivity{};
-            }
             const auto t_shader_start = std::chrono::steady_clock::now();
             const auto report_stage = [&](const char* name, std::size_t hlsl_bytes) {
                 std::lock_guard<std::mutex> lock(merge_mu);
