@@ -189,7 +189,7 @@ GuestPlan PlanGuestMemory(std::uint64_t ram_bytes, std::uint64_t alias_bytes) {
     ram_bytes = std::min(ram_bytes, kGuestRamBytes);
     if (ram_bytes == 0) return refuse("no RAM");
     if (ram_bytes > kGuestAddressableBytes) {
-        return refuse("5 GiB of RAM does not fit 31 slabs of 256 MiB");
+        return refuse("5 GiB of RAM does not fit the compact data slab table");
     }
     for (std::uint64_t at = 0; at < ram_bytes; at += kL1RegionBytes) {
         const std::uint64_t bytes = std::min(ram_bytes - at, kL1RegionBytes);
@@ -425,6 +425,12 @@ D3D12_CPU_DESCRIPTOR_HANDLE GuestMemory::SlabUav(std::uint32_t slab) const {
 Status GuestMemory::Create(Device& device, Budget& budget, const GuestPlan& plan, std::uint32_t visible_base) {
     Destroy();
     if (!device.Get()) return Status::kUnavailable;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+    if (FAILED(device.Get()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) ||
+        options.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) {
+        Log("guest memory: compact slab table requires resource binding tier 3");
+        return Status::kUnavailable;
+    }
     if (!plan.ok()) return Status::kInvalidArgument;
     if (!device.GuestRegionAvailable(visible_base, kVisibleDescriptorCount)) return Status::kUnavailable;
     owner_ = &device;
@@ -489,10 +495,8 @@ Status GuestMemory::Create(Device& device, Budget& budget, const GuestPlan& plan
         uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
         device_->CreateUnorderedAccessView(guard_.Get(), nullptr, &uav, SlabUav(slab));
     }
-    // One copy publishes all 33: the page table's SRV and the guard UAV every
-    // slab starts as. A slab that turns resident later copies its own slot
-    // again (EnsureSlab), so the shader-visible table always names the buffer
-    // the table's entry implies.
+    // Publish the initial 250-descriptor version. Subsequent slab changes
+    // copy the full CPU table into a writable version, never an in-flight one.
     device_->CopyDescriptorsSimple(GuestMemory::kDescriptorCount, VisibleCpu(0), page_table_srv_,
                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 

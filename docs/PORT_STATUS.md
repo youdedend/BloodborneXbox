@@ -29,7 +29,19 @@ Local verification: **390 host cases, zero failures**, **81 ASan/UBSan cases,
 zero failures** (leak detection enabled), **20 Windows syntax units** and the
 four console API-guard self-tests pass. The local real GCN/bake self-test passes
 all six containers through HLSL generation; signed DXC and the real Windows
-SDK/UWP/package/import gates are delegated to branch CI and recorded below.
+SDK/UWP/package/import gates are delegated to branch CI.
+[CI 47621067582](https://github.com/youdedend/BloodborneXbox/actions/runs/47621067582)
+on `7c84e89` passed **both jobs**, including the new sanitizer step and six
+signed shader containers. In particular, `cs_bound` produced 4,208 bytes of
+signed DXIL (digest `0c5009e5a644fca018bbb95db33b1df5`) and `ps_bound` 4,412
+bytes (digest `54b6f9df41dd3909bb829a791deabe34`). The UWP executable,
+package/import gate, guest-link/map evidence and symbol artifacts passed.
+The final follow-up retains every device descriptor heap during terminal
+quarantine and refuses guest-memory initialization below binding tier 3.
+The package artifact also includes `bbxbox.msix`, a hash-checked copy of the
+same signed UWP container as the existing `bbxbox.appx`; existing install
+instructions and certificate/dependency artifacts are unchanged. Final HEAD
+must additionally pass the same CI gates after this evidence update.
 No physical Xbox results are claimed: process AppMemoryUsage, Yharnam streaming,
 GPU timing/visual parity and device-loss behavior still need Series S/X captures.
 

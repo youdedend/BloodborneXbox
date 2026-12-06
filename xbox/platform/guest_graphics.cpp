@@ -899,7 +899,7 @@ struct GuestGraphics::Impl {
 
     // Ring-buffered VS (stage 0) and PS (stage 1) space-1 resource binding:
     // reuses the active slice when `(stage_key, user_data, srv_ring_gen)` match;
-    // otherwise allocates a fresh 191-slot slice and retires the previous one
+    // otherwise allocates a fresh 319-slot slice and retires the previous one
     // with the batch fence, eliminating every per-draw GPU WaitFor stall.
     std::uint32_t BindStageResources(std::uint32_t stage_idx, std::uint64_t stage_key,
                                      const std::uint32_t user_data[16], std::uint64_t metadata_offset) {

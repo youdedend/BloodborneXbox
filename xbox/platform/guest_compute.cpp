@@ -270,9 +270,9 @@ struct GuestCompute::Impl {
     std::uint32_t sampler_base = 0;
     std::uint32_t cbv_stride = 0, sampler_stride = 0;
 
-    // Non-shader-visible CPU heap pre-populated with 191 null space-1
+    // Non-shader-visible CPU heap pre-populated with 319 null space-1
     // descriptors so freshly allocated ring slices initialize in a single
-    // CopyDescriptorsSimple call without 191 per-slot Create*View calls.
+    // CopyDescriptorsSimple call without 319 per-slot Create*View calls.
     ComPtr<ID3D12DescriptorHeap> null_template_heap;
     D3D12_CPU_DESCRIPTOR_HANDLE null_template_cpu{};
 
@@ -742,7 +742,7 @@ struct GuestCompute::Impl {
 
     // Ring-buffered space-1 resource binding: reuses the active slice when
     // `(key, user_data)` and `srv_ring_gen` match; otherwise allocates a fresh
-    // 191-slot slice from `descriptor_ring` and retires the previous slice with
+    // 319-slot slice from `descriptor_ring` and retires the previous slice with
     // the batch fence, eliminating every GPU idle stall on shader/resource change.
     std::uint32_t BindResources(std::uint64_t key, const GpuDispatch& d, std::uint64_t metadata_offset) {
         const std::uint32_t static_null_offset = arena_base + GuestHeapLayout::StageRegion(2);
@@ -1146,7 +1146,7 @@ d3d12::Status GuestCompute::Create(d3d12::Device& device, d3d12::PipelineSet& pi
         return d3d12::Status::kUnavailable;
     }
 
-    // Create a 191-slot non-shader-visible CPU heap pre-populated with null
+    // Create a 319-slot non-shader-visible CPU heap pre-populated with null
     // space-1 descriptors so both GuestCompute and GuestGraphics initialize each
     // ring slice in a single CopyDescriptorsSimple call.
     D3D12_DESCRIPTOR_HEAP_DESC tmpl_desc{};

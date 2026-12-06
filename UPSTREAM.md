@@ -49,3 +49,15 @@ Local changes are marked `BBX_UWP`. Today that is `src/core/memory.h` and `src/c
 only: on the console the guest arena comes from `xbox/platform/guest_memory_bbhost.h`
 (`VirtualAlloc2FromApp` below 1 TiB, strict W^X). `tools/fetch_upstream.sh` re-copies the pin,
 refuses to overwrite edits outside those two files, and `--diff` lists the markers.
+
+## Compact D3D12 memory ABI follow-up (2026-12-06)
+
+The pin is unchanged. The console-only branch of vendored `src/gcn/hlsl.cpp`
+now emits 249 compact slab slots and virtual-buffer pointer-header helpers;
+the Vulkan printer and GCN translation/lift semantics are unchanged. Source
+review covered the actual buffer load/store/atomic emitter and pinned
+`src/host/gpu.cpp:854–865` before implementation. D3D12 copies the upstream
+fence/deferred-publication lifetime ordering, not Vulkan host-import APIs.
+Backend/root-signature cache identities changed with this ABI. Host and signed
+CI tests exercise the forked printer; do not overwrite this local patch when
+refreshing the upstream tree.

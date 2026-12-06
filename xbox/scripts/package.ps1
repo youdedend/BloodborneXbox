@@ -184,6 +184,16 @@ if ($LASTEXITCODE -ne 0) {
     Write-Warning ("signtool verify /pa: " + (($verifyOut | Out-String).Trim()))
 }
 
+# AppX and MSIX share the UWP package container/signature format here. Keep the
+# existing Dev Portal .appx name and also publish the requested .msix extension.
+# Copy only after signing: both artifacts must have exactly the same digest.
+$msix = Join-Path $out "bbxbox.msix"
+Copy-Item $appx $msix -Force
+if ((Get-FileHash $appx -Algorithm SHA256).Hash -ne (Get-FileHash $msix -Algorithm SHA256).Hash) {
+    throw "signed AppX/MSIX package digest mismatch"
+}
+Write-Host "package: bbxbox.msix is the same signed UWP container as bbxbox.appx"
+
 # The sizes, as a notice: the report a reviewer reads says what the package
 # costs, and the guest runtime's link is most of it. An annotation because a
 # run's log is not always reachable afterwards.

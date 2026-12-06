@@ -273,6 +273,7 @@ jobs:
           name: bbxbox-appx
           path: |
             build/appx/*.appx
+            build/appx/*.msix
             build/appx/*.cer
             build/appx/Dependencies/*.appx
           if-no-files-found: error

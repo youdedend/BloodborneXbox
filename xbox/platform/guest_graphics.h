@@ -49,7 +49,7 @@ public:
         std::uint64_t targets_created = 0;  // native 2D RTV/DSV textures allocated
         std::uint64_t record_failed = 0;    // command list allocation/close failure
         std::uint64_t bindings_written = 0; // space-1 u#/t# slots written across VS + PS
-        std::uint64_t bindings_srv = 0;     // read-only t# slots bound via SRV snapshot ring
+        std::uint64_t bindings_srv = 0;     // virtual-buffer pointer header SRVs (reads and writes)
         std::uint64_t bindings_refused = 0; // space-1 plans refused (slot stays null)
         std::uint64_t bindings_null = 0;    // space-1 plans with null V#
         std::uint64_t target_clears = 0;    // ClearRenderTargetView / ClearDepthStencilView executed

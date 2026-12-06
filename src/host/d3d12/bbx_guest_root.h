@@ -27,13 +27,13 @@
 //
 //  1. **A descriptor table is all samplers or no samplers.**
 //     D3D12SerializeRootSignature rejects a table that mixes a SAMPLER range
-//     with CBV/SRV/UAV ranges, so `s0..s63` has a table of its own in every
+//     with CBV/SRV/UAV ranges, so `s0..s79` has a table of its own in every
 //     signature. Sampler descriptors are not in the CBV/SRV/UAV heap at all:
 //     they have their own heap, and finding them in the same table is a
 //     validation error at PSO creation rather than at draw.
 //
 //  2. **CBV, SRV and UAV may share a table; they may not share a register
-//     file.** `b1..b63`, `t0..t63` and `u0..u63` are three ranges because a
+//     file.** `b1..b63`, `t0..t127` and `u0..u127` are three ranges because a
 //     guest shader's flat Vulkan binding numbers collide across classes - its
 //     binding 3 may be a constant buffer in one program and a sampled image in
 //     the next - and a signature that carried only one class would refuse the
@@ -88,7 +88,7 @@ inline constexpr std::uint32_t kStageParamsBytes = kGuestBufferHeaderOffset + kG
 static_assert(kStageParamsBytes % 256 == 0);
 
 // The stage's own resources, in the same space: the bounds a guest shader's
-// register numbers are held to. A shader that names t64 stops the bake by name
+// register numbers are held to. A shader that names t128 stops the bake by name
 // (it would read a descriptor the table does not carry), which is the right
 // failure: a bigger table would be a guess about Bloodborne's largest PS.
 inline constexpr std::uint32_t kGuestCbvCount = 63;      // b1..b63 (b0 is the root CBV)
@@ -122,8 +122,8 @@ struct GuestRange {
 
 enum class GuestRootParamKind : std::uint8_t {
     kParamsCbv = 0,   // the root CBV: StageParams at b0, space1
-    kStageResources,  // space 1: b1..b63, t0..t63, u0..u63 (rule 2)
-    kStageSamplers,   // space 1: s0..s63, alone (rule 1)
+    kStageResources,  // space 1: b1..b63, t0..t127, u0..u127 (rule 2)
+    kStageSamplers,   // space 1: s0..s79, alone (rule 1)
     kGuestMemory,     // space 3: the page table and the 249 slabs
 };
 
@@ -149,9 +149,9 @@ struct GuestHeapLayout {
     // order the table's ranges are written: CBV, then SRV, then UAV.
     static constexpr std::uint32_t kCbvOffset = 0;
     static constexpr std::uint32_t kSrvOffset = kCbvOffset + kGuestCbvCount;   // 63
-    static constexpr std::uint32_t kUavOffset = kSrvOffset + kGuestSrvCount;   // 127
-    static constexpr std::uint32_t kSpace1Count = kUavOffset + kGuestUavCount; // 191
-    // The sampler heap's region: s0..s63, one region per stage for the same
+    static constexpr std::uint32_t kUavOffset = kSrvOffset + kGuestSrvCount;   // 191
+    static constexpr std::uint32_t kSpace1Count = kUavOffset + kGuestUavCount; // 319
+    // The sampler heap's region: s0..s79, one region per stage for the same
     // reason, and it is a heap of its own (rule 1).
     static constexpr std::uint32_t kSamplerCount = kGuestSamplerCount;
     // How many CBV/SRV/UAV descriptors a guest arena that serves every stage

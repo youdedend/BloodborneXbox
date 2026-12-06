@@ -250,7 +250,7 @@ public:
     // created here and never rewritten, because the plan's windows are fixed
     // for a boot (a mapping that changes is a new plan).
     // `budget` is the device's own (Device::Memory()): a slab asks it first.
-    // `visible_base` is where this object's kDescriptorCount descriptors sit in
+    // `visible_base` is where this object's kVisibleDescriptorCount descriptors sit in
     // the device's shader-visible CBV/SRV/UAV heap; the caller reserves them
     // (GuestHeapLayout::kSpace3Count, the arena's first region).
     Status Create(Device& device, Budget& budget, const GuestPlan& plan, std::uint32_t visible_base = 0);

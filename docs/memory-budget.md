@@ -184,7 +184,7 @@ console with no debugger has no second chance to find out which invariant broke.
 ## 10. Compact guest GPU backing (2026-12-06)
 
 `bbx_guest_mem.{h,cpp}` now commits **32 MiB DEFAULT UAV buffers on demand**,
-not 256 MiB resources with smaller accounting. The fixed table contains 248
+not 256 MiB resources with smaller accounting. The fixed table (resource-binding tier 3, checked at initialization) contains 248
 possible data buffers and a separate 64 KiB guard. Data coverage remains
 7.75 GiB: 5 GiB direct memory, its first 4 GiB aliased at `0xff00000000`, and
 2.75 GiB of low-address mappings. Mapping coverage is not resident memory.
@@ -227,7 +227,7 @@ the device-owned retirement queue. Overlapping descriptor regions cannot be
 recreated before collection. Failed boot-upload waits retain their local upload
 and command objects too. No wait failure or `UINT64_MAX` removal sentinel is
 accepted as completion. If the device cannot ever confirm terminal retirement,
-the resources, visible heap and budget lifetime are quarantined until process
+the resources, all device descriptor heaps and budget lifetime are quarantined until process
 exit, and creation of another device is refused until process restart. Compute
 and graphics teardown similarly retain their complete executor state (including
 pointer-header upload bytes and stage descriptor dependencies) on failed waits.

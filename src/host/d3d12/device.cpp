@@ -408,13 +408,14 @@ void Device::Destroy() {
         // This deliberately has no reuse path; normal completed teardown is empty.
         struct Quarantine {
             FenceRetirement<RetiredRegion> regions;
-            ComPtr<ID3D12DescriptorHeap> heap;
+            ComPtr<ID3D12DescriptorHeap> heap, samplers, rtvs, dsvs;
             ComPtr<ID3D12CommandQueue> queue;
             ComPtr<ID3D12Fence> fence;
+            ComPtr<ID3D12Device> device;
         };
         static auto* quarantines = new std::vector<std::unique_ptr<Quarantine>>;
         quarantines->push_back(std::unique_ptr<Quarantine>(new Quarantine{
-            std::move(retired_regions_), cbv_srv_uav_heap_, graphics_, fence_}));
+            std::move(retired_regions_), cbv_srv_uav_heap_, sampler_heap_, rtv_heap_, dsv_heap_, graphics_, fence_, device_}));
         g_guest_retirement_quarantined.store(true, std::memory_order_release);
         Log("guest memory: unconfirmed GPU retirement quarantined until process exit");
     }

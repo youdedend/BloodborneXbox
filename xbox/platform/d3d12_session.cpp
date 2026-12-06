@@ -110,8 +110,8 @@ struct D3d12Session::Impl {
     d3d12::GuestMemory guest_memory;
     d3d12::GuestGpuBinding guest_binding;
     std::string guest_memory_line;
-    // The guest arena's descriptors, reserved once at Create: space 3's 33 and
-    // three stage regions of 191 (bbx_guest_root.h's GuestHeapLayout), followed
+    // The guest arena's descriptors, reserved once at Create: eight space-3 versions and
+    // three stage regions of 319 (bbx_guest_root.h's GuestHeapLayout), followed
     // by the dynamic ring-buffered CBV/SRV/UAV descriptor pool.
     std::unique_ptr<d3d12::DescriptorRing> guest_arena;
     std::unique_ptr<d3d12::DescriptorRing> guest_sampler_arena;
@@ -479,7 +479,7 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
 
     impl.ready = true;
     // The guest's memory: the console's own windows (5 GiB of RAM and the GPU's
-    // 4 GiB alias over it) in 256 MiB slabs, and the two tables the shaders walk
+    // 4 GiB alias over it) in on-demand 32 MiB slabs, and the two tables the shaders walk
     // (bbx_guest_mem.h). A plan that does not fit is a boot report line, not a
     // failed device: the rest of the port still runs.
     impl.guest_plan = d3d12::PlanConsoleGuestMemory();

@@ -139,7 +139,7 @@ and every load, store and atomic to a call into a prelude that `gcn/hlsl.cpp` pr
 |---|---|
 | `t0, space3` — `ByteAddressBuffer g_page_table` | L1: one dword per 4 GiB region, `4096` entries, `min(va_hi, 4095) * 4 -> l2_base` |
 | | L2: one 8-byte entry per 64 KiB page, `65536` per table, `(l2_base + ((va_lo >> 16) & 0xffff)) * 8 -> uint2(slab, byte offset of the page)` |
-| `u0..u31, space3` — `RWByteAddressBuffer g_guest_slabs[32]` | 32 slabs of 256 MiB (8 GiB), each under 4 GiB, indexed with `NonUniformResourceIndex(slab)` |
+| `u0..u248, space3` — `RWByteAddressBuffer g_guest_slabs[249]` | 248 on-demand 32 MiB data buffers (7.75 GiB coverage) and a 64 KiB guard, binding tier 3, indexed with `NonUniformResourceIndex(slab)` |
 
 A shader's address is the page's slab and offset plus `va_lo & 0xffff`, and the access is `.Load`,
 `.Store`, `InterlockedAdd`, `InterlockedAnd` or `InterlockedOr` on that slab. The constants live in
@@ -147,11 +147,22 @@ A shader's address is the page's slab and offset plus `va_lo & 0xffff`, and the 
 `kGuestSlabCount`, `kGuestSlabBytes`, `kPageL1Entries`, `kPageL2Entries`) so the launcher and the bake
 cannot disagree about them.
 
+The 2026-12-06 compact ABI preserves the same guest windows and aliases. Bound
+space1 buffer resources now carry 16-byte pointer/bound headers in operation-local,
+fence-protected upload slots; console loads/stores/atomic adds use those pointers
+to reach the shared space3 data, including cross-slab V# ranges. The unchanged
+512-byte StageParams prefix plus sixteen headers makes a 768-byte ring slot.
+Eight copy-on-write space3 versions protect recorded and submitted lists. The
+boot page table is immutable; table, descriptor and slab teardown is deferred
+until the referencing queue fence actually completes. Failed waits/removal are
+not completion; terminal unconfirmed lifetimes prohibit device recreation until
+process restart. See `memory-budget.md` §10 for the complete lifetime contract.
+
 ### 3.4 The root signature those shaders need, and the four rules it obeys
 
 `src/host/d3d12/bbx_guest_root.*` describes it as data and `pipeline.cpp` turns that into D3D12:
 `b0, space1` is the `StageParams` root CBV, `space1` carries the stage's own Vulkan bindings flattened
-into registers (`b1..b63` constant buffers, `t0..t63` SRVs, `u0..u63` UAVs, `s0..s63` samplers), and
+into registers (`b1..b63` constant buffers, `t0..t127` SRVs, `u0..u127` UAVs, `s0..s79` samplers), and
 `space3` carries the guest memory above. Four facts about D3D12 decide its shape:
 
 1. **A descriptor table is all samplers or no samplers.** `D3D12SerializeRootSignature` rejects a table
@@ -169,7 +180,7 @@ into registers (`b1..b63` constant buffers, `t0..t63` SRVs, `u0..u63` UAVs, `s0.
 4. **One shader-visible CBV/SRV/UAV heap, and no copying from it.** `SetDescriptorHeaps` takes one such
    heap per command list, and `CopyDescriptorsSimple` refuses a `SHADER_VISIBLE` *source*. The guest
    arena is therefore an index space (`GuestHeapLayout`): views are made once in a `FLAG_NONE` heap
-   (`bbx_guest_mem.cpp`), copied into the device's single shader-visible heap at fixed offsets - space 3
+   (`bbx_guest_mem.cpp`), copied into the device's single shader-visible heap at fixed offsets - eight space-3 versions
    first, then one region per stage - and the dispatcher's tables are GPU handles into that region.
 
 No static samplers and no `ID3D12PipelineLibrary`, for the reasons in `bbx_cache.h`
