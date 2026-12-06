@@ -339,7 +339,7 @@ struct D3d12Session::Impl {
     // on instead of leaving the watchdog's five-second window as the only clue.
     std::uint64_t diag_prev_draws = 0;
     std::uint64_t diag_prev_dispatches = 0;
-    void LogFrameDiag(std::uint64_t end_frame_ms, bool present_skipped) {
+    void LogFrameDiag(std::uint64_t end_frame_ms, d3d12::PresentOutcome outcome) {
         d3d12::GpuFrameDiag diag{};
         diag.frame = replay.Stats().frames;
         const d3d12::GpuHealthSample health = device.LastHealth();
@@ -369,12 +369,13 @@ struct D3d12Session::Impl {
         diag.outstanding = static_cast<std::uint32_t>(
             health.outstanding > 0xffffffffull ? 0xffffffffull : health.outstanding);
         diag.removed_reason = static_cast<long>(device.RemovedReason());
-        diag.present_skipped = present_skipped;
+        diag.present = outcome;
         diag_prev_draws = diag.draws;
         diag_prev_dispatches = diag.dispatches;
         if (!d3d12::GpuFrameDiagWanted(diag)) { return; }
         const bool healthy = (diag.health == d3d12::GpuHealth::kOk || diag.health == d3d12::GpuHealth::kIdle) &&
-                             diag.removed_reason == 0 && diag.end_frame_ms < 250 && !diag.present_skipped;
+                             diag.removed_reason == 0 && diag.end_frame_ms < 250 &&
+                             diag.present != d3d12::PresentOutcome::kRefusedHung;
         // Flushed *before* the next frame: a hang takes the log with it otherwise.
         // Mirrored and flushed: a hang takes an unflushed line with it, and this
         // is the line that says which flip began the hang.
@@ -893,7 +894,16 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         }
         impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
     }
-    impl.LogFrameDiag(end_frame_ms, !impl.replay.LastFramePresented());
+    // Three outcomes, not two: "the swapchain took it", "the swapchain still
+    // owned every buffer" (pacing, normal at more than the refresh rate) and "the
+    // gate refused because the watch latched a hang". Only the last one may be
+    // written into a log as a hang.
+    const d3d12::PresentOutcome outcome =
+        !impl.replay.LastFramePresented()
+            ? (impl.replay.LastFramePaced() ? d3d12::PresentOutcome::kPaced
+                                           : d3d12::PresentOutcome::kRefusedHung)
+            : d3d12::PresentOutcome::kPresented;
+    impl.LogFrameDiag(end_frame_ms, outcome);
     impl.present_phase.store("idle", std::memory_order_relaxed);
     return presented;
 }

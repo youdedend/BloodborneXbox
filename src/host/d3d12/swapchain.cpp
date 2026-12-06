@@ -30,6 +30,8 @@ Status Swapchain::Create(Device& device, IUnknown* core_window, const platform::
     non_blocking_ok_ = true;
     presents_ = 0;
     skipped_ = 0;
+    last_present_paced_ = false;
+    paced_logged_ = 0;
     if (core_window == nullptr) {
         bbx::platform::LogMirroredMessage(
             bbx::platform::Level::kError,
@@ -279,6 +281,7 @@ Status Swapchain::Present(bool vsync) {
     const UINT sync_interval = vsync ? 1u : 0u;
     UINT flags = (!vsync && tearing_allowed_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     if (non_blocking_ok_ && gate.do_not_wait) { flags |= DXGI_PRESENT_DO_NOT_WAIT; }
+    last_present_paced_ = false;
     const bool is_first = !first_present_done_;
     if (is_first) {
         bbx::platform::LogMirroredMessage(
@@ -289,10 +292,13 @@ Status Swapchain::Present(bool vsync) {
     HRESULT hr = swapchain_->Present(sync_interval, flags);
     if (is_first) {
         first_present_done_ = true;
+        // WAS_STILL_DRAWING on the very first Present is normal pacing, not a
+        // failure: the first-present line must not call it one.
+        const bool paced = hr == kDxgiWasStillDrawing;
         bbx::platform::LogMirroredMessage(
-            hr == S_OK ? bbx::platform::Level::kInfo : bbx::platform::Level::kError,
-            "d3d12: first Present exit (hr=0x%08lX)",
-            static_cast<unsigned long>(hr));
+            SUCCEEDED(hr) || paced ? bbx::platform::Level::kInfo : bbx::platform::Level::kError,
+            "d3d12: first Present exit (hr=0x%08lX%s)",
+            static_cast<unsigned long>(hr), paced ? ", paced: buffers still drawing" : "");
     }
     // The swapchain refused the non-blocking flag outright: remember it, say so
     // once, and present again without it (this one call may block, and nothing
@@ -306,16 +312,21 @@ Status Swapchain::Present(bool vsync) {
         hr = swapchain_->Present(sync_interval, flags);
     }
     if (hr == kDxgiWasStillDrawing) {
-        // Not a failure: every back buffer is still the compositor's, so this
-        // flip is skipped and the next one replaces it. The queue is watched by
-        // the device's own fence, not by this count.
+        // Not a failure and not a fault: every back buffer is still the
+        // compositor's, which is what a loop faster than the refresh gets from a
+        // sync_interval=1 flip-model swapchain. The previous picture stays and the
+        // next frame replaces it. The queue's health is the fence's business
+        // (bbx_gpu_watch.h), so this path says *nothing* per skip: a 60 Hz panel
+        // with a 120 Hz loop produces this result thousands of times a minute, and
+        // calling that "gpu hung" filled a 3 MB log with 12,000 false alarms.
+        // One line when the phase changes, then silence.
         ++skipped_;
-        if (skipped_ <= 3 || (skipped_ % 600) == 0) {
-            bbx::platform::LogMirroredMessage(
-                bbx::platform::Level::kWarn,
-                "d3d12: present skipped (%llu so far, sync_interval=%u): the compositor still holds every "
-                "buffer",
-                static_cast<unsigned long long>(skipped_), sync_interval);
+        last_present_paced_ = true;
+        if (paced_logged_ == 0) {
+            paced_logged_ = 1;
+            Log("present paced (sync_interval=%u): the swapchain still owns every buffer; flips are "
+                "skipped and counted, not errors",
+                sync_interval);
         }
         return Status::kOk;
     }
@@ -346,6 +357,7 @@ void Swapchain::Destroy() {
     first_present_done_ = false;
     gate_logged_ = false;
     last_gate_why_ = "ok";
+    last_present_paced_ = false;
 }
 
 }  // namespace bbx::d3d12

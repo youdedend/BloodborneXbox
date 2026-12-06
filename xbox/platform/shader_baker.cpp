@@ -671,29 +671,57 @@ std::string FormatStampHex(const bbx::d3d12::StampDigest& digest) {
 
 bool ValidateCacheDir(const std::string& dir, std::string* report,
                       std::size_t* out_stages = nullptr,
-                      std::string* out_stamp = nullptr) {
-    if (dir.empty()) return false;
+                      std::string* out_stamp = nullptr,
+                      std::string* why = nullptr) {
+    // Every refusal names itself. "no valid shader cache found" is what made a
+    // USB import report nothing useful about a folder that was one `data\`
+    // level too deep, and the user had no way to tell which of the three files
+    // was missing.
+    auto refuse = [&](const char* reason) {
+        if (why != nullptr) *why = reason;
+        return false;
+    };
+    if (dir.empty()) return refuse("empty directory name");
+    if (!bbx::hostfs::Exists(dir)) return refuse("folder does not exist");
     const std::string cache_path = bbx::hostfs::JoinPath(dir, "bbx_shaders.cache");
-    if (!bbx::hostfs::Exists(cache_path)) return false;
+    if (!bbx::hostfs::Exists(cache_path)) return refuse("no bbx_shaders.cache");
 
     std::string stamp_path = cache_path + ".stamp.txt";
     if (!bbx::hostfs::Exists(stamp_path)) {
         stamp_path = bbx::hostfs::JoinPath(dir, "bbx_shaders.stamp");
-        if (!bbx::hostfs::Exists(stamp_path)) return false;
+        if (!bbx::hostfs::Exists(stamp_path)) {
+            return refuse("no stamp beside the cache (bbx_shaders.cache.stamp.txt)");
+        }
     }
     const std::string paths_path = bbx::hostfs::JoinPath(dir, "bbx_shaders.paths");
-    if (!bbx::hostfs::Exists(paths_path)) return false;
+    if (!bbx::hostfs::Exists(paths_path)) return refuse("no bbx_shaders.paths");
 
     std::vector<std::uint8_t> cache_bytes;
-    if (!bbx::hostfs::ReadFileAll(cache_path, &cache_bytes) || cache_bytes.empty()) return false;
+    if (!bbx::hostfs::ReadFileAll(cache_path, &cache_bytes) || cache_bytes.empty()) {
+        return refuse("bbx_shaders.cache is empty or unreadable");
+    }
     const std::string stamp_text = ReadTextFile(stamp_path);
     const std::string paths_text = ReadTextFile(paths_path);
-    if (stamp_text.empty() || paths_text.empty()) return false;
+    if (stamp_text.empty()) return refuse("the stamp file is empty");
+    if (paths_text.empty()) return refuse("bbx_shaders.paths is empty");
 
     ShaderCache cache;
-    if (cache.Load(cache_bytes, stamp_text) != CacheStatus::kOk) return false;
+    if (const CacheStatus status = cache.Load(cache_bytes, stamp_text); status != CacheStatus::kOk) {
+        if (why != nullptr) {
+            *why = std::string("cache rejected: ") + CacheStatusName(status) + " (" + cache.detail() +
+                   ")";
+        }
+        return false;
+    }
     PathTable table;
-    if (table.Load(paths_text, cache.stamp_digest()) != PathTableStatus::kOk) return false;
+    if (const PathTableStatus status = table.Load(paths_text, cache.stamp_digest());
+        status != PathTableStatus::kOk) {
+        if (why != nullptr) {
+            *why = std::string("binding table rejected: ") + PathTableStatusName(status) + " (" +
+                   table.detail() + ")";
+        }
+        return false;
+    }
     if (report != nullptr) {
         *report = cache.Report() + "; " + table.Report();
     }
@@ -1741,25 +1769,113 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     return result;
 }
 
+namespace {
+
+// One probed folder: where it was, what the validator said, and how much the
+// cache in it holds when it said yes.
+struct CacheProbe {
+    std::string dir;
+    bool valid = false;
+    std::size_t stages = 0;
+    std::string why;
+};
+
+std::string JoinComponents(const std::string& root, const std::vector<std::string>& parts) {
+    std::string out = root;
+    for (const std::string& part : parts) out = bbx::hostfs::JoinPath(out, part);
+    return out;
+}
+
+// Every folder under `root` a baked triple may be in, in probe order: the fixed
+// layouts bbx::d3d12::CacheImportSubdirs names, then one level under each
+// parent (`bbxbox\cache\<serial>`, `cache\<serial>`), so a serial-named
+// subfolder from an older build is found without the user renaming anything.
+std::vector<std::string> CacheImportCandidates(const std::string& root) {
+    std::vector<std::string> candidates;
+    auto push_unique = [&candidates](const std::string& dir) {
+        for (const std::string& known : candidates) {
+            if (known == dir) return;
+        }
+        candidates.push_back(dir);
+    };
+    for (const std::vector<std::string>& parts : bbx::d3d12::CacheImportSubdirs()) {
+        push_unique(JoinComponents(root, parts));
+    }
+    for (const std::vector<std::string>& parent : bbx::d3d12::CacheImportParentDirs()) {
+        const std::string parent_dir = JoinComponents(root, parent);
+        std::vector<bbx::hostfs::DirEntry> children;
+        if (!bbx::hostfs::ListDir(parent_dir, &children)) continue;
+        for (const bbx::hostfs::DirEntry& child : children) {
+            if (child.is_dir) push_unique(bbx::hostfs::JoinPath(parent_dir, child.name));
+        }
+    }
+    return candidates;
+}
+
+}  // namespace
+
 bool SyncShaderCacheFiles(const std::string& src_dir, const std::string& dst_dir,
                           std::string* detail) {
     if (src_dir.empty() || dst_dir.empty()) {
         if (detail) *detail = "missing source or destination directory";
         return false;
     }
+    // A backup arrives in whatever shape the person who made it chose: the
+    // launcher's own export puts the triple in the root, a manual copy of
+    // `LocalState\data` puts it one level down, and an older build wrote
+    // `bbxbox\cache\<serial>`. Probe them all, say which one won and why each
+    // other one lost - the previous code looked at `src_dir` alone and reported
+    // "no valid shader cache found", which is true and useless.
+    std::vector<CacheProbe> probes;
     std::string report;
-    if (!ValidateCacheDir(src_dir, &report)) {
-        if (detail) *detail = "no valid shader cache found in " + src_dir;
+    std::size_t stages = 0;
+    for (const std::string& candidate : CacheImportCandidates(src_dir)) {
+        CacheProbe probe;
+        probe.dir = candidate;
+        probe.valid = ValidateCacheDir(candidate, &report, &stages, nullptr, &probe.why);
+        probe.stages = stages;
+        if (probe.valid) { probe.why = "ok"; }
+        probes.push_back(probe);
+        // Every folder is named, valid or not: the log has to say what was
+        // looked at, or the next "no valid shader cache found" is just as opaque
+        // as this one was.
+        if (probes.back().valid) {
+            LogMessage(Level::kInfo, "usb: shader cache candidate %s: %s (%zu stage(s))",
+                       candidate.c_str(), probes.back().why.c_str(), probes.back().stages);
+        } else {
+            LogMessage(Level::kInfo, "usb: shader cache candidate %s: skipped (%s)",
+                       candidate.c_str(), probes.back().why.c_str());
+        }
+    }
+    // The largest cache wins when more than one folder validates: a partially
+    // written `data` copy must not shadow a complete backup one level over.
+    const CacheProbe* best_probe = nullptr;
+    for (const CacheProbe& probe : probes) {
+        if (!probe.valid) continue;
+        if (best_probe == nullptr || probe.stages > best_probe->stages) best_probe = &probe;
+    }
+    if (best_probe == nullptr) {
+        std::string tried;
+        for (const CacheProbe& probe : probes) {
+            if (!tried.empty()) tried += "; ";
+            tried += probe.dir + " (" + probe.why + ")";
+        }
+        if (detail) *detail = "no valid shader cache under " + src_dir + ": " + tried;
         return false;
     }
+    if (best_probe->dir != src_dir) {
+        LogMessage(Level::kInfo, "usb: importing the shader cache from %s (%zu stage(s))",
+                   best_probe->dir.c_str(), best_probe->stages);
+    }
+    const std::string& from = best_probe->dir;
     (void)bbx::hostfs::MkDir(dst_dir, true);
 
-    const std::string src_cache = bbx::hostfs::JoinPath(src_dir, "bbx_shaders.cache");
+    const std::string src_cache = bbx::hostfs::JoinPath(from, "bbx_shaders.cache");
     std::string src_stamp = src_cache + ".stamp.txt";
     if (!bbx::hostfs::Exists(src_stamp)) {
-        src_stamp = bbx::hostfs::JoinPath(src_dir, "bbx_shaders.stamp");
+        src_stamp = bbx::hostfs::JoinPath(from, "bbx_shaders.stamp");
     }
-    const std::string src_paths = bbx::hostfs::JoinPath(src_dir, "bbx_shaders.paths");
+    const std::string src_paths = bbx::hostfs::JoinPath(from, "bbx_shaders.paths");
 
     const std::string dst_cache = bbx::hostfs::JoinPath(dst_dir, "bbx_shaders.cache");
     const std::string dst_stamp = dst_cache + ".stamp.txt";

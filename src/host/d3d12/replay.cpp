@@ -945,6 +945,7 @@ Status Replay::EndFrame(bool vsync) {
     if (!in_frame_) { return Status::kInvalidArgument; }
     in_frame_ = false;
     last_frame_presented_ = false;
+    last_frame_paced_ = false;
     ID3D12Resource* buffer = swapchain_->CurrentBackBuffer();
     if (buffer == nullptr) { return Status::kUnavailable; }
     // A device the watch has latched out (or one DXGI removed) gets no more work
@@ -964,6 +965,7 @@ Status Replay::EndFrame(bool vsync) {
     const Status present = swapchain_->Present(vsync);
     if (present != Status::kOk) { return present; }
     last_frame_presented_ = swapchain_->Presents() > presents_before;
+    last_frame_paced_ = swapchain_->LastPresentPaced();
     ++stats_.frames;
     device_->NextFrame();
     return Status::kOk;

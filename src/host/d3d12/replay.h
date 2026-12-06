@@ -132,6 +132,10 @@ public:
     // non-blocking Present answers DXGI_ERROR_WAS_STILL_DRAWING when every buffer
     // is still the compositor's, and that is a skip, not a frame.
     [[nodiscard]] bool LastFramePresented() const { return last_frame_presented_; }
+    // True when the last EndFrame's flip was skipped because the swapchain still
+    // owned every buffer (DXGI_ERROR_WAS_STILL_DRAWING). That is pacing - a loop
+    // faster than the refresh - and must never be reported as a hang.
+    [[nodiscard]] bool LastFramePaced() const { return last_frame_paced_; }
     // The swapchain this replay presents into (its present/skip counters are what
     // the frame diagnostic quotes).
     [[nodiscard]] const Swapchain* Chain() const { return swapchain_; }
@@ -211,6 +215,7 @@ private:
     std::uint32_t frame_height_ = 0;
     bool in_frame_ = false;
     bool last_frame_presented_ = false;
+    bool last_frame_paced_ = false;
     bool selftest_passed_ = false;
     std::string selftest_report_ = "not run";
     ReplayStats stats_{};

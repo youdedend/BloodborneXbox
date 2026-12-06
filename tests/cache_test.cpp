@@ -451,3 +451,70 @@ TEST(ConsoleContainerStageReadsTheVertexAndComputeTables) {
     CHECK(!none.ok);
     CHECK(none.error.find("Shdr") != std::string::npos);
 }
+
+TEST(CacheImportProbesEveryBackupShapeOnce) {
+    // The USB import used to look at one folder and say "no valid shader cache
+    // found". A backup of `LocalState\data` is one level down, an older build's
+    // export is `bbxbox\cache\<serial>`, and a round trip through the launcher's
+    // own export is in the root - so all of them are probed, and the root stays
+    // first so the round trip keeps working as it did.
+    const std::vector<std::vector<std::string>> subdirs = CacheImportSubdirs();
+    CHECK(!subdirs.empty());
+    CHECK(subdirs.front().empty());  // the root itself
+
+    auto has = [&subdirs](const std::vector<std::string>& parts) {
+        return std::find(subdirs.begin(), subdirs.end(), parts) != subdirs.end();
+    };
+    CHECK(has({"data"}));
+    CHECK(has({"bbxbox_cache"}));
+    CHECK(has({"bbxbox", "cache"}));
+    CHECK(has({"cache"}));
+    CHECK(has({"bbxbox_backups", "data"}));
+
+    // No duplicates: each folder is probed once, so the log has one line a
+    // folder rather than the same line twice.
+    std::vector<std::vector<std::string>> sorted = subdirs;
+    std::sort(sorted.begin(), sorted.end());
+    CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end());
+
+    // The one-level-up shapes are parents to list, not caches themselves.
+    const std::vector<std::vector<std::string>> parents = CacheImportParentDirs();
+    CHECK(!parents.empty());
+    CHECK(std::find(parents.begin(), parents.end(), std::vector<std::string>{"bbxbox", "cache"}) !=
+          parents.end());
+    CHECK(std::find(parents.begin(), parents.end(),
+                    std::vector<std::string>{"bbxbox", "cache", "data"}) == parents.end());
+
+    // Components, never separators: the caller joins them with its own seam, so
+    // this list cannot carry a Windows backslash into a POSIX path or the reverse.
+    for (const auto& parts : subdirs) {
+        for (const std::string& part : parts) {
+            CHECK(part.find('\\') == std::string::npos);
+            CHECK(part.find('/') == std::string::npos);
+            CHECK(!part.empty());
+        }
+    }
+}
+
+TEST(CacheStampSurvivesTheImportPath) {
+    // What "do not gratuitously invalidate the translator stamp" means in code.
+    // The console stamp is the recorded translator/compiler identity plus this
+    // build's fixed constants, so applying it twice changes nothing; a cache
+    // serialized with it loads back against the same text; and the digest a
+    // ce1b1f1 bake wrote therefore keeps importing through this build.
+    CacheStamp recorded;
+    recorded.translator = "bbhost-xbox-bake";
+    recorded.dxc_version = "1.10.2604.1001";
+    recorded.dxil_version = "1.10.2604.1001";
+    const CacheStamp console = ExpectedConsoleStamp(recorded);
+    CHECK(ExpectedConsoleStamp(console).Digest() == console.Digest());
+    CHECK(console.dxil_target == std::string(kConsoleDxilTarget));
+
+    const std::vector<CacheEntry> entries = {MakeEntry(1, 0, 4)};
+    const std::vector<std::uint8_t> blobs = {1, 2, 3, 4};
+    const std::vector<std::uint8_t> file = SerializeCache(console, entries, blobs);
+    ShaderCache cache;
+    CHECK(cache.Load(file, console.Serialize()) == CacheStatus::kOk);
+    CHECK(cache.entries() == 1u);
+    CHECK(cache.stamp_digest() == console.Digest());
+}

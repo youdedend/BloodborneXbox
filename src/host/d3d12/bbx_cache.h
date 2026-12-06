@@ -143,6 +143,22 @@ struct PsoKey {
 // layout, one count, eight RTV formats and nine 32-bit state words.
 [[nodiscard]] std::vector<std::uint8_t> CanonicalPsoBytes(const PsoKeyInput& input);
 
+// ---- importing a backup ------------------------------------------------------
+// The folder shapes a baked cache arrives in when it comes from a USB stick
+// rather than from this machine: the root itself (what the launcher's "copy the
+// cache to USB" writes, and what a user who copied `LocalState\data\*` gets), a
+// copied `data` folder, `bbxbox_cache`, `bbxbox/cache` and `cache`.
+//
+// Each entry is a list of path *components*, not a path: the caller joins them
+// with its own seam (`hostfs::JoinPath`), so this stays free of both Windows and
+// POSIX separator rules and is testable on any machine.
+[[nodiscard]] std::vector<std::vector<std::string>> CacheImportSubdirs();
+
+// The directories whose *children* may each be a cache - `bbxbox/cache/<serial>`
+// and `cache/<serial>`. The caller lists one level under each and probes every
+// child directory it finds.
+[[nodiscard]] std::vector<std::vector<std::string>> CacheImportParentDirs();
+
 // CRC-32 (IEEE), used for the entry directory.
 [[nodiscard]] std::uint32_t Crc32(std::span<const std::uint8_t> bytes);
 

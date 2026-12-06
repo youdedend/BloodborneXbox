@@ -142,6 +142,19 @@ private:
 // that cost the time, and the device's removed reason - in the log, next to the
 // watchdog line, instead of in a stack trace.
 // ---------------------------------------------------------------------------
+// What the frame's flip did. The distinction is the difference between a log
+// that says "gpu hung" twelve thousand times on a healthy console and one that
+// says nothing at all: a loop faster than the refresh legitimately gets
+// DXGI_ERROR_WAS_STILL_DRAWING from a sync_interval=1 flip-model swapchain, and
+// that is pacing, not a fault.
+enum class PresentOutcome : std::uint8_t {
+    kPresented = 0,   // the swapchain took the flip
+    kPaced,           // DXGI_ERROR_WAS_STILL_DRAWING: every buffer still the compositor's
+    kRefusedHung,     // the gate refused: the watch latched a hang (or the device is gone)
+};
+
+[[nodiscard]] const char* PresentOutcomeName(PresentOutcome outcome);
+
 struct GpuFrameDiag {
     std::uint64_t frame = 0;          // flips presented (Replay::Stats().frames)
     std::uint64_t submitted = 0;      // the device fence, at the end of the frame
@@ -163,14 +176,17 @@ struct GpuFrameDiag {
     std::uint64_t silent_ms = 0;
     std::uint32_t outstanding = 0;
     long removed_reason = 0;          // GetDeviceRemovedReason(), 0 when S_OK
-    bool present_skipped = false;     // the gate said "do not present"
+    PresentOutcome present = PresentOutcome::kPresented;
 };
 
 // One line, no allocation beyond the string: the log has one line's budget.
 [[nodiscard]] std::string FormatGpuFrameDiag(const GpuFrameDiag& diag);
 
 // Whether a frame's numbers deserve the line: the first `first_frames` of a
-// boot, or any frame that was slow, stalled, hung, or skipped a present.
+// boot, or any frame that was slow, stalled, hung, or refused by the gate. A
+// *paced* flip is deliberately not in that list: at 61 Hz on a 60 Hz panel every
+// second frame gets DXGI_ERROR_WAS_STILL_DRAWING, and a diagnostic that fires on
+// normal pacing is a 3 MB log, not a diagnostic.
 [[nodiscard]] bool GpuFrameDiagWanted(const GpuFrameDiag& diag, std::uint64_t first_frames = 20,
                                       std::uint64_t slow_ms = 250);
 

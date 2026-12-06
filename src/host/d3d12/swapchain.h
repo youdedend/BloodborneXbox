@@ -64,6 +64,11 @@ public:
     // had every buffer (DXGI_ERROR_WAS_STILL_DRAWING), for the frame diagnostic.
     [[nodiscard]] std::uint64_t Presents() const { return presents_; }
     [[nodiscard]] std::uint64_t PresentSkips() const { return skipped_; }
+    // The last Present's pacing answer: true when DXGI said
+    // DXGI_ERROR_WAS_STILL_DRAWING. On a sync_interval=1 flip-model swapchain a
+    // loop faster than the refresh gets that forever, and it means a skipped
+    // flip, not a fault - so it is counted here and never reported as a hang.
+    [[nodiscard]] bool LastPresentPaced() const { return last_present_paced_; }
     [[nodiscard]] bool NonBlockingPresent() const { return non_blocking_ok_; }
 
     [[nodiscard]] IDXGISwapChain3* Get() const { return swapchain_.Get(); }
@@ -101,6 +106,9 @@ private:
     bool non_blocking_ok_ = true;
     std::uint64_t presents_ = 0;
     std::uint64_t skipped_ = 0;
+    bool last_present_paced_ = false;
+    // One line the first time a flip is paced, then nothing: see Present().
+    int paced_logged_ = 0;
     // The gate's last refusal, so a hung device is one log line and not 60 a
     // second while the process exits.
     bool gate_logged_ = false;

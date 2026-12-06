@@ -314,4 +314,25 @@ CacheStamp ExpectedConsoleStamp(const CacheStamp& recorded) {
     return s;
 }
 
+std::vector<std::vector<std::string>> CacheImportSubdirs() {
+    // Ordered as the import probes them. The root first because a round trip
+    // through the launcher's own export must keep working exactly as it did; the
+    // rest are the layouts a manual backup of `LocalState\data` produces.
+    return {
+        {},                              // the root itself
+        {"data"},                        // the baked folder, copied whole
+        {"bbxbox_cache"},                // what this port's docs call it
+        {"bbxbox", "cache"},             // <root>\bbxbox\cache\<serial>
+        {"cache"},
+        {"bbxbox_backups"},
+        {"bbxbox_backups", "data"},
+        {"bbxbox", "cache", "data"},
+        {"data", "bbxbox"},
+    };
+}
+
+std::vector<std::vector<std::string>> CacheImportParentDirs() {
+    return {{"bbxbox", "cache"}, {"cache"}, {"bbxbox_cache"}};
+}
+
 }  // namespace bbx::d3d12

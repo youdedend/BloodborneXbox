@@ -197,10 +197,22 @@ bool GpuFrameDiagWanted(const GpuFrameDiag& diag, std::uint64_t first_frames,
                         std::uint64_t slow_ms) {
     if (diag.frame <= first_frames) { return true; }
     if (diag.health != GpuHealth::kOk && diag.health != GpuHealth::kIdle) { return true; }
-    if (diag.present_skipped) { return true; }
+    // A pacing skip is not evidence of anything: the swapchain said "every buffer
+    // is still mine", which is what a loop faster than the refresh sees forever.
+    // The gate refusing a present is the opposite: that only happens on a hang.
+    if (diag.present == PresentOutcome::kRefusedHung) { return true; }
     if (slow_ms != 0 && diag.end_frame_ms >= slow_ms) { return true; }
     if (diag.removed_reason != 0) { return true; }
     return false;
+}
+
+const char* PresentOutcomeName(PresentOutcome outcome) {
+    switch (outcome) {
+        case PresentOutcome::kPresented: return "presented";
+        case PresentOutcome::kPaced: return "paced";
+        case PresentOutcome::kRefusedHung: return "refused (hung)";
+    }
+    return "unknown";
 }
 
 std::string FormatGpuFrameDiag(const GpuFrameDiag& diag) {
@@ -212,7 +224,9 @@ std::string FormatGpuFrameDiag(const GpuFrameDiag& diag) {
         "untile %llu dispatch(es), %llu slab(s) resident; guest frames %u (+%u dropped)",
         static_cast<unsigned long long>(diag.frame),
         static_cast<unsigned long long>(diag.end_frame_ms),
-        diag.present_skipped ? " (skipped: gpu hung)" : "",
+        diag.present == PresentOutcome::kRefusedHung
+            ? " (refused: gpu hung)"
+            : (diag.present == PresentOutcome::kPaced ? " (paced: buffers still drawing)" : ""),
         static_cast<unsigned long long>(diag.completed), static_cast<unsigned long long>(diag.submitted),
         diag.outstanding, GpuHealthName(diag.health),
         static_cast<unsigned long long>(diag.silent_ms),

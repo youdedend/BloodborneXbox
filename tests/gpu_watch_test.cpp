@@ -17,6 +17,7 @@ using bbx::d3d12::GpuHealth;
 using bbx::d3d12::GpuHealthConfig;
 using bbx::d3d12::GpuHealthName;
 using bbx::d3d12::GpuProgressWatch;
+using bbx::d3d12::PresentOutcome;
 using bbx::d3d12::PresentGate;
 
 namespace {
@@ -193,10 +194,17 @@ TEST(GpuFrameDiagWantsTheFirstFramesAndEveryBadOne) {
     CHECK(GpuFrameDiagWanted(diag));
 
     diag.health = GpuHealth::kIdle;
-    diag.present_skipped = true;
+    // A swapchain that still owns every buffer is *pacing*, and the console sees
+    // it thousands of times a minute at more than the refresh rate. Wanting a line
+    // for that is what turned a diagnostic into a 3 MB log of false "gpu hung".
+    diag.present = PresentOutcome::kPaced;
+    CHECK(!GpuFrameDiagWanted(diag));
+
+    // The gate refusing is the opposite: only a latched hang gets there.
+    diag.present = PresentOutcome::kRefusedHung;
     CHECK(GpuFrameDiagWanted(diag));
 
-    diag.present_skipped = false;
+    diag.present = PresentOutcome::kPresented;
     diag.removed_reason = 0x887A0005L;
     CHECK(GpuFrameDiagWanted(diag));
 
@@ -242,18 +250,53 @@ TEST(GpuFrameDiagIsOneLineWithTheNumbersInIt) {
     CHECK(line.find("vs 1122334455667788 ps 99aabbccddeeff00") != std::string::npos);
 }
 
-TEST(GpuFrameDiagSaysWhenThePresentWasSkipped) {
+TEST(GpuFrameDiagSaysWhenThePresentWasRefused) {
     GpuFrameDiag diag{};
     diag.frame = 34;
-    diag.present_skipped = true;
+    diag.present = PresentOutcome::kRefusedHung;
     diag.health = GpuHealth::kHung;
     diag.removed_reason = 0x887A0006L;
     const std::string line = FormatGpuFrameDiag(diag);
-    CHECK(line.find("skipped: gpu hung") != std::string::npos);
+    CHECK(line.find("refused: gpu hung") != std::string::npos);
     CHECK(line.find("hung") != std::string::npos);
     CHECK(line.find("0x887A0006") != std::string::npos);
     // No draw has been decoded yet: no key tail rather than a zero pair.
     CHECK(line.find("last draw") == std::string::npos);
+}
+
+TEST(GpuFrameDiagNeverCallsAPacedFlipAHang) {
+    // The bug this pins, from a real Series S run: present(1, DO_NOT_WAIT) returned
+    // DXGI_ERROR_WAS_STILL_DRAWING because the loop ran faster than 60 Hz, and the
+    // diagnostic line for each one said "skipped: gpu hung" while the fence read
+    // "ok, silent 0, removed 0x00000000" - 12,000 of them in a 3.3 MB log.
+    GpuFrameDiag diag{};
+    diag.frame = 900;
+    diag.end_frame_ms = 0;
+    diag.present = PresentOutcome::kPaced;
+    diag.health = GpuHealth::kOk;
+    diag.silent_ms = 0;
+    diag.outstanding = 1;
+    diag.removed_reason = 0;
+    const std::string line = FormatGpuFrameDiag(diag);
+    CHECK(line.find("hung") == std::string::npos);
+    CHECK(line.find("gpu hung") == std::string::npos);
+    CHECK(line.find("paced") != std::string::npos);
+    CHECK(!GpuFrameDiagWanted(diag));
+
+    // ... and a healthy presented frame carries neither word either.
+    diag.present = PresentOutcome::kPresented;
+    CHECK(FormatGpuFrameDiag(diag).find("hung") == std::string::npos);
+    CHECK(FormatGpuFrameDiag(diag).find("paced") == std::string::npos);
+}
+
+TEST(PresentOutcomeNamesAreDistinctAndSayHungOnlyForTheClamp) {
+    CHECK(std::string(bbx::d3d12::PresentOutcomeName(PresentOutcome::kPresented)) == "presented");
+    CHECK(std::string(bbx::d3d12::PresentOutcomeName(PresentOutcome::kPaced)) == "paced");
+    // The only name that may contain the word "hung".
+    CHECK(std::string(bbx::d3d12::PresentOutcomeName(PresentOutcome::kRefusedHung))
+              .find("hung") != std::string::npos);
+    CHECK(std::string(bbx::d3d12::PresentOutcomeName(PresentOutcome::kPaced)).find("hung") ==
+          std::string::npos);
 }
 
 TEST(GpuWatchASecondDeviceStartsWithACleanWatch) {
