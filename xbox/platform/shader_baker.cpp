@@ -153,9 +153,7 @@ using bbx::d3d12::PathTable;
 using bbx::d3d12::PathTableStatus;
 using bbx::d3d12::Quarantine;
 using bbx::d3d12::ShaderCache;
-using bbx::d3d12::ShaderKind;
 using bbx::d3d12::Stage;
-using bbx::d3d12::Unit;
 
 template <typename T>
 struct ComRef {
@@ -174,11 +172,6 @@ std::string ReadTextFile(const std::string& path) {
     std::vector<std::uint8_t> bytes;
     if (!bbx::hostfs::ReadFileAll(path, &bytes)) return {};
     return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-}
-
-bool WriteTextFile(const std::string& path, const std::string& text) {
-    std::vector<std::uint8_t> bytes(text.begin(), text.end());
-    return bbx::hostfs::WriteFileAll(path, bytes);
 }
 
 bool WriteBytesAtomic(const std::string& path, const std::vector<std::uint8_t>& bytes) {
@@ -430,15 +423,6 @@ Stage StageOfType(std::uint8_t type) {
         case 2: return Stage::kPixel;
         case 4: return Stage::kCompute;
         default: return Stage::kVertex;
-    }
-}
-
-ShaderKind ShaderKindOfStage(Stage stage) {
-    switch (stage) {
-        case Stage::kVertex: return ShaderKind::kVertex;
-        case Stage::kPixel: return ShaderKind::kPixel;
-        case Stage::kCompute: return ShaderKind::kCompute;
-        default: return ShaderKind::kVertex;
     }
 }
 
