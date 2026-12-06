@@ -1237,6 +1237,7 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     std::condition_variable worker_changed;
     std::atomic<std::uint32_t> finished_workers{0};
     std::atomic<bool> worker_failed{false};
+    std::atomic<std::uint64_t> wake_generation{0};
     struct WorkerActivity {
         std::string stage;
         std::size_t hlsl_bytes = 0;
@@ -1409,6 +1410,7 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
             wt.Set(Phase::completion_wait);
             while (!completed.TryPut(worker_id, result))
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            wake_generation.fetch_add(1, std::memory_order_release);
             worker_changed.notify_one();
             if (!persist_inflight(worker_id)) {
                 worker_failed.store(true);
@@ -1436,11 +1438,14 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
 #endif
             // Every normal/cancel/exception exit notifies the coordinator.
             finished_workers.fetch_add(1, std::memory_order_release);
+            wake_generation.fetch_add(1, std::memory_order_release);
             worker_changed.notify_one();
         });
     }
     std::uint64_t last_io_warning = 0;
+    bool cancel_observed = false;
     for (;;) {
+        const auto observed_generation = wake_generation.load(std::memory_order_acquire);
         coord.ticks.fetch_add(1);
         coord.Set(Phase::drain);
         for (std::uint32_t w = 0; w < launched; ++w) {
@@ -1552,7 +1557,12 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
                 static_cast<unsigned long long>(coord.ticks.load()));
         }
         const bool cancelling = progress.CancelRequested();
-        if (!checkpoint_writer.Busy() && now >= retry_checkpoint_ms &&
+        if (cancelling && !cancel_observed) {
+            cancel_observed = true;
+            retry_checkpoint_ms = 0;  // B gets one immediate attempt, even after an earlier failure
+            final_save_failed = false;
+        }
+        if (checkpoint_writer.Ready() && now >= retry_checkpoint_ms &&
             (quarantine_generation != saved_quarantine_generation ||
              bbx::d3d12::BakeCheckpointDue(signed_count - checkpoint_signed_count,
                 completed_total - checkpoint_processed, (now - last_checkpoint_ms) / 1000u, cancelling))) {
@@ -1600,7 +1610,9 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
         }
         coord.Set(Phase::wait);
         std::unique_lock<std::mutex> lock(wake_mu);
-        worker_changed.wait_for(lock, std::chrono::milliseconds(250));
+        worker_changed.wait_for(lock, std::chrono::milliseconds(250), [&] {
+            return wake_generation.load(std::memory_order_acquire) != observed_generation;
+        });
     }
     coord.Set(Phase::join);
     for (auto& th : pool) th.join();

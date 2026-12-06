@@ -274,6 +274,7 @@ TEST(shader_bake_blocked_checkpoint_does_not_block_handoff_or_atomic_telemetry) 
     CHECK(!job);
     CHECK(entered_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     CHECK(writer.Busy());
+    CHECK(!writer.Ready());
     auto second = std::make_unique<BakeCheckpointJob>();
     CHECK(!writer.TrySubmit(second));
     CHECK(second != nullptr);  // bounded: no second large snapshot queued
@@ -328,6 +329,7 @@ TEST(shader_bake_writer_failure_preserves_saved_count_and_allows_retry) {
     CHECK_EQ(result.signed_count, 150u);
     CHECK_EQ(result.processed, 155u);
     CHECK(!writer.Busy());
+    CHECK(writer.Ready());
 }
 
 TEST(shader_bake_mailbox_backpressure_retains_completed_output) {

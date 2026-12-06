@@ -146,6 +146,10 @@ public:
         thread_.join();
     }
     bool Busy() const noexcept { return busy_.load(std::memory_order_acquire); }
+    bool Ready() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return !busy_.load() && !completion_ && !stop_;
+    }
     bool TrySubmit(std::unique_ptr<BakeCheckpointJob>& job) {
         if (!job) return false;
         {
