@@ -580,14 +580,17 @@ run has to show before "boots" may be written down.
 
 ## Verified here (build machine)
 
-* **424 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
+* **432 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
   stream, untile, precompile, barriers, dump layout, ini, launcher, chords/keyboard, overlay, spill,
   guest-memory ledger (W^X), caps, PSO cache, tessellation policy, display plan, the shader manifest,
   the GPU-progress watch (`tests/gpu_watch_test.cpp`: stall, hang, idle-is-not-silence, the present
   gate, the frame diagnostic's thresholds and its format),
   and the guest core's own invariants (SHA-256 against the NIST vectors, the NID table, the TEB slot
   arithmetic, the `fs:[0]` → `gs:[disp]` rewrite over a synthetic segment including the stack-cookie
-  read it must not touch, and `HostPacedFile` committing by rename), and the console's guest-memory
+  read it must not touch, and `HostPacedFile` committing by rename), the crash-loop guard
+  (`tests/boot_guard_test.cpp`: the marker's parse/serialise round trip, garbage reading as no
+  record, the two-consecutive-crashes threshold, the 20-second healthy clear, stage names that
+  cannot forge a record line, and an unbound guard doing nothing), and the console's guest-memory
   map (`tests/guest_mem_test.cpp`: every window's pages walk to the slab and offset the shaders compute,
   the guard page catches the unmapped ones, the plan stays inside the slab table, and the root signature
   is 4 DWORDs with the registers the emitted shaders declare).

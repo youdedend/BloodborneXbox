@@ -207,6 +207,7 @@ set(BBX_APP_SOURCES
     platform/display_winrt.cpp
     platform/protocol_uri.cpp
     platform/hud.cpp
+    platform/boot_guard.cpp
     platform/d3d12_session.cpp
     platform/shaders.cpp
     platform/shader_baker.cpp

@@ -48,6 +48,7 @@
 #include <utility>
 #include <vector>
 
+#include "xbox/platform/boot_guard.h"
 #include "xbox/platform/boot_steps.h"
 #include "xbox/platform/d3d12_session.h"
 #include "xbox/platform/display.h"
@@ -217,6 +218,10 @@ bbx::platform::BootStepTracker& Steps() {
 void OnBootAtExit() noexcept {
     try {
         Steps().Shutdown("atexit");
+        // Reaching a clean exit is proof enough that this launch did not crash, so
+        // the crash-loop guard forgets it. A launch that dies does not get here:
+        // that asymmetry is the whole mechanism (boot_guard.h).
+        bbx::platform::Guard().Clear();
         bbx::platform::LogFlush();
         bbx::platform::LogClose();
     } catch (...) {
@@ -983,9 +988,20 @@ void LaunchGuestAsync(bbx::bridge::GuestRequest req, bool clear_banner_on_ok) {
     g_session.launch_thread = std::thread([req = std::move(req)]() {
         const std::uint32_t tid = ::GetCurrentThreadId();
         Steps().RegisterThread(tid, "guest-launch");
+        bbx::platform::BootGuardStage(bbx::platform::boot_stage::kGuest);
         g_session.launch_ok = bbx::bridge::StartGuest(req);
         if (g_session.launch_ok && g_session.gpu) {
-            g_session.gpu->PrewarmShaders();
+            // Safe mode refuses the warm start. Loading the bake file is the one
+            // thing in this path that can fail on a *stale* file the launcher had
+            // nothing to do with, so a console in a crash loop starts the guest
+            // cold instead: slower first minutes, nothing to corrupt.
+            if (bbx::platform::InSafeMode()) {
+                bbx::platform::LogMirroredMessage(
+                    bbx::platform::Level::kWarn,
+                    "boot guard: safe mode, skipping shader cache warm start");
+            } else {
+                g_session.gpu->PrewarmShaders();
+            }
         }
         Steps().UnregisterThread(tid);
         g_session.launch_finished.store(true, std::memory_order_release);
@@ -2054,6 +2070,18 @@ void DrawFrame() {
         if (status == bbx::d3d12::Status::kOk) {
             g_present_count.fetch_add(1, std::memory_order_relaxed);
             (void)Steps().FirstFramePresented();
+            // The guard's only evidence of health is frames reaching the display:
+            // a launch that gets here and stays here for kBootGuardHealthySeconds
+            // clears its marker, so the next launch is not treated as a crash.
+            const double seconds = static_cast<double>(bbx::platform::LogElapsedMs()) / 1000.0;
+            if (bbx::platform::BootGuardHealthyTick(seconds)) {
+                bbx::platform::LogMirroredMessage(
+                    bbx::platform::Level::kInfo,
+                    "boot guard: cleared after %.1f s of presented frames (%llu presents)",
+                    seconds, static_cast<unsigned long long>(g_present_count.load()));
+            } else if (g_present_count.load(std::memory_order_relaxed) == 1) {
+                bbx::platform::BootGuardStage(bbx::platform::boot_stage::kPresent);
+            }
             return;
         }
         g_session.display_fault = std::string("present failed (") +
@@ -2110,6 +2138,7 @@ bool AcquireDisplay(const winrt::Windows::UI::Core::CoreWindow& stored_window) {
         static_cast<const void*>(window_abi), window_width, window_height);
 
     SetUiBlocker("D3d12Session::Create");
+    bbx::platform::BootGuardStage(bbx::platform::boot_stage::kDevice);
     g_session.gpu = std::make_unique<bbx::platform::D3d12Session>();
     const bbx::d3d12::Status status =
         g_session.gpu->Create(window_abi, window_width, window_height, false);
@@ -2789,6 +2818,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         }
 
         SetUiBlocker("ReplayStorageOnce");
+        bbx::platform::BootGuardStage(bbx::platform::boot_stage::kStorage);
         ReplayStorageOnce();
         if (!storage.ok) {
             bbx::platform::LogMessage(bbx::platform::Level::kError, "%s",
@@ -2861,10 +2891,21 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         }
 
         RefreshLauncher();
+        bbx::platform::BootGuardStage(bbx::platform::boot_stage::kLauncher);
+        if (bbx::platform::InSafeMode() && g_session.model.status_banner.empty()) {
+            // Say it on the TV, not only in loader.log: a player whose console will
+            // not start past two black screens needs to know the build noticed.
+            g_session.model.status_banner =
+                "SAFE MODE: the last two launches stopped before the first frame. "
+                "Shader cache warm start is off; start Bloodborne from here and "
+                "report bbxbox_logs\\loader.log.";
+            g_session.model.Rebuild();
+        }
 
         // The display comes up (or does not) with no SDL in the path. A failure is
         // not fatal and never a fallback: the window stays up and the acquire
         // watch below keeps printing the reason once a second.
+        bbx::platform::BootGuardStage(bbx::platform::boot_stage::kDisplay);
         const bool display_up = AcquireDisplay(stored_window);
         if (display_up) {
             // Present the initial frame immediately so step 3 fires and PLM sees an
@@ -3428,7 +3469,10 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         bbx::platform::LogFlush();
     }
 
-    void Uninitialize() { Steps().LogUninitialize(); }
+    void Uninitialize() {
+        Steps().LogUninitialize();
+        bbx::platform::Guard().Clear();
+    }
 };
 
 }  // namespace
@@ -3527,6 +3571,32 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     StartBootInstrumentation();
     bbx::platform::InstallLastChanceLogger();
+    // The crash-loop guard, before anything else that can stop the process. The
+    // marker it writes is the only thing that survives a launch that never gets a
+    // frame out (see boot_guard.h); the decision it returns is what makes the
+    // second such launch behave differently from the first.
+    {
+        const bbx::platform::BootGuardDecision guard =
+            bbx::platform::BootGuardStart(bbx::platform::Paths().local_state);
+        if (guard.safe_mode) {
+            bbx::platform::LogMirroredMessage(
+                bbx::platform::Level::kWarn,
+                "boot guard: SAFE MODE - %d consecutive launches stopped before a healthy "
+                "frame (last stage: %s); shader cache warm start and prewarm are off",
+                guard.previous_crashes,
+                guard.last_stage.empty() ? "unknown" : guard.last_stage.c_str());
+        } else if (guard.previous_crashes > 0) {
+            bbx::platform::LogMirroredMessage(
+                bbx::platform::Level::kWarn,
+                "boot guard: the previous launch stopped at stage '%s'; one more and the "
+                "next launch runs in safe mode",
+                guard.last_stage.empty() ? "unknown" : guard.last_stage.c_str());
+        } else {
+            bbx::platform::LogMessage(bbx::platform::Level::kInfo,
+                                      "boot guard: armed (%s)",
+                                      bbx::platform::Guard().Path().c_str());
+        }
+    }
     try {
         winrt::Windows::ApplicationModel::Core::CoreApplication::Run(winrt::make<bbxbox::App>());
     } catch (const winrt::hresult_error& error) {

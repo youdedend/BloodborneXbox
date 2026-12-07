@@ -157,9 +157,23 @@ CI builds with `/MAP` and uploads `bbxbox.map` with every package; `xbox/scripts
 turns `bbxbox.exe+0xNNNNNN` into `file.cpp:line`, which is the difference between "it crashed" and
 "it crashed here".
 
-Death also writes a marker file (`LocalState\last-run.txt` with the phase and frame number); a
-launch that finds a marker from a run that did not exit cleanly starts with the last-chance logger's
-`crashed=previous` note, so the launcher can offer the safe mode.
+Death is the fact this app is built around, so the launch path keeps a memory of it:
+`LocalState\boot_guard.flag` (`xbox/platform/boot_guard.{h,cpp}`) is written write-through before
+anything that can fail and rewritten at each stage the launch reaches — `storage`,
+`display-acquire`, `d3d12-device`, `first-present`, `launcher`, `guest-launch`. A launch that
+finds an armed marker knows the previous one died, and how far it got; two of those in a row put
+the next launch in **safe mode**:
+
+* the shader cache warm start is skipped (a stale bake file is the one thing in the boot path that
+  can fail on data the launcher never touched), and
+* the launcher says so on the TV, in one line, with the log path to send.
+
+Twenty seconds of presented frames clears the marker, and so does a clean exit: a launch that
+exited normally is not a crash, and a player who opens the launcher and closes it again must not
+collect crashes towards a safe mode they never needed. The file is deleted, not rewritten, so the
+next launch starts from zero. The policy is a pure function of the record and has its own test
+(`tests/boot_guard_test.cpp`); the file half runs over `host_fs.h`, which is the seam that works
+both in the AppContainer and on the build machine.
 
 ## 7. Lifecycle (PLM)
 

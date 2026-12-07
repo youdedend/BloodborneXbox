@@ -42,6 +42,7 @@ sources=(
   "$root"/xbox/platform/display.cpp
   "$root"/xbox/platform/protocol_uri.cpp
   "$root"/xbox/platform/hud.cpp
+  "$root"/xbox/platform/boot_guard.cpp
   "$root"/src/host/d3d12/bbx_psocache.cpp
   "$root"/src/host/d3d12/bbx_tess.cpp
   "$root"/src/host/d3d12/bbx_gpu_watch.cpp
@@ -85,6 +86,7 @@ sources=(
   "$root"/tests/display_test.cpp
   "$root"/tests/protocol_uri_test.cpp
   "$root"/tests/hud_test.cpp
+  "$root"/tests/boot_guard_test.cpp
   "$root"/tests/self_test.cpp
   "$root"/tests/host_fs_test.cpp
   "$root"/tests/hostfs_tree_test.cpp
