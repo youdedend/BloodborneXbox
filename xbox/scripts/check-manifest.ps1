@@ -92,6 +92,7 @@ if ($applications.Count -ne 1) {
 # Capabilities must live in their exact schema namespaces:
 #   foundation default namespace -> codeGeneration
 #   uap namespace                -> removableStorage
+#   uap namespace                -> privateNetworkClientServer (the LAN log page)
 #   rescap namespace             -> expandedResources
 # Putting codeGeneration or removableStorage in rescap: causes Windows/Xbox to
 # ignore them, denying VirtualProtectFromApp RX and direct USB reads.
@@ -131,7 +132,18 @@ if ($foundation -contains "expandedResources" -or $uap -contains "expandedResour
     $problems.Add("capability 'expandedResources' is in the wrong namespace; it must be <rescap:Capability>")
 }
 if ($device -notcontains "gamepad") { $problems.Add("device capability 'gamepad' is required") }
-foreach ($forbidden in @("runFullTrust", "broadFileSystemAccess", "internetClient", "internetClientServer", "privateNetworkClientServer", "microphone", "webcam", "documentsLibrary", "picturesLibrary", "videosLibrary", "enterpriseAuthentication", "sharedUserCertificates")) {
+# The LAN log page (xbox/platform/wifi_log_server.cpp) listens on port 8080 so a
+# phone can read loader.log while the TV shows a black screen. Inbound listening
+# sockets need this one - internetClient would be the wrong capability, and
+# internetClientServer stays forbidden because nothing here accepts a connection
+# from outside the local network.
+if ($uap -notcontains "privateNetworkClientServer") {
+    $problems.Add("capability 'privateNetworkClientServer' is required as <uap:Capability> for the LAN log page")
+}
+if ($restricted -contains "privateNetworkClientServer" -or $foundation -contains "privateNetworkClientServer") {
+    $problems.Add("capability 'privateNetworkClientServer' is in the wrong namespace; it must be <uap:Capability>")
+}
+foreach ($forbidden in @("runFullTrust", "broadFileSystemAccess", "internetClient", "internetClientServer", "microphone", "webcam", "documentsLibrary", "picturesLibrary", "videosLibrary", "enterpriseAuthentication", "sharedUserCertificates")) {
     if ($allCaps -contains $forbidden) {
         $problems.Add("capability '$forbidden' must not appear; the port does not need it")
     }
