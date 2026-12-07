@@ -62,7 +62,12 @@ $AllowedModules = @(
     "^windows\.storage\.dll$", "^sechost\.dll$",
     "^powrprof\.dll$", "^shcore\.dll$",
     "^bcrypt\.dll$", "^ntdll\.dll$", "^rpcrt4\.dll$", "^mmdevapi\.dll$", "^avrt\.dll$",
-    "^windowscodecs\.dll$"
+    "^windowscodecs\.dll$",
+    # Winsock, for the read-only log page on the LAN
+    # (xbox/platform/wifi_log_server.cpp, `privateNetworkClientServer` in the
+    # manifest). ws2_32 is a platform DLL an AppContainer may import; the UDP
+    # sockets bbhost's net layer already opens go through this import as well.
+    "^ws2_32\.dll$"
 )
 
 # The modules the platform (or the VCLibs framework package the manifest
