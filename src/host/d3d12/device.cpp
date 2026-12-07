@@ -501,10 +501,8 @@ std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT cou
 
 std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count,
                                        const GpuSubmitRecord& meta) {
-    std::lock_guard<std::mutex> lk(signal_mutex_);
-    // A latched hang or a lost device refuses new work: check health *before*
-    // touching ID3D12CommandQueue so a queue silent >= 1500 ms never gets one
-    // more command list (which previously submitted fence N+1 after latching).
+    // Check health *before* acquiring QueueMutex() so SampleHealth() / logging
+    // never stalls Swapchain::Present() behind signal_mutex_.
     if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
@@ -512,28 +510,36 @@ std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT cou
     if (Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
-    const std::uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
-    const std::uint64_t t0 = SteadyMs();
-    const std::uint64_t seq = submit_ring_.Begin(meta, value, t0);
-    // Publish `submitted_` before entering ExecuteCommandLists so the watchdog
-    // thread sees an in-flight submit even if SraKmd_arden blocks inside KMD.
-    submitted_.store(value, std::memory_order_release);
-    if (lists != nullptr && count > 0) {
-        graphics_->ExecuteCommandLists(count, lists);
+    std::uint64_t value = 0;
+    HRESULT hr = S_OK;
+    {
+        std::lock_guard<std::mutex> lk(signal_mutex_);
+        if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
+            return submitted_.load(std::memory_order_acquire);
+        }
+        value = submitted_.load(std::memory_order_relaxed) + 1;
+        const std::uint64_t t0 = SteadyMs();
+        const std::uint64_t seq = submit_ring_.Begin(meta, value, t0);
+        // Publish `submitted_` before entering ExecuteCommandLists so the watchdog
+        // thread sees an in-flight submit even if SraKmd_arden blocks inside KMD.
+        submitted_.store(value, std::memory_order_release);
+        if (lists != nullptr && count > 0) {
+            graphics_->ExecuteCommandLists(count, lists);
+        }
+        hr = graphics_->Signal(fence_.Get(), value);
+        const std::uint64_t t1 = SteadyMs();
+        const std::uint64_t elapsed = t1 >= t0 ? (t1 - t0) : 0;
+        submit_ring_.Complete(
+            seq, elapsed > 0xFFFFFFFEull ? 0xFFFFFFFEu : static_cast<std::uint32_t>(elapsed));
     }
-    const HRESULT hr = graphics_->Signal(fence_.Get(), value);
-    const std::uint64_t t1 = SteadyMs();
-    const std::uint64_t elapsed = t1 >= t0 ? (t1 - t0) : 0;
-    submit_ring_.Complete(
-        seq, elapsed > 0xFFFFFFFEull ? 0xFFFFFFFEu : static_cast<std::uint32_t>(elapsed));
+    // Run NoteDeviceLost() (which queries GetDeviceRemovedReason and logs) and
+    // post-submit SampleHealth() strictly OUTSIDE QueueMutex().
     if (FAILED(hr)) { NoteDeviceLost(hr); }
-    // Arm the watch's silence timer immediately if the queue went idle -> active.
     (void)SampleHealth();
     return value;
 }
 
 std::uint64_t Device::Signal() {
-    std::lock_guard<std::mutex> lk(signal_mutex_);
     if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
@@ -541,17 +547,25 @@ std::uint64_t Device::Signal() {
     if (Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
-    GpuSubmitRecord meta{};
-    meta.kind = GpuSubmitKind::kSignal;
-    const std::uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
-    const std::uint64_t t0 = SteadyMs();
-    const std::uint64_t seq = submit_ring_.Begin(meta, value, t0);
-    submitted_.store(value, std::memory_order_release);
-    const HRESULT hr = graphics_->Signal(fence_.Get(), value);
-    const std::uint64_t t1 = SteadyMs();
-    const std::uint64_t elapsed = t1 >= t0 ? (t1 - t0) : 0;
-    submit_ring_.Complete(
-        seq, elapsed > 0xFFFFFFFEull ? 0xFFFFFFFEu : static_cast<std::uint32_t>(elapsed));
+    std::uint64_t value = 0;
+    HRESULT hr = S_OK;
+    {
+        std::lock_guard<std::mutex> lk(signal_mutex_);
+        if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
+            return submitted_.load(std::memory_order_acquire);
+        }
+        GpuSubmitRecord meta{};
+        meta.kind = GpuSubmitKind::kSignal;
+        value = submitted_.load(std::memory_order_relaxed) + 1;
+        const std::uint64_t t0 = SteadyMs();
+        const std::uint64_t seq = submit_ring_.Begin(meta, value, t0);
+        submitted_.store(value, std::memory_order_release);
+        hr = graphics_->Signal(fence_.Get(), value);
+        const std::uint64_t t1 = SteadyMs();
+        const std::uint64_t elapsed = t1 >= t0 ? (t1 - t0) : 0;
+        submit_ring_.Complete(
+            seq, elapsed > 0xFFFFFFFEull ? 0xFFFFFFFEu : static_cast<std::uint32_t>(elapsed));
+    }
     if (FAILED(hr)) { NoteDeviceLost(hr); }
     (void)SampleHealth();
     return value;

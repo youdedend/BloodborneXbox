@@ -142,6 +142,8 @@ public:
     // Split of the last EndFrame wall clock: CloseAndSubmit vs DXGI Present.
     [[nodiscard]] std::uint64_t LastSubmitMs() const { return last_submit_ms_; }
     [[nodiscard]] std::uint64_t LastDxgiPresentMs() const { return last_dxgi_present_ms_; }
+    [[nodiscard]] std::uint64_t LastQueueMutexWaitMs() const { return last_queue_mutex_wait_ms_; }
+    [[nodiscard]] std::uint64_t LastDxgiCallMs() const { return last_dxgi_call_ms_; }
     // The swapchain this replay presents into (its present/skip counters are what
     // the frame diagnostic quotes).
     [[nodiscard]] const Swapchain* Chain() const { return swapchain_; }
@@ -225,6 +227,8 @@ private:
     bool last_frame_paced_ = false;
     std::uint64_t last_submit_ms_ = 0;
     std::uint64_t last_dxgi_present_ms_ = 0;
+    std::uint64_t last_queue_mutex_wait_ms_ = 0;
+    std::uint64_t last_dxgi_call_ms_ = 0;
     bool frame_untiled_this_frame_ = false;
     std::uint32_t frame_untile_gx_ = 0;
     std::uint32_t frame_untile_gy_ = 0;

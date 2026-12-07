@@ -3,6 +3,7 @@
 // buffers, sized by the output plan and inverse-scaled onto the panel.
 #include "src/host/d3d12/swapchain.h"
 
+#include <chrono>
 #include <mutex>
 
 #include "src/host/d3d12/device.h"
@@ -360,6 +361,8 @@ Status Swapchain::Present(bool vsync) {
     UINT flags = (!vsync && tearing_allowed_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     if (non_blocking_ok_ && gate.do_not_wait) { flags |= DXGI_PRESENT_DO_NOT_WAIT; }
     last_present_paced_ = false;
+    last_queue_mutex_wait_ms_ = 0;
+    last_dxgi_call_ms_ = 0;
     const bool is_first = !first_present_done_;
     if (is_first) {
         bbx::platform::LogMirroredMessage(
@@ -368,14 +371,23 @@ Status Swapchain::Present(bool vsync) {
             sync_interval, flags, non_blocking_ok_ ? 1 : 0);
     }
     HRESULT hr = S_OK;
-    {
+    auto call_present_timed = [&](UINT si, UINT fl) -> HRESULT {
         // Serialize IDXGISwapChain3::Present() against Device::ExecuteAndSignal()
         // and Device::Signal() on the shared non-free-threaded ID3D12CommandQueue.
         // Never hold this lock across logging or Device::NoteDeviceLost().
         std::unique_lock<std::mutex> qlk;
+        const auto t0 = std::chrono::steady_clock::now();
         if (device_ != nullptr) { qlk = std::unique_lock<std::mutex>(device_->QueueMutex()); }
-        hr = swapchain_->Present(sync_interval, flags);
-    }
+        const auto t1 = std::chrono::steady_clock::now();
+        const HRESULT res = swapchain_->Present(si, fl);
+        const auto t2 = std::chrono::steady_clock::now();
+        last_queue_mutex_wait_ms_ += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+        last_dxgi_call_ms_ += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count());
+        return res;
+    };
+    hr = call_present_timed(sync_interval, flags);
     if (is_first) {
         first_present_done_ = true;
         // WAS_STILL_DRAWING on the very first Present is normal pacing, not a
@@ -395,9 +407,7 @@ Status Swapchain::Present(bool vsync) {
         Log("Present refused DXGI_PRESENT_DO_NOT_WAIT (hr=0x%08lX); presenting synchronously from now on "
             "(the swapchain's answer, not the port's)",
             static_cast<unsigned long>(hr));
-        std::unique_lock<std::mutex> qlk;
-        if (device_ != nullptr) { qlk = std::unique_lock<std::mutex>(device_->QueueMutex()); }
-        hr = swapchain_->Present(sync_interval, flags);
+        hr = call_present_timed(sync_interval, flags);
     }
     if (hr == kDxgiWasStillDrawing) {
         // Not a failure and not a fault: every back buffer is still the

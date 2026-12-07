@@ -27,6 +27,7 @@ struct BakeRequest {
     std::string out_dir;     // writable output dir (LocalState\data)
     std::uint32_t max_workers = 0;  // 0 = auto (up to 2 translation workers; 1 after interruption)
     bool force_rebuild = false;     // true = discard prior checkpoint and rebuild fresh
+    std::uint64_t worker_affinity_mask = 0;  // 0 = unrestricted; non-zero pins pool threads off OS cores
 };
 
 struct BakeResult {

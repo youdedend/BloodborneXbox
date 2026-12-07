@@ -83,6 +83,10 @@ public:
     // flip, not a fault - so it is counted here and never reported as a hang.
     [[nodiscard]] bool LastPresentPaced() const { return last_present_paced_; }
     [[nodiscard]] bool NonBlockingPresent() const { return non_blocking_ok_; }
+    // Split of the most recent Present(): time waiting to acquire
+    // Device::QueueMutex() vs raw IDXGISwapChain3::Present() kernel call time.
+    [[nodiscard]] std::uint64_t LastQueueMutexWaitMs() const { return last_queue_mutex_wait_ms_; }
+    [[nodiscard]] std::uint64_t LastDxgiCallMs() const { return last_dxgi_call_ms_; }
 
     [[nodiscard]] IDXGISwapChain3* Get() const { return swapchain_.Get(); }
     [[nodiscard]] std::uint32_t Width() const { return width_; }
@@ -129,6 +133,8 @@ private:
     std::uint64_t presents_ = 0;
     std::uint64_t skipped_ = 0;
     bool last_present_paced_ = false;
+    std::uint64_t last_queue_mutex_wait_ms_ = 0;
+    std::uint64_t last_dxgi_call_ms_ = 0;
     // One line the first time a flip is paced, then nothing: see Present().
     int paced_logged_ = 0;
     // The gate's last refusal, so a hung device is one log line and not 60 a

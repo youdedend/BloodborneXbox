@@ -27,6 +27,7 @@
 #include "host/window.h"
 #include "xbox/platform/host_fs.h"
 #include <malloc.h>
+#include <sched.h>
 #include <windows.h>
 #elif defined(_WIN32)
 #include <direct.h>
@@ -333,6 +334,16 @@ void host_thread_background() {
 }
 
 unsigned host_cpu_threads() {
+#if defined(BBX_UWP)
+    // Honor the Xbox CPU partition (`guest_core_mask`) reported by
+    // winpthreads_shim::sched_getaffinity so guest thread pools size to the
+    // capped guest cores (default 4) instead of all host cores.
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) > 0) {
+        return static_cast<unsigned>(CPU_COUNT(&set));
+    }
+#endif
 #if defined(_WIN32)
     // (A process whose threads span processor groups gets no mask: then the system's count.)
     DWORD_PTR process = 0, system = 0;

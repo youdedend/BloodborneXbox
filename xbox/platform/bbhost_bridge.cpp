@@ -88,6 +88,7 @@
 #include "hle/hle.h"
 #include "engine/option_rows.h"
 #include "hle/modules.h"
+#include "pthread.h"
 #include "host/frame_stats.h"
 #include "host/gxvk_lists.h"
 #include "host/perf_meter.h"
@@ -1588,8 +1589,11 @@ bool StartGuest(const GuestRequest& req) {
     // Commit 2 MiB of the 8 MiB stack upfront (flags = 0 -> dwStackSize is
     // initial commit while PE /STACK:8388608 sets reserve) so Bloodborne's
     // unprobed PS4 frames (>4 KiB) cannot leap past Windows' guard page.
+    // Create suspended so affinity (`guest_core_mask`) and priority are pinned
+    // BEFORE GuestMain runs a single instruction (never touching OS Core 0/1).
     constexpr std::size_t kGuestInitialCommit = 2u << 20;
-    const HANDLE thread = CreateThread(nullptr, kGuestInitialCommit, GuestMain, &launch, 0, nullptr);
+    const HANDLE thread = CreateThread(nullptr, kGuestInitialCommit, GuestMain, &launch,
+                                       CREATE_SUSPENDED, nullptr);
     if (thread == nullptr) {
         g_running.store(false);
         SetBootPhase("");
@@ -1604,10 +1608,21 @@ bool StartGuest(const GuestRequest& req) {
         unload_elf(&g_image);
         return false;
     }
+    const std::uint64_t gmask = bbx::winpthreads::GuestCoreMask();
+    if (gmask != 0) {
+        (void)::SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(gmask));
+    }
     (void)::SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
+    (void)::ResumeThread(thread);
     CloseHandle(thread);  // the guest runs to _start's return; the handle is not needed
     return true;
 }
+
+void SetMaxCpBacklog(std::uint32_t max_backlog) {
+    hle_gnm_set_max_cp_backlog(max_backlog);
+}
+
+std::uint64_t CpBacklog() { return hle_gnm_cp_backlog(); }
 
 std::string ShaderCacheLine() { return g_shader_cache.Report(); }
 
@@ -1649,6 +1664,8 @@ bool StartGuest(const GuestRequest& req) {
 bool Running() { return false; }
 std::string BootPhaseText() { return {}; }
 bool GuestExitedEarly() { return false; }
+void SetMaxCpBacklog(std::uint32_t max_backlog) { (void)max_backlog; }
+std::uint64_t CpBacklog() { return 0; }
 std::string ShaderCacheLine() { return "no cache: the guest runtime is not linked into this build"; }
 bool ShaderCacheLookup(std::uint64_t key, const std::uint8_t** bytes, std::uint32_t* size,
                        std::uint32_t* raw_size) {

@@ -391,11 +391,22 @@ std::string FormatGpuFrameDiag(const GpuFrameDiag& diag) {
         static_cast<unsigned long long>(diag.slabs_resident), diag.guest_frames,
         diag.guest_frames_dropped);
     std::string out = line;
-    if (diag.submit_ms != 0 || diag.dxgi_present_ms != 0) {
-        char split[80];
-        std::snprintf(split, sizeof(split), "; end_frame split submit %llu ms + dxgi %llu ms",
-                      static_cast<unsigned long long>(diag.submit_ms),
-                      static_cast<unsigned long long>(diag.dxgi_present_ms));
+    if (diag.submit_ms != 0 || diag.dxgi_present_ms != 0 ||
+        diag.queue_mutex_wait_ms != 0 || diag.dxgi_call_ms != 0) {
+        char split[128];
+        if (diag.queue_mutex_wait_ms != 0 || diag.dxgi_call_ms != 0) {
+            std::snprintf(
+                split, sizeof(split),
+                "; end_frame split submit %llu ms + dxgi %llu ms (qmu %llu ms + call %llu ms)",
+                static_cast<unsigned long long>(diag.submit_ms),
+                static_cast<unsigned long long>(diag.dxgi_present_ms),
+                static_cast<unsigned long long>(diag.queue_mutex_wait_ms),
+                static_cast<unsigned long long>(diag.dxgi_call_ms));
+        } else {
+            std::snprintf(split, sizeof(split), "; end_frame split submit %llu ms + dxgi %llu ms",
+                          static_cast<unsigned long long>(diag.submit_ms),
+                          static_cast<unsigned long long>(diag.dxgi_present_ms));
+        }
         out += split;
     }
     if (diag.vs_key != 0 || diag.ps_key != 0) {

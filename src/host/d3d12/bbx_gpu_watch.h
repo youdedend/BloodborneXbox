@@ -250,7 +250,9 @@ struct GpuFrameDiag {
     long removed_reason = 0;          // GetDeviceRemovedReason(), 0 when S_OK
     PresentOutcome present = PresentOutcome::kPresented;
     std::uint64_t submit_ms = 0;      // CloseAndSubmit() wall clock (optional split)
-    std::uint64_t dxgi_present_ms = 0;  // IDXGISwapChain3::Present() wall clock
+    std::uint64_t dxgi_present_ms = 0;  // IDXGISwapChain3::Present() wrapper wall clock
+    std::uint64_t queue_mutex_wait_ms = 0;  // wait on Device::QueueMutex() before Present()
+    std::uint64_t dxgi_call_ms = 0;         // raw IDXGISwapChain3::Present() driver wall clock
 };
 
 // One line, no allocation beyond the string: the log has one line's budget.

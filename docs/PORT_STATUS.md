@@ -29,7 +29,7 @@ What that number is made of, and what was fixed to get it:
 * **Zero-PC diagnostics**: the log tail on the LAN at `http://<xbox-ip>:8080/logs`,
   read-only, opt-out in the ini, `privateNetworkClientServer` in the manifest.
 * **CI**: ninja `-k 0`, and the playbook's audit runs against the *packed* manifest.
-* **469 host tests** (was 464): adds `WinVmFaultRetryTracker` cap/reset tests (breaking out of stuck same-`(rip, addr)` VEH page-fault loops after 2 retries), lock-free `GpuProgressWatch::SampleNonBlocking` + `FormatDescribeTo` + concurrent stress tests, and `EvaluateUiPresentWatchdog` 3,000 ms stall/re-arm tests.
+* **479 host tests** (was 469): adds `resource_caps_test` (8 tests for Xbox CPU core partitioning across 1/4/6/7/8/16-core & sparse masks, `ClampGuestAffinityMask` fallback, heavy guest worker pool classification, and `PresentLatencyTripwire` 500 ms cooldown / 2x>1000 ms / single `max_present_ms_abort` abort), `[xbox]` default INI key test (`tests/ini_test.cpp`), and `queue_mutex_wait_ms` + raw `dxgi_call_ms` diagnostic formatting test (`tests/gpu_watch_test.cpp`).
 
 Still not verified: anything that needs a TV. `docs/NEXT_CONSOLE_TEST.md` is the
 fifteen-minute checklist for the next physical run.
@@ -608,7 +608,7 @@ run has to show before "boots" may be written down.
 
 ## Verified here (build machine)
 
-* **469 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
+* **479 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
   stream, untile, precompile, barriers, dump layout, ini, launcher, chords/keyboard, overlay, spill,
   guest-memory ledger (W^X), caps, PSO cache, tessellation policy, display plan, the shader manifest,
   the GPU-progress watch (`tests/gpu_watch_test.cpp`: stall, hang, idle-is-not-silence, the present

@@ -1,5 +1,8 @@
 #include "hle/common.h"
 
+#include <chrono>
+#include <thread>
+
 #include "core/portable.h"
 #include "engine/graphics_patch.h"
 #include "engine/rebirth.h"
@@ -424,6 +427,16 @@ GUEST_ABI int hle_gnm_submit(unsigned count, void** dcb, unsigned* dcb_bytes, vo
 }
 GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_bytes, void** ccb, unsigned* ccb_bytes,
                                  int handle, int buffer, unsigned, std::int64_t arg) {
+#if defined(BBX_UWP)
+    // Hard cross-queue flip backpressure on Xbox UWP: yield in 4 ms steps while
+    // aggregate CP backlog is at/above [xbox] max_cp_backlog (bounded to 256 ms
+    // so an async compute queue waiting on a graphics flip label cannot deadlock;
+    // queue 0 itself enforces the strict FIFO CV wait inside hle_gnm_submit_async).
+    const std::uint64_t max_b = hle_gnm_max_cp_backlog();
+    for (int wait_i = 0; wait_i < 64 && hle_gnm_cp_backlog() >= max_b; ++wait_i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+#endif
     const std::uint64_t tl_looked = hle_video_note_flip_call(arg);
     const std::uint64_t tl_call = g_flip_tl ? tl_now() : 0;
     std::uint64_t tl_n = 0;

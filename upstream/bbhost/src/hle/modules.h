@@ -92,6 +92,10 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
 void hle_gnm_explain_table(std::uint64_t va, std::size_t bytes);
 void hle_gnm_cp_drain();
 std::uint64_t hle_gnm_cp_backlog();
+// Hard cap on queued command processor submissions per queue (and guest flip
+// backpressure). Defaults to 2 on Xbox UWP, 10 on desktop.
+void hle_gnm_set_max_cp_backlog(std::uint64_t limit);
+std::uint64_t hle_gnm_max_cp_backlog();
 // The game's flips (sceGnmSubmitAndFlip) so far: the next one is `stall:`'s
 // "flip #N" with this N.
 std::uint64_t hle_gnm_flip_calls();

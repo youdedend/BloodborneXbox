@@ -33,6 +33,18 @@ typedef struct {
     do { if ((cpu) >= 0 && (cpu) < CPU_SETSIZE) (set)->bits[(cpu) / 64] &= ~(1ull << ((cpu) % 64)); } while (0)
 #define CPU_ISSET(cpu, set) \
     ((cpu) >= 0 && (cpu) < CPU_SETSIZE && (((set)->bits[(cpu) / 64] >> ((cpu) % 64)) & 1ull) != 0)
+static inline int bbx_cpu_count(const cpu_set_t* set) {
+    int count = 0;
+    for (int i = 0; i < 16; ++i) {
+        unsigned long long v = set->bits[i];
+        while (v != 0) {
+            v &= (v - 1ull);
+            ++count;
+        }
+    }
+    return count;
+}
+#define CPU_COUNT(set) bbx_cpu_count(set)
 
 extern "C" {
 

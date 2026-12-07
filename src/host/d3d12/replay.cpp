@@ -1030,6 +1030,8 @@ Status Replay::EndFrame(bool vsync, std::atomic<const char*>* phase) {
     const auto t_p1 = std::chrono::steady_clock::now();
     last_dxgi_present_ms_ = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(t_p1 - t_p0).count());
+    last_queue_mutex_wait_ms_ = swapchain_->LastQueueMutexWaitMs();
+    last_dxgi_call_ms_ = swapchain_->LastDxgiCallMs();
     if (present != Status::kOk) { return present; }
     last_frame_presented_ = swapchain_->Presents() > presents_before;
     last_frame_paced_ = swapchain_->LastPresentPaced();

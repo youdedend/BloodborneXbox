@@ -105,6 +105,7 @@ struct D3d12Session::Impl {
     std::atomic<const char*> gpu_mutex_owner{"none"};
     bool last_waitable_paced = false;
     bool last_frame_presented = false;
+    D3d12Session::FrameTiming last_frame_timing{};
 
     // The guest's memory (Slice 5B-1): the page table and the lazily resident
     // slabs, and the binding host/gpu.h's implementation sees. The hooks are
@@ -397,6 +398,8 @@ struct D3d12Session::Impl {
         diag.present = outcome;
         diag.submit_ms = replay.LastSubmitMs();
         diag.dxgi_present_ms = replay.LastDxgiPresentMs();
+        diag.queue_mutex_wait_ms = replay.LastQueueMutexWaitMs();
+        diag.dxgi_call_ms = replay.LastDxgiCallMs();
         diag_prev_draws = diag.draws;
         diag_prev_dispatches = diag.dispatches;
         const bool dump_ring = d3d12::GpuSubmitRingDumpWanted(diag);
@@ -753,6 +756,7 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     }
     impl.last_waitable_paced = false;
     impl.last_frame_presented = false;
+    impl.last_frame_timing = {};
     // Gate recording & Present on the DXGI frame-latency waitable object outside
     // all GPU mutexes so Present() never hits an exhausted compositor flip queue.
     impl.present_phase.store("WaitFrameLatency", std::memory_order_relaxed);
@@ -935,6 +939,12 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - end_frame_started)
             .count());
+    impl.last_frame_timing.ran_end_frame = true;
+    impl.last_frame_timing.end_frame_ms = end_frame_ms;
+    impl.last_frame_timing.submit_ms = impl.replay.LastSubmitMs();
+    impl.last_frame_timing.dxgi_present_ms = impl.replay.LastDxgiPresentMs();
+    impl.last_frame_timing.queue_mutex_wait_ms = impl.replay.LastQueueMutexWaitMs();
+    impl.last_frame_timing.dxgi_call_ms = impl.replay.LastDxgiCallMs();
     if (present_direct_rt != nullptr) {
         impl.retired_present_targets.push_back(
             {std::move(present_direct_rt), impl.device.SubmittedValue()});
@@ -1097,6 +1107,10 @@ bool D3d12Session::LastFramePaced() const {
 
 bool D3d12Session::LastFramePresented() const {
     return impl_ != nullptr && impl_->last_frame_presented;
+}
+
+D3d12Session::FrameTiming D3d12Session::LastFrameTiming() const {
+    return impl_ != nullptr ? impl_->last_frame_timing : FrameTiming{};
 }
 
 void D3d12Session::PollHealth() {

@@ -94,6 +94,17 @@ public:
     [[nodiscard]] bool DeviceLost() const;
     [[nodiscard]] bool LastFramePaced() const;
     [[nodiscard]] bool LastFramePresented() const;
+    // Wall-clock split of the most recent Present() that ran EndFrame()
+    // (`ran_end_frame == false` when skipped at the waitable latency gate).
+    struct FrameTiming {
+        bool ran_end_frame = false;
+        std::uint64_t end_frame_ms = 0;
+        std::uint64_t submit_ms = 0;
+        std::uint64_t dxgi_present_ms = 0;
+        std::uint64_t queue_mutex_wait_ms = 0;
+        std::uint64_t dxgi_call_ms = 0;
+    };
+    [[nodiscard]] FrameTiming LastFrameTiming() const;
     // Actively poll the GPU fence progress watch (safe from the telemetry thread
     // even when ui-main or guest threads are stuck inside D3D12/DXGI).
     void PollHealth();

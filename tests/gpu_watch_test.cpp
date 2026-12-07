@@ -572,3 +572,16 @@ TEST(GpuWatchSampleNonBlockingConcurrentStress) {
     writer.join();
     CHECK(watch.Hung());
 }
+
+TEST(GpuFrameDiagIncludesQueueMutexAndRawDxgiSplit) {
+    GpuFrameDiag diag{};
+    diag.frame = 964;
+    diag.end_frame_ms = 1694;
+    diag.submit_ms = 58;
+    diag.dxgi_present_ms = 1635;
+    diag.queue_mutex_wait_ms = 12;
+    diag.dxgi_call_ms = 1623;
+    const std::string line = FormatGpuFrameDiag(diag);
+    CHECK(line.find("end_frame split submit 58 ms + dxgi 1635 ms (qmu 12 ms + call 1623 ms)") !=
+          std::string::npos);
+}

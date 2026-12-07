@@ -118,6 +118,11 @@ struct PerfSnapshot {
 // empty when expired.
 [[nodiscard]] std::string ActiveToastMessage();
 
+// Hard CP submission backlog limit (from [xbox] max_cp_backlog in bbxbox.ini)
+// and live aggregate backlog reading for slow-present diagnostics.
+void SetMaxCpBacklog(std::uint32_t max_backlog);
+[[nodiscard]] std::uint64_t CpBacklog();
+
 // The baked console shaders (<dump>/bbx_shaders.cache), once StartGuest has
 // loaded them: one line for the HUD, and a look-up by interface hash for the
 // pipeline that needs the program. False when the cache did not validate, with

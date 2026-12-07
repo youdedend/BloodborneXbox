@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdint>
 #include <ctime>
 
 // --- types -----------------------------------------------------------------
@@ -154,4 +155,11 @@ int pthread_sigmask(int how, const sigset_t* set, sigset_t* oldset);
 // the calling thread. Returns 0, or the step that failed in `why`.
 namespace bbx::winpthreads {
 int SelfTest(char* why, std::size_t len);
+// Strict Xbox CPU affinity partitioning: restricts all newly created shimmed
+// guest threads, `sched_getaffinity()`, `sched_setaffinity()`, and
+// `pthread_setaffinity_np()` to `guest_core_mask` (0 = unrestricted).
+void ConfigureGuestAffinity(std::uint64_t guest_core_mask);
+[[nodiscard]] std::uint64_t GuestCoreMask();
+// Live count of running shimmed guest pthreads (lock-free).
+[[nodiscard]] std::uint32_t ActiveGuestThreadCount();
 }

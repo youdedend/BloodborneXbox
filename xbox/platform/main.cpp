@@ -49,6 +49,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/host/core/bbx_resource_caps.h"
 #include "src/host/d3d12/bbx_cache.h"
 #include "src/host/d3d12/bbx_gpu_watch.h"
 #include "src/host/d3d12/bbx_present.h"
@@ -160,6 +161,75 @@ std::atomic<std::uint64_t> g_hang_exit_started_ms{0};
 std::atomic<std::uint64_t> g_last_present_tick_ms{0};
 std::atomic<std::uint64_t> g_last_ui_heartbeat_ms{0};
 
+// Strict Xbox CPU affinity partitioning (Core 0 = watchdog + dead-man switch,
+// Core 1 = UI/Present + telemetry, remaining capped cores = guest + background
+// host workers). Updated atomically on startup and again after LoadSettings().
+std::atomic<std::uint64_t> g_process_core_mask{0};
+std::atomic<std::uint64_t> g_os_ui_core_mask{0};
+std::atomic<std::uint64_t> g_watchdog_core_mask{0};
+std::atomic<std::uint64_t> g_ui_core_mask{0};
+std::atomic<std::uint64_t> g_guest_core_mask{0};
+std::atomic<std::uint32_t> g_cpu_partition_gen{0};
+
+// [xbox] resource caps loaded from bbxbox.ini (safe Series S defaults).
+std::uint32_t g_xbox_reserve_os_cores = bbx::core::kDefaultReserveOsCores;
+std::uint32_t g_xbox_guest_max_cores = bbx::core::kDefaultGuestMaxCores;
+std::uint32_t g_xbox_max_cp_backlog = bbx::core::kDefaultMaxCpBacklog;
+std::uint64_t g_xbox_max_present_ms_abort = bbx::core::kDefaultMaxPresentMsAbort;
+bbx::core::PresentLatencyTripwire g_present_tripwire{bbx::core::kDefaultMaxPresentMsAbort};
+
+void SetWatchdogPriorityCurrentThread() {
+    if (!::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)) {
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+void ApplyCpuPartition(std::uint32_t reserve_os_cores, std::uint32_t guest_max_cores,
+                       bool pin_caller_as_ui, bool log_result) {
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    std::uint64_t raw_mask = 0;
+    if (::GetProcessAffinityMask(::GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0) {
+        raw_mask = static_cast<std::uint64_t>(proc_mask);
+    } else {
+        SYSTEM_INFO info{};
+        ::GetSystemInfo(&info);
+        const DWORD n = info.dwNumberOfProcessors > 64u ? 64u : info.dwNumberOfProcessors;
+        raw_mask = (n == 64u) ? ~0ull : ((n > 0u) ? ((1ull << n) - 1ull) : 1ull);
+    }
+    const bbx::core::CpuAffinityPartition part =
+        bbx::core::ComputeCpuAffinityPartition(raw_mask, reserve_os_cores, guest_max_cores);
+    g_process_core_mask.store(part.process_mask, std::memory_order_relaxed);
+    g_os_ui_core_mask.store(part.os_ui_mask, std::memory_order_relaxed);
+    g_watchdog_core_mask.store(part.watchdog_mask, std::memory_order_relaxed);
+    g_ui_core_mask.store(part.ui_mask, std::memory_order_relaxed);
+    g_guest_core_mask.store(part.guest_core_mask, std::memory_order_release);
+    bbx::winpthreads::ConfigureGuestAffinity(part.guest_core_mask);
+    g_cpu_partition_gen.fetch_add(1u, std::memory_order_release);
+
+    if (pin_caller_as_ui && part.ui_mask != 0) {
+        (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                      static_cast<DWORD_PTR>(part.ui_mask));
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    if (log_result) {
+        bbx::platform::LogMirroredMessage(
+            bbx::platform::Level::kInfo,
+            "xbox cpu partition: total=%u process_mask=0x%llx os_ui_mask=0x%llx "
+            "(reserved=%u, watchdog_mask=0x%llx, ui_mask=0x%llx) "
+            "guest_core_mask=0x%llx (guest_cores=%u, cap=%u, reserve_req=%u)",
+            static_cast<unsigned>(part.total_cores),
+            static_cast<unsigned long long>(part.process_mask),
+            static_cast<unsigned long long>(part.os_ui_mask),
+            static_cast<unsigned>(part.reserved_cores),
+            static_cast<unsigned long long>(part.watchdog_mask),
+            static_cast<unsigned long long>(part.ui_mask),
+            static_cast<unsigned long long>(part.guest_core_mask),
+            static_cast<unsigned>(part.guest_cores),
+            static_cast<unsigned>(guest_max_cores),
+            static_cast<unsigned>(reserve_os_cores));
+    }
+}
+
 [[nodiscard]] bool GuestActiveForWatchdog() {
     return bbx::bridge::Running() || g_guest_launching.load(std::memory_order_acquire);
 }
@@ -217,8 +287,11 @@ void EmergencyExitOnGpuHang(const char* reason, const char* detail) {
         }
     }
     (void)off;
+    // Write LocalState ONLY (skip USB E: mirror in emergency exit so a stalled
+    // removable drive can never block termination). Even if LocalState flush
+    // stalls under kernel pressure, the separate Core-0 TIME_CRITICAL
+    // ScopedDeadManThread terminates unconditionally after 350 ms.
     bbx::platform::LogEmergencyWriteLocal(block);
-    bbx::platform::LogEmergencyWriteMirror(block);
     ::TerminateProcess(::GetCurrentProcess(), 1u);
     std::_Exit(1);
 }
@@ -465,10 +538,23 @@ public:
               } catch (const winrt::hresult_error&) {
               }
               const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
-              // Keep periodic WinRT/USB/toolhelp telemetry below HIGHEST; the
-              // dedicated lock-free ScopedWatchdogThread owns HIGHEST priority
-              // so WinRT MemoryManager IPC or USB log writes can never stall
-              // GPU-hang or UI-freeze detection.
+              // Pin periodic WinRT/USB/toolhelp telemetry to the dedicated UI
+              // core (Core 1) at ABOVE_NORMAL; ScopedWatchdogThread and
+              // ScopedDeadManThread own Core 0 at TIME_CRITICAL so WinRT IPC or
+              // USB log writes can never stall GPU-hang or UI-freeze detection.
+              std::uint32_t seen_part_gen = 0;
+              auto sync_affinity = [&]() {
+                  const std::uint32_t gen = g_cpu_partition_gen.load(std::memory_order_acquire);
+                  if (gen != seen_part_gen) {
+                      seen_part_gen = gen;
+                      const std::uint64_t mask = g_ui_core_mask.load(std::memory_order_relaxed);
+                      if (mask != 0) {
+                          (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                                        static_cast<DWORD_PTR>(mask));
+                      }
+                  }
+              };
+              sync_affinity();
               (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
               (void)pthread_setname_np(pthread_self(), "telemetry");
               Steps().RegisterThread(tid, "telemetry");
@@ -497,6 +583,7 @@ public:
                   lock, std::chrono::milliseconds(250),
                   [this]() { return stop_; })) {
                   lock.unlock();
+                  sync_affinity();
                   const auto now = std::chrono::steady_clock::now();
                   const auto tick_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                            now - last_tick)
@@ -587,20 +674,96 @@ private:
     std::thread thread_;
 };
 
+// Dedicated 2nd-stage dead-man's-switch thread pinned to Core 0 at
+// THREAD_PRIORITY_TIME_CRITICAL (fallback HIGHEST). Performs ZERO I/O, ZERO
+// locks, ZERO WinRT, ZERO logging, and ZERO heap allocation — its sole job is
+// to terminate the process within 350 ms if ScopedWatchdogThread, ui-main, or
+// FatalFlushAndTerminate() ever blocks inside disk/USB FlushFileBuffers during
+// an emergency shutdown.
+class ScopedDeadManThread {
+public:
+    ScopedDeadManThread()
+        : thread_([this]() {
+              std::uint32_t seen_part_gen = 0;
+              auto sync_affinity = [&]() {
+                  const std::uint32_t gen = g_cpu_partition_gen.load(std::memory_order_acquire);
+                  if (gen != seen_part_gen) {
+                      seen_part_gen = gen;
+                      const std::uint64_t mask =
+                          g_watchdog_core_mask.load(std::memory_order_relaxed);
+                      if (mask != 0) {
+                          (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                                        static_cast<DWORD_PTR>(mask));
+                      }
+                  }
+              };
+              sync_affinity();
+              SetWatchdogPriorityCurrentThread();
+              (void)pthread_setname_np(pthread_self(), "deadman");
+
+              while (!stop_.load(std::memory_order_acquire)) {
+                  ::Sleep(100);
+                  if (stop_.load(std::memory_order_acquire)) break;
+                  sync_affinity();
+                  const std::uint64_t now_ms =
+                      static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
+                  const std::uint64_t hang_started =
+                      g_hang_exit_started_ms.load(std::memory_order_acquire);
+                  if (hang_started != 0 && now_ms >= hang_started &&
+                      (now_ms - hang_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
+                  }
+                  const std::uint64_t log_halt_started =
+                      bbx::platform::LogEmergencyStartedMs();
+                  if (log_halt_started != 0 && now_ms >= log_halt_started &&
+                      (now_ms - log_halt_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
+                  }
+              }
+          }) {}
+
+    ~ScopedDeadManThread() { Stop(); }
+    ScopedDeadManThread(const ScopedDeadManThread&) = delete;
+    ScopedDeadManThread& operator=(const ScopedDeadManThread&) = delete;
+
+    void Stop() {
+        stop_.store(true, std::memory_order_release);
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
 // Dedicated 100% lock-free, allocation-free, WinRT-free hardware freeze
-// watchdog at THREAD_PRIORITY_HIGHEST. Unlike ScopedTelemetryThread, this loop
-// NEVER touches log_mutex, SRWLock, std::mutex, condition_variable, WinRT
-// MemoryManager IPC, CreateToolhelp32Snapshot, Steps(), or the C++ heap.
-// If any emergency flush stalls >350 ms, the OS scheduler stalls >=6,000 ms,
-// `gpu_watch` latches a 1,500 ms fence hang / device-removed fence, or either
-// `last_ui_heartbeat_ms` / `last_present_tick_ms` goes silent >3,000 ms while
-// the guest is running and visible, it writes a single unbuffered emergency
-// line and calls TerminateProcess(GetCurrentProcess(), 1).
+// watchdog pinned to Core 0 at THREAD_PRIORITY_TIME_CRITICAL (fallback HIGHEST).
+// Unlike ScopedTelemetryThread, this loop NEVER touches log_mutex, SRWLock,
+// std::mutex, condition_variable, WinRT MemoryManager IPC,
+// CreateToolhelp32Snapshot, Steps(), or the C++ heap. If emergency log flushing
+// inside EmergencyExitOnGpuHang ever stalls, ScopedDeadManThread (separate
+// Core-0 thread with zero I/O) kills the process after 350 ms.
 class ScopedWatchdogThread {
 public:
     ScopedWatchdogThread()
         : thread_([this]() {
-              (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+              std::uint32_t seen_part_gen = 0;
+              auto sync_affinity = [&]() {
+                  const std::uint32_t gen = g_cpu_partition_gen.load(std::memory_order_acquire);
+                  if (gen != seen_part_gen) {
+                      seen_part_gen = gen;
+                      const std::uint64_t mask =
+                          g_watchdog_core_mask.load(std::memory_order_relaxed);
+                      if (mask != 0) {
+                          (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                                        static_cast<DWORD_PTR>(mask));
+                      }
+                  }
+              };
+              sync_affinity();
+              SetWatchdogPriorityCurrentThread();
               (void)pthread_setname_np(pthread_self(), "watchdog");
               std::uint64_t last_tick_ms =
                   static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
@@ -610,6 +773,7 @@ public:
               while (!stop_.load(std::memory_order_acquire)) {
                   ::Sleep(250);
                   if (stop_.load(std::memory_order_acquire)) break;
+                  sync_affinity();
 
                   const std::uint64_t now_ms =
                       static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
@@ -1140,6 +1304,7 @@ void StartShaderBake(bool start_after, bool force_rebuild) {
     bake_req.out_dir = data_dir;
     bake_req.max_workers = 0;  // auto (up to 2 translation workers; serialized DXC)
     bake_req.force_rebuild = force_rebuild;
+    bake_req.worker_affinity_mask = g_guest_core_mask.load(std::memory_order_acquire);
 
     bbx::platform::LogMirroredMessage(
         bbx::platform::Level::kInfo,
@@ -1155,9 +1320,12 @@ void StartShaderBake(bool start_after, bool force_rebuild) {
     RefreshLauncher();
 
     g_session.bake_thread = std::thread([bake_req]() {
-        // Playbook Rule #13: keep background workers below normal priority so
-        // Xbox OS, compositor, present (ABOVE_NORMAL), and audio keep headroom.
-        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        // Pin background shader-baker off OS/UI/watchdog cores at LOWEST priority.
+        const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+        if (gmask != 0) {
+            (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+        }
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
         (void)pthread_setname_np(pthread_self(), "shader-baker");
         Steps().RegisterThread(tid, "shader-baker");
@@ -1245,7 +1413,12 @@ void StartUsbTask(UsbTaskKind kind) {
 
     g_session.usb_sync_thread = std::thread(
         [kind, local_state, data_dir, usb_root, import_roots = std::move(import_roots)]() {
-            ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+            if (gmask != 0) {
+                (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                              static_cast<DWORD_PTR>(gmask));
+            }
+            (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
             const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
             (void)pthread_setname_np(pthread_self(), "usb-sync");
             Steps().RegisterThread(tid, "usb-sync");
@@ -1294,7 +1467,11 @@ void LaunchGuestAsync(bbx::bridge::GuestRequest req, bool clear_banner_on_ok) {
     g_session.launch_ok = false;
     g_session.launch_clear_banner = clear_banner_on_ok;
     g_session.launch_thread = std::thread([req = std::move(req)]() {
-        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+        if (gmask != 0) {
+            (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+        }
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         const std::uint32_t tid = ::GetCurrentThreadId();
         Steps().RegisterThread(tid, "guest-launch");
         bbx::platform::BootGuardStage(bbx::platform::boot_stage::kGuest);
@@ -2443,6 +2620,62 @@ void DrawFrame() {
                     bbx::platform::BootGuardStage(bbx::platform::boot_stage::kPresent);
                 }
             }
+            if (GuestActiveForWatchdog()) {
+                const bbx::platform::D3d12Session::FrameTiming ft =
+                    g_session.gpu->LastFrameTiming();
+                if (ft.ran_end_frame) {
+                    const bbx::core::PresentLatencyAction act =
+                        g_present_tripwire.Observe(ft.end_frame_ms, ft.dxgi_present_ms);
+                    if (act.abort) {
+                        const std::uint64_t cp_bl = bbx::bridge::CpBacklog();
+                        const std::uint32_t gthreads =
+                            bbx::winpthreads::ActiveGuestThreadCount();
+                        char detail[384];
+                        std::snprintf(
+                            detail, sizeof(detail),
+                            "present tripwire ABORT: latency=%llu ms (end_frame=%llu ms, "
+                            "submit=%llu ms, dxgi=%llu ms [qmu=%llu ms + call=%llu ms], "
+                            "cp_backlog=%llu, active_guest_threads=%u, "
+                            "consecutive_over_1000ms=%u, max_present_ms_abort=%llu ms)\n",
+                            static_cast<unsigned long long>(act.latency_ms),
+                            static_cast<unsigned long long>(ft.end_frame_ms),
+                            static_cast<unsigned long long>(ft.submit_ms),
+                            static_cast<unsigned long long>(ft.dxgi_present_ms),
+                            static_cast<unsigned long long>(ft.queue_mutex_wait_ms),
+                            static_cast<unsigned long long>(ft.dxgi_call_ms),
+                            static_cast<unsigned long long>(cp_bl),
+                            static_cast<unsigned>(gthreads),
+                            static_cast<unsigned>(act.consecutive_slow),
+                            static_cast<unsigned long long>(g_present_tripwire.SingleAbortMs()));
+                        EmergencyExitOnGpuHang(act.abort_reason, detail);
+                    } else if (act.warn) {
+                        const std::uint64_t cp_bl = bbx::bridge::CpBacklog();
+                        const std::uint32_t gthreads =
+                            bbx::winpthreads::ActiveGuestThreadCount();
+                        bbx::platform::LogMirroredMessage(
+                            bbx::platform::Level::kWarn,
+                            "present tripwire: slow frame latency=%llu ms (end_frame=%llu ms, "
+                            "submit=%llu ms, dxgi=%llu ms [qmu=%llu ms + call=%llu ms], "
+                            "cp_backlog=%llu, active_guest_threads=%u, "
+                            "consecutive_over_1000ms=%u, cooldown=%u ms)",
+                            static_cast<unsigned long long>(act.latency_ms),
+                            static_cast<unsigned long long>(ft.end_frame_ms),
+                            static_cast<unsigned long long>(ft.submit_ms),
+                            static_cast<unsigned long long>(ft.dxgi_present_ms),
+                            static_cast<unsigned long long>(ft.queue_mutex_wait_ms),
+                            static_cast<unsigned long long>(ft.dxgi_call_ms),
+                            static_cast<unsigned long long>(cp_bl),
+                            static_cast<unsigned>(gthreads),
+                            static_cast<unsigned>(act.consecutive_slow),
+                            static_cast<unsigned>(act.cooldown_ms));
+                        if (act.cooldown && act.cooldown_ms > 0) {
+                            ::Sleep(act.cooldown_ms);
+                        }
+                    }
+                }
+            } else {
+                g_present_tripwire.Reset();
+            }
             return;
         }
         g_session.display_fault = std::string("present failed (") +
@@ -2767,6 +3000,27 @@ void LoadSettings() {
     g_session.model.stick_deadzone_percent = ParseIntClamped(
         bbx::platform::IniGet(g_session.ini, "controls.stick_deadzone_percent", "10"),
         10, 0, 20);
+
+    // Hard Xbox Series X|S resource caps protecting OS, DWM, UI, and watchdog cores.
+    g_xbox_reserve_os_cores = static_cast<std::uint32_t>(ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.reserve_os_cores", "2"), 2, 0, 4));
+    g_xbox_guest_max_cores = static_cast<std::uint32_t>(ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.guest_max_cores", "4"), 4, 1, 64));
+    g_xbox_max_cp_backlog = static_cast<std::uint32_t>(ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.max_cp_backlog", "2"), 2, 1, 16));
+    g_xbox_max_present_ms_abort = static_cast<std::uint64_t>(ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.max_present_ms_abort", "1800"), 1800, 600,
+        10000));
+    ApplyCpuPartition(g_xbox_reserve_os_cores, g_xbox_guest_max_cores,
+                      /*pin_caller_as_ui=*/true, /*log_result=*/true);
+    bbx::bridge::SetMaxCpBacklog(g_xbox_max_cp_backlog);
+    g_present_tripwire.Configure(g_xbox_max_present_ms_abort);
+    bbx::platform::LogMirroredMessage(
+        bbx::platform::Level::kInfo,
+        "xbox caps: max_cp_backlog=%u max_present_ms_abort=%llu ms "
+        "(warn=500 ms cooldown=50 ms, 2x>1000 ms abort)",
+        static_cast<unsigned>(g_xbox_max_cp_backlog),
+        static_cast<unsigned long long>(g_xbox_max_present_ms_abort));
 
     // Honor per-launch protocol overrides (`bbxbox:?cmd=... --fps=60 --res=900p`).
     {
@@ -3250,10 +3504,20 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         StartBootInstrumentation();
         bbx::platform::InstallLastChanceLogger();
 
-        // 5 s telemetry + 2-sample stall detector, dedicated lock-free HIGHEST
-        // hardware freeze watchdog, and 1 s pre-acquisition gate logger start
-        // immediately so nothing before the loop can block silently.
+        // Partition logical cores immediately using safe Series S defaults
+        // (re-applied and logged after bbxbox.ini loads in LoadSettings()):
+        // Core 0 = dead-man switch + lock-free watchdog (TIME_CRITICAL),
+        // Core 1 = ui-main + telemetry (ABOVE_NORMAL),
+        // remaining capped cores = guest + background host workers.
+        ApplyCpuPartition(g_xbox_reserve_os_cores, g_xbox_guest_max_cores,
+                          /*pin_caller_as_ui=*/true, /*log_result=*/false);
+
+        // 5 s telemetry + 2-sample stall detector, 2nd-stage zero-I/O dead-man
+        // switch, dedicated lock-free TIME_CRITICAL hardware freeze watchdog,
+        // and 1 s pre-acquisition gate logger start immediately so nothing
+        // before the loop can block silently.
         ScopedTelemetryThread telemetry;
+        ScopedDeadManThread deadman_thread;
         ScopedWatchdogThread watchdog_thread;
         ScopedAcquireWatch acquire_watch;
 
@@ -4023,6 +4287,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         LaunchReturnFrontendUri();
         acquire_watch.Stop();
         watchdog_thread.Stop();
+        deadman_thread.Stop();
         telemetry.Stop();
         ShutdownDisplay();
         Steps().UnregisterThread(ui_tid);

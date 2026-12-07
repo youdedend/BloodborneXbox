@@ -69,3 +69,11 @@ TEST(DefaultIniIncludesGameplayGraphicsAndControlKeys) {
     CHECK(IniGet(ini, "graphics.camera_distance_percent") == "100");
     CHECK(IniGet(ini, "controls.stick_deadzone_percent") == "10");
 }
+
+TEST(DefaultIniIncludesXboxResourceCapKeys) {
+    const IniMap ini = ParseIni(DefaultIni());
+    CHECK(IniGet(ini, "xbox.reserve_os_cores") == "2");
+    CHECK(IniGet(ini, "xbox.guest_max_cores") == "4");
+    CHECK(IniGet(ini, "xbox.max_cp_backlog") == "2");
+    CHECK(IniGet(ini, "xbox.max_present_ms_abort") == "1800");
+}

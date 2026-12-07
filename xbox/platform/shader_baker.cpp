@@ -1136,7 +1136,16 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
         std::vector<std::thread> pool;
         pool.reserve(workers);
         for (std::uint32_t t = 0; t < workers; ++t) {
-            pool.emplace_back(analyse_worker);
+            pool.emplace_back([&] {
+#if defined(_WIN32)
+                if (req.worker_affinity_mask != 0) {
+                    (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                                  static_cast<DWORD_PTR>(req.worker_affinity_mask));
+                }
+                (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#endif
+                analyse_worker();
+            });
         }
         for (std::thread& th : pool) {
             if (th.joinable()) th.join();
@@ -1443,8 +1452,13 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     for (std::uint32_t w = 0; w < launched; ++w) {
         pool.emplace_back([&, w] {
 #if defined(_WIN32)
-            // Playbook Rule #13: keep background DXC bake workers below normal priority.
-            (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            // Keep background DXC bake workers strictly inside guest_core_mask
+            // at THREAD_PRIORITY_LOWEST so they never touch OS/UI/watchdog cores.
+            if (req.worker_affinity_mask != 0) {
+                (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                              static_cast<DWORD_PTR>(req.worker_affinity_mask));
+            }
+            (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
 #endif
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
             try { worker_fn(w); }
