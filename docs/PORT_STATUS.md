@@ -6,6 +6,34 @@ console versus only on the build machine.
 
 Last updated with the Xbox hardware rules folded in (`docs/ARCHITECTURE_XBOX_D3D12.md`).
 
+## 2026-12-06 playbook hardening: scorecard 14/14
+
+`scripts/xbox_preflight_audit.py` (the playbook's guardrail, now run by
+`tools/local_precheck.sh` on every push) reports **100% (14/14)** and **0 issues**.
+What that number is made of, and what was fixed to get it:
+
+* **The audit is clean.** Its 26 original hits were 24 vendored desktop arms of
+  `upstream/bbhost` (behind `#if defined(_WIN32)`/`#else`, which cannot compile
+  under `BBX_UWP`) and two of ours. Each desktop arm now carries
+  `xbox-audit-ignore: <reason>`, and `tools/check_console_memory.py` fails a bare
+  marker, so the escape hatch explains itself. The two real hits: the syntax-check
+  stub declared `CreateReservedResource`/`UpdateTileMappings` (deleted — a
+  reintroduced call is now a compile error), and a self-test status string.
+* **Crash-loop safe mode** (was MISS): `xbox/platform/boot_guard.{h,cpp}`,
+  `boot_guard.flag` in LocalState, two consecutive dead launches put the next one in
+  safe mode. `docs/console-ux.md` §6.
+* **10-foot theme** (was MISS): `xbox/platform/theme_tokens.h` + `docs/DESIGN.md`,
+  with a contrast table that found two real failures (tertiary grey at 3.75:1, blue
+  text at 3.9:1 on an elevated surface) and fixed both. Safe area, body size and the
+  hint bar are asserted at 720p/1080p/4K.
+* **Zero-PC diagnostics**: the log tail on the LAN at `http://<xbox-ip>:8080/logs`,
+  read-only, opt-out in the ini, `privateNetworkClientServer` in the manifest.
+* **CI**: ninja `-k 0`, and the playbook's audit runs against the *packed* manifest.
+* **447 host tests** (was 424): the guard, the log page and the theme.
+
+Still not verified: anything that needs a TV. `docs/NEXT_CONSOLE_TEST.md` is the
+fifteen-minute checklist for the next physical run.
+
 ## 2026-12-06 compact backing and retirement follow-up
 
 **Priorities 1–2 still require physical console acceptance; Priority 3 is deferred.**
