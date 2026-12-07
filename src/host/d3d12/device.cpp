@@ -468,25 +468,66 @@ void Device::Destroy() {
     tearing_supported_ = false;
     device_lost_.store(false, std::memory_order_release);
     watch_hung_.store(false, std::memory_order_release);
+    hang_cb_fired_.store(false, std::memory_order_release);
     watch_.Reset();
+    submit_ring_.Clear();
+}
+
+void Device::SetHangCallback(HangCallback cb, void* user) {
+    std::lock_guard<std::mutex> lk(hang_cb_mutex_);
+    hang_cb_ = cb;
+    hang_cb_user_ = user;
+}
+
+void Device::FireHangCallback(const char* detail) {
+    if (hang_cb_fired_.exchange(true, std::memory_order_acq_rel)) { return; }
+    HangCallback cb = nullptr;
+    void* user = nullptr;
+    {
+        std::unique_lock<std::mutex> lk(hang_cb_mutex_, std::try_to_lock);
+        if (!lk.owns_lock()) { return; }
+        cb = hang_cb_;
+        user = hang_cb_user_;
+    }
+    if (cb != nullptr) { cb(user, detail); }
 }
 
 std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count) {
+    GpuSubmitRecord meta{};
+    meta.kind = GpuSubmitKind::kUnknown;
+    meta.ops = count;
+    return ExecuteAndSignal(lists, count, meta);
+}
+
+std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count,
+                                       const GpuSubmitRecord& meta) {
     std::lock_guard<std::mutex> lk(signal_mutex_);
-    // A latched hang or a lost device refuses new work: the queue a wedged GPU
-    // holds must not grow, or the driver's own recovery never gets to run.
+    // A latched hang or a lost device refuses new work: check health *before*
+    // touching ID3D12CommandQueue so a queue silent >= 1500 ms never gets one
+    // more command list (which previously submitted fence N+1 after latching).
     if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
+    (void)SampleHealth();
+    if (Halted()) {
+        return submitted_.load(std::memory_order_acquire);
+    }
+    const std::uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
+    const std::uint64_t t0 = SteadyMs();
+    const std::uint64_t seq = submit_ring_.Begin(meta, value, t0);
+    // Publish `submitted_` before entering ExecuteCommandLists so the watchdog
+    // thread sees an in-flight submit even if SraKmd_arden blocks inside KMD.
+    submitted_.store(value, std::memory_order_release);
     if (lists != nullptr && count > 0) {
         graphics_->ExecuteCommandLists(count, lists);
     }
-    const std::uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
-    submitted_.store(value, std::memory_order_release);
     const HRESULT hr = graphics_->Signal(fence_.Get(), value);
+    const std::uint64_t t1 = SteadyMs();
+    const std::uint64_t elapsed = t1 >= t0 ? (t1 - t0) : 0;
+    submit_ring_.Complete(
+        seq, elapsed > 0xFFFFFFFEull ? 0xFFFFFFFEu : static_cast<std::uint32_t>(elapsed));
     if (FAILED(hr)) { NoteDeviceLost(hr); }
-    // Feed the watch on every submission: the presenting thread samples it once
-    // a frame, and the silence it measures starts here.
+    // Arm the watch's silence timer immediately if the queue went idle -> active.
     (void)SampleHealth();
     return value;
 }
@@ -496,10 +537,23 @@ std::uint64_t Device::Signal() {
     if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
+    (void)SampleHealth();
+    if (Halted()) {
+        return submitted_.load(std::memory_order_acquire);
+    }
+    GpuSubmitRecord meta{};
+    meta.kind = GpuSubmitKind::kSignal;
     const std::uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
+    const std::uint64_t t0 = SteadyMs();
+    const std::uint64_t seq = submit_ring_.Begin(meta, value, t0);
     submitted_.store(value, std::memory_order_release);
     const HRESULT hr = graphics_->Signal(fence_.Get(), value);
+    const std::uint64_t t1 = SteadyMs();
+    const std::uint64_t elapsed = t1 >= t0 ? (t1 - t0) : 0;
+    submit_ring_.Complete(
+        seq, elapsed > 0xFFFFFFFEull ? 0xFFFFFFFEu : static_cast<std::uint32_t>(elapsed));
     if (FAILED(hr)) { NoteDeviceLost(hr); }
+    (void)SampleHealth();
     return value;
 }
 
@@ -609,14 +663,43 @@ GpuHealthSample Device::SampleHealth() {
         idle.gate.why = "no device";
         return idle;
     }
+    const std::uint64_t raw_completed = fence_->GetCompletedValue();
+    if (raw_completed == kFenceDeviceRemoved) {
+        watch_hung_.store(true, std::memory_order_release);
+        NoteDeviceLost(DXGI_ERROR_DEVICE_REMOVED);
+        GpuHealthSample lost = watch_.Last();
+        lost.health = GpuHealth::kHung;
+        lost.latched = true;
+        lost.gate.present = false;
+        lost.gate.do_not_wait = true;
+        lost.gate.why = "device removed fence";
+        return lost;
+    }
+    const std::uint64_t completed = FenceForReclamation(raw_completed);
     const GpuHealthSample sample =
-        watch_.Sample(SteadyMs(), submitted_.load(std::memory_order_acquire), CompletedValue());
+        watch_.Sample(SteadyMs(), submitted_.load(std::memory_order_acquire), completed);
     if (sample.health == GpuHealth::kHung && !watch_hung_.exchange(true, std::memory_order_acq_rel)) {
-        // The watch is the authority on "the GPU stopped": latch the device out so
-        // every submission path and every present refuses, then let the watchdog
-        // exit the process with the reason in the log.
-        Log("gpu hung: %s", watch_.Describe().c_str());
-        NoteDeviceLost(kDeviceHung);
+        // Latch device_lost_ atomically *before* any logging or D3D12 call so
+        // every thread stops submitting immediately.
+        device_lost_.store(true, std::memory_order_release);
+        removed_reason_ = kDeviceHung;
+        char detail[3200];
+        const std::string desc = watch_.Describe();
+        const int head = std::snprintf(detail, sizeof(detail), "gpu hung: %s\n", desc.c_str());
+        const std::size_t off = (head > 0 && static_cast<std::size_t>(head) < sizeof(detail))
+                                    ? static_cast<std::size_t>(head)
+                                    : 0;
+        if (off + 1 < sizeof(detail)) {
+            (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, completed,
+                                        /*non_blocking=*/true);
+        }
+        // Fire the immediate hang callback first (when the guest is running,
+        // this flushes LocalState/USB once and calls TerminateProcess(1)
+        // without touching a wedged driver or waiting on guest threads).
+        FireHangCallback(detail);
+        // If the callback returned (e.g. launcher-only before guest launch),
+        // mirror the full hang description and 8-entry submit ring into errors.log.
+        bbx::platform::LogMirroredBlock(detail);
     }
     return sample;
 }
@@ -638,10 +721,27 @@ bool Device::WaitIdle() {
 void Device::NoteDeviceLost(HRESULT hr) {
     if (device_lost_.exchange(true, std::memory_order_acq_rel)) { return; }
     removed_reason_ = hr;
+    const std::uint64_t completed = CompletedValue();
+    char detail[3200];
+    const int head = std::snprintf(
+        detail, sizeof(detail),
+        "device lost: 0x%08lX (%s)\n",
+        static_cast<unsigned long>(hr), watch_.Describe().c_str());
+    const std::size_t off = (head > 0 && static_cast<std::size_t>(head) < sizeof(detail))
+                                ? static_cast<std::size_t>(head)
+                                : 0;
+    if (off + 1 < sizeof(detail)) {
+        (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, completed,
+                                    /*non_blocking=*/true);
+    }
+    FireHangCallback(detail);
     HRESULT reason = S_OK;
     if (device_) { reason = device_->GetDeviceRemovedReason(); }
-    Log("device lost: 0x%08lX (removed reason 0x%08lX); the title must be restarted",
+    bbx::platform::LogMirroredMessage(
+        bbx::platform::Level::kError,
+        "device lost: 0x%08lX (removed reason 0x%08lX); the title must be restarted",
         static_cast<unsigned long>(hr), static_cast<unsigned long>(reason));
+    bbx::platform::LogMirroredBlock(detail);
 }
 
 std::string Device::DescribeMemory() const { return budget_->Describe(); }

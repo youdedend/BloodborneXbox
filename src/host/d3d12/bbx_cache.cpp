@@ -335,4 +335,157 @@ std::vector<std::vector<std::string>> CacheImportParentDirs() {
     return {{"bbxbox", "cache"}, {"cache"}, {"bbxbox_cache"}};
 }
 
+namespace {
+
+bool IsPathSep(char ch) { return ch == '\\' || ch == '/'; }
+
+char AsciiLower(char ch) {
+    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+}
+
+bool HasDrivePrefix(const std::string& path) {
+    return path.size() >= 2 &&
+           ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+           path[1] == ':';
+}
+
+bool IsDriveRoot(const std::string& path) {
+    if (!HasDrivePrefix(path)) return false;
+    return path.size() == 2 || (path.size() == 3 && IsPathSep(path[2]));
+}
+
+bool IsSystemDrive(const std::string& path) {
+    if (!HasDrivePrefix(path)) return false;
+    const char drive = AsciiLower(path[0]);
+    return drive == 'c' || drive == 'q';
+}
+
+std::string TrimTrailingSeps(std::string path) {
+    while (path.size() > 1 && IsPathSep(path.back())) {
+        if (HasDrivePrefix(path) && path.size() == 3) {
+            break;  // keep `E:\`
+        }
+        path.pop_back();
+    }
+    if (HasDrivePrefix(path) && path.size() == 2) {
+        path.push_back('\\');
+    }
+    return path;
+}
+
+std::string CanonicalKey(const std::string& path) {
+    std::string trimmed = TrimTrailingSeps(path);
+    std::string key;
+    key.reserve(trimmed.size());
+    for (char ch : trimmed) {
+        key.push_back(ch == '/' ? '\\' : AsciiLower(ch));
+    }
+    return key;
+}
+
+bool IsProtectedAncestor(const std::string& path) {
+    const std::string key = CanonicalKey(path);
+    if (key.empty() || key == "\\") return true;
+    if (IsDriveRoot(key) && IsSystemDrive(key)) return true;
+    auto ends_with = [&key](const char* suffix) {
+        const std::size_t n = std::strlen(suffix);
+        return key.size() >= n && key.compare(key.size() - n, n, suffix) == 0;
+    };
+    if (ends_with("\\users") || ends_with("\\appdata") || ends_with("\\appdata\\local") ||
+        ends_with("\\packages") || ends_with("\\windows") || ends_with("\\data")) {
+        return true;
+    }
+    if (IsSystemDrive(key) && key.find("\\localstate") != std::string::npos) {
+        // Inside an AppContainer profile: never climb above `LocalState`.
+        return false;
+    }
+    if (IsSystemDrive(key) && (key.find("\\users\\") != std::string::npos ||
+                               key.find("\\data\\users") != std::string::npos)) {
+        return true;
+    }
+    return false;
+}
+
+bool IsLocalStateDir(const std::string& path) {
+    const std::string key = CanonicalKey(path);
+    const char* suffix = "\\localstate";
+    const std::size_t n = std::strlen(suffix);
+    return key.size() >= n && key.compare(key.size() - n, n, suffix) == 0;
+}
+
+std::string ParentDir(const std::string& path) {
+    const std::string trimmed = TrimTrailingSeps(path);
+    if (trimmed.empty() || trimmed == "/" || trimmed == "\\" || IsDriveRoot(trimmed)) {
+        return {};
+    }
+    if (IsLocalStateDir(trimmed)) {
+        return {};  // never climb above the package's LocalState sandbox
+    }
+    const std::size_t pos = trimmed.find_last_of("\\/");
+    if (pos == std::string::npos) return {};
+    if (pos == 0) return {};  // don't climb to POSIX root `/`
+    if (HasDrivePrefix(trimmed) && pos == 2) {
+        if (IsSystemDrive(trimmed)) return {};
+        return trimmed.substr(0, 3);
+    }
+    std::string parent = trimmed.substr(0, pos);
+    if (IsProtectedAncestor(parent)) return {};
+    return TrimTrailingSeps(parent);
+}
+
+std::string DriveRootOf(const std::string& path) {
+    if (!HasDrivePrefix(path) || IsSystemDrive(path)) return {};
+    std::string root;
+    root.push_back(path[0]);
+    root.push_back(':');
+    root.push_back('\\');
+    return root;
+}
+
+}  // namespace
+
+std::vector<std::string> BuildCacheImportRoots(const std::string& selected_dump,
+                                               const std::string& patch_dir,
+                                               const std::vector<std::string>& extra_roots) {
+    std::vector<std::string> out;
+    std::vector<std::string> seen;
+    auto push = [&](const std::string& raw) {
+        if (raw.empty()) return;
+        std::string norm = TrimTrailingSeps(raw);
+        const std::string key = CanonicalKey(norm);
+        if (key.empty()) return;
+        for (const std::string& existing : seen) {
+            if (existing == key) return;
+        }
+        seen.push_back(key);
+        out.push_back(std::move(norm));
+    };
+
+    auto push_with_ancestors = [&](const std::string& raw, int max_levels) {
+        if (raw.empty()) return;
+        std::string cur = TrimTrailingSeps(raw);
+        push(cur);
+        for (int i = 0; i < max_levels; ++i) {
+            cur = ParentDir(cur);
+            if (cur.empty()) break;
+            push(cur);
+        }
+    };
+
+    // Priority 1: the user's selected dump directory, its parent (e.g.
+    // `E:\XStation\CUSA00900`), and its grandparent (e.g. `E:\XStation`).
+    push_with_ancestors(selected_dump, 2);
+    // Priority 2: explicit patch directory (when base and patch live apart) + parent.
+    push_with_ancestors(patch_dir, 2);
+    // Priority 3: caller-supplied extra roots (saved ini dump.path, resolved
+    // FutureAccessList tokens, discovered dumps, CandidateDumpRoots()) + parents.
+    for (const std::string& extra : extra_roots) {
+        push_with_ancestors(extra, 2);
+    }
+    // Priority 4: removable volume roots of the selected dump / patch (e.g. `E:\`).
+    push(DriveRootOf(selected_dump));
+    push(DriveRootOf(patch_dir));
+    return out;
+}
+
 }  // namespace bbx::d3d12

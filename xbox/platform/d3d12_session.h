@@ -88,6 +88,17 @@ public:
     [[nodiscard]] float RefreshHz() const;
     [[nodiscard]] ConsoleCaps Console() const;
     [[nodiscard]] bool DeviceLost() const;
+    [[nodiscard]] bool LastFramePaced() const;
+    // Actively poll the GPU fence progress watch (safe from the telemetry thread
+    // even when ui-main or guest threads are stuck inside D3D12/DXGI).
+    void PollHealth();
+    // Register a synchronous callback fired once if `gpu_watch` latches `hung`
+    // or a device-removed fence is observed.
+    using HangCallback = void (*)(void* user, const char* detail);
+    void SetHangCallback(HangCallback cb, void* user);
+    // Format the pre-submit 8-entry GPU ring into a stack buffer (no heap).
+    std::size_t FormatSubmitRingTo(char* out, std::size_t cap, bool non_blocking = false) const;
+    [[nodiscard]] std::string DescribeHealth() const;
     [[nodiscard]] const char* PresentPhase() const;
     [[nodiscard]] const char* GpuMutexOwner() const;
     // A television mode change: re-plan, resize the swapchain, resize the HUD.

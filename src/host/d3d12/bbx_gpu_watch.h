@@ -40,7 +40,10 @@
 // whether a console freezes is tested without a console.
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <string>
 
@@ -177,6 +180,8 @@ struct GpuFrameDiag {
     std::uint32_t outstanding = 0;
     long removed_reason = 0;          // GetDeviceRemovedReason(), 0 when S_OK
     PresentOutcome present = PresentOutcome::kPresented;
+    std::uint64_t submit_ms = 0;      // CloseAndSubmit() wall clock (optional split)
+    std::uint64_t dxgi_present_ms = 0;  // IDXGISwapChain3::Present() wall clock
 };
 
 // One line, no allocation beyond the string: the log has one line's budget.
@@ -189,5 +194,97 @@ struct GpuFrameDiag {
 // normal pacing is a 3 MB log, not a diagnostic.
 [[nodiscard]] bool GpuFrameDiagWanted(const GpuFrameDiag& diag, std::uint64_t first_frames = 20,
                                       std::uint64_t slow_ms = 250);
+
+// ---------------------------------------------------------------------------
+// Pre-submit GPU ring breadcrumb: records the last 8 queue submissions *before*
+// `ExecuteCommandLists` / `Signal` enters `SraKmd_arden`, and stamps duration
+// once the driver call returns. When the GPU hangs (even if a thread is wedged
+// inside `ExecuteCommandLists`) or when `present > 200 ms`, this ring is
+// flushed straight to `errors.log` so every silent fence has a name, type,
+// dispatch grid, byte count, and slab index.
+// ---------------------------------------------------------------------------
+inline constexpr std::uint64_t kSlowPresentRingMs = 200;
+
+enum class GpuSubmitKind : std::uint8_t {
+    kUnknown = 0,
+    kUntile,
+    kUpload,
+    kCopy,
+    kReadback,
+    kPresent,
+    kCompute,
+    kGraphics,
+    kSignal,
+    kAtlas,
+    kSelftest,
+};
+
+[[nodiscard]] const char* GpuSubmitKindName(GpuSubmitKind kind);
+
+struct GpuSubmitRecord {
+    static constexpr std::uint32_t kNoSlab = std::numeric_limits<std::uint32_t>::max();
+    static constexpr std::uint32_t kInFlight = std::numeric_limits<std::uint32_t>::max();
+
+    GpuSubmitKind kind = GpuSubmitKind::kUnknown;
+    std::uint32_t ops = 0;             // batch op count (copies/dispatches/draws/clears)
+    std::uint64_t seq = 0;             // monotonic 1-based record sequence
+    std::uint64_t fence = 0;           // fence value assigned to this submit
+    std::uint64_t timestamp_ms = 0;    // monotonic ms right before queue submit
+    std::uint32_t dispatch_x = 0;      // untile/compute groups X (graphics: draw count)
+    std::uint32_t dispatch_y = 0;      // untile/compute groups Y (graphics: clear count)
+    std::uint32_t dispatch_z = 0;      // untile/compute groups Z (graphics: copy count)
+    std::uint32_t slab = kNoSlab;      // guest memory slab index, or kNoSlab
+    std::uint64_t bytes = 0;           // upload/copy/staging/readback byte count
+    std::uint64_t tag = 0;             // optional shader key / first slab / (w<<32|h)
+    std::uint32_t submit_ms = kInFlight;  // driver call duration, or kInFlight if inside KMD
+};
+
+[[nodiscard]] std::string FormatGpuSubmitRecord(const GpuSubmitRecord& rec);
+
+// Whether `diag` should trigger flushing the pre-submit ring to `errors.log`
+// (on any hang, refused present, device-removed code, or present > 200 ms).
+[[nodiscard]] bool GpuSubmitRingDumpWanted(const GpuFrameDiag& diag,
+                                           std::uint64_t slow_present_ms = kSlowPresentRingMs);
+
+class GpuSubmitRing {
+public:
+    static constexpr std::size_t kCapacity = 8;
+
+    GpuSubmitRing() = default;
+    GpuSubmitRing(const GpuSubmitRing&) = delete;
+    GpuSubmitRing& operator=(const GpuSubmitRing&) = delete;
+
+    // Reset all recorded entries (called on Device::Create).
+    void Clear();
+
+    // Record an entry immediately *before* ExecuteCommandLists / Signal. Returns
+    // its monotonic sequence number for `Complete()`.
+    std::uint64_t Begin(const GpuSubmitRecord& meta, std::uint64_t fence,
+                        std::uint64_t timestamp_ms);
+
+    // Stamp driver call duration after ExecuteCommandLists / Signal returns.
+    // Safe if the entry has already been overwritten by 8 newer submits.
+    void Complete(std::uint64_t seq, std::uint32_t submit_ms);
+
+    // Snapshot entries in chronological order (oldest -> newest). Returns count
+    // in [0, kCapacity]. If `non_blocking` is true, uses try_to_lock so an
+    // emergency crash/hang logger can never deadlock on another thread.
+    std::size_t Snapshot(std::array<GpuSubmitRecord, kCapacity>& out,
+                         bool non_blocking = false) const;
+
+    // Format chronological entries into a stack buffer with zero heap allocation.
+    // Returns bytes written (excluding NUL).
+    std::size_t FormatTo(char* out, std::size_t cap, std::uint64_t completed_fence,
+                         bool non_blocking = false) const;
+
+    [[nodiscard]] std::string Format(std::uint64_t completed_fence) const;
+
+    [[nodiscard]] std::uint64_t TotalRecorded() const;
+
+private:
+    mutable std::mutex mutex_;
+    std::array<GpuSubmitRecord, kCapacity> slots_{};
+    std::uint64_t total_ = 0;
+};
 
 }  // namespace bbx::d3d12

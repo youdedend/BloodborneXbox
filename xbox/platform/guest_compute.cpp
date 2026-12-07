@@ -350,6 +350,9 @@ struct GuestCompute::Impl {
     CommandSlot active_cmd;
     bool batch_open = false;
     std::uint32_t batch_dispatches = 0;
+    std::uint32_t batch_last_dim[3] = {0, 0, 0};
+    std::uint64_t batch_last_key = 0;
+    std::uint32_t batch_indirect = 0;
     static constexpr std::uint32_t kMaxBatchDispatches = 128;
     bool batch_heaps_bound = false;
     bool batch_root_bound = false;
@@ -502,8 +505,19 @@ struct GuestCompute::Impl {
         const auto started = std::chrono::steady_clock::now();
         ID3D12GraphicsCommandList* list = active_cmd.list.Get();
         const HRESULT close_hr = list->Close();
+        d3d12::GpuSubmitRecord meta{};
+        meta.kind = d3d12::GpuSubmitKind::kCompute;
+        meta.ops = batch_dispatches;
+        meta.dispatch_x = batch_last_dim[0];
+        meta.dispatch_y = batch_last_dim[1];
+        meta.dispatch_z = batch_last_dim[2];
+        meta.tag = batch_last_key;
+        meta.bytes = batch_indirect;  // non-zero flags indirect dispatches in batch
         batch_open = false;
         batch_dispatches = 0;
+        batch_last_dim[0] = batch_last_dim[1] = batch_last_dim[2] = 0;
+        batch_last_key = 0;
+        batch_indirect = 0;
         batch_heaps_bound = false;
         batch_root_bound = false;
         batch_samplers_bound = false;
@@ -514,7 +528,7 @@ struct GuestCompute::Impl {
         std::uint64_t fence = device->SubmittedValue();
         if (SUCCEEDED(close_hr)) {
             ID3D12CommandList* lists[1] = {list};
-            fence = device->ExecuteAndSignal(lists, 1);
+            fence = device->ExecuteAndSignal(lists, 1, meta);
             memory->Submitted(fence);
             active_cmd.fence = fence;
             in_flight.push_back(std::move(active_cmd));
@@ -1750,9 +1764,17 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
     if (indirect) {
         list->ExecuteIndirect(impl.indirect.Get(), 1, impl.indirect_staging.Get(), indirect_dst_offset, nullptr, 0);
         ++impl.counts.indirect;
+        ++impl.batch_indirect;
+        impl.batch_last_dim[0] = 0;
+        impl.batch_last_dim[1] = 0;
+        impl.batch_last_dim[2] = 0;
     } else {
         list->Dispatch(d.dim[0], d.dim[1], d.dim[2]);
+        impl.batch_last_dim[0] = d.dim[0];
+        impl.batch_last_dim[1] = d.dim[1];
+        impl.batch_last_dim[2] = d.dim[2];
     }
+    impl.batch_last_key = key;
 
     // Restore staging buffers to COPY_DEST and issue a global UAV barrier so the
     // next dispatch/draw sees everything this dispatch wrote.

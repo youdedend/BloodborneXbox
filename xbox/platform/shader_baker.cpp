@@ -1820,25 +1820,79 @@ bool SyncShaderCacheFiles(const std::string& src_dir, const std::string& dst_dir
         if (detail) *detail = "missing source or destination directory";
         return false;
     }
+    return SyncShaderCacheFilesFromRoots({src_dir}, dst_dir, detail);
+}
+
+bool SyncShaderCacheFilesFromRoots(const std::vector<std::string>& src_roots,
+                                   const std::string& dst_dir, std::string* detail) {
+    if (src_roots.empty() || dst_dir.empty()) {
+        if (detail) *detail = "missing source or destination directory";
+        return false;
+    }
+    auto canon_key = [](const std::string& path) {
+        std::string key;
+        key.reserve(path.size());
+        for (char ch : path) {
+            if (ch == '/') ch = '\\';
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            key.push_back(ch);
+        }
+        while (key.size() > 1 && key.back() == '\\' && !(key.size() == 3 && key[1] == ':')) {
+            key.pop_back();
+        }
+        return key;
+    };
+    const std::string dst_key = canon_key(dst_dir);
+    std::vector<std::string> unique_candidates;
+    std::vector<std::string> seen_keys;
+    std::vector<std::string> active_roots;
+    for (const std::string& root : src_roots) {
+        if (root.empty()) continue;
+        active_roots.push_back(root);
+        for (const std::string& cand : CacheImportCandidates(root)) {
+            const std::string key = canon_key(cand);
+            if (key.empty() || key == dst_key) continue;
+            bool dup = false;
+            for (const std::string& known : seen_keys) {
+                if (known == key) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                seen_keys.push_back(key);
+                unique_candidates.push_back(cand);
+            }
+        }
+    }
+    if (active_roots.empty() || unique_candidates.empty()) {
+        if (detail) *detail = "no readable source root to search for shader cache";
+        return false;
+    }
+    {
+        std::string roots_log;
+        for (const std::string& r : active_roots) {
+            if (!roots_log.empty()) roots_log += ", ";
+            roots_log += r;
+        }
+        LogMessage(Level::kInfo, "usb: sync-cache probing %zu candidate dir(s) across %zu root(s): %s",
+                   unique_candidates.size(), active_roots.size(), roots_log.c_str());
+    }
     // A backup arrives in whatever shape the person who made it chose: the
     // launcher's own export puts the triple in the root, a manual copy of
     // `LocalState\data` puts it one level down, and an older build wrote
-    // `bbxbox\cache\<serial>`. Probe them all, say which one won and why each
-    // other one lost - the previous code looked at `src_dir` alone and reported
-    // "no valid shader cache found", which is true and useless.
+    // `bbxbox\cache\<serial>`. Probe them all across every root, say which one
+    // won and why each other one lost.
     std::vector<CacheProbe> probes;
     std::string report;
     std::size_t stages = 0;
-    for (const std::string& candidate : CacheImportCandidates(src_dir)) {
+    for (const std::string& candidate : unique_candidates) {
         CacheProbe probe;
         probe.dir = candidate;
         probe.valid = ValidateCacheDir(candidate, &report, &stages, nullptr, &probe.why);
         probe.stages = stages;
         if (probe.valid) { probe.why = "ok"; }
         probes.push_back(probe);
-        // Every folder is named, valid or not: the log has to say what was
-        // looked at, or the next "no valid shader cache found" is just as opaque
-        // as this one was.
         if (probes.back().valid) {
             LogMessage(Level::kInfo, "usb: shader cache candidate %s: %s (%zu stage(s))",
                        candidate.c_str(), probes.back().why.c_str(), probes.back().stages);
@@ -1855,18 +1909,23 @@ bool SyncShaderCacheFiles(const std::string& src_dir, const std::string& dst_dir
         if (best_probe == nullptr || probe.stages > best_probe->stages) best_probe = &probe;
     }
     if (best_probe == nullptr) {
-        std::string tried;
-        for (const CacheProbe& probe : probes) {
-            if (!tried.empty()) tried += "; ";
-            tried += probe.dir + " (" + probe.why + ")";
+        std::string roots_summary;
+        const std::size_t shown_roots = std::min<std::size_t>(active_roots.size(), 6);
+        for (std::size_t i = 0; i < shown_roots; ++i) {
+            if (!roots_summary.empty()) roots_summary += ", ";
+            roots_summary += active_roots[i];
         }
-        if (detail) *detail = "no valid shader cache under " + src_dir + ": " + tried;
+        if (active_roots.size() > shown_roots) {
+            roots_summary += " (+" + std::to_string(active_roots.size() - shown_roots) + " more)";
+        }
+        if (detail) {
+            *detail = "no valid shader cache found across " + roots_summary + " (" +
+                      std::to_string(probes.size()) + " folder(s) checked; see loader.log)";
+        }
         return false;
     }
-    if (best_probe->dir != src_dir) {
-        LogMessage(Level::kInfo, "usb: importing the shader cache from %s (%zu stage(s))",
-                   best_probe->dir.c_str(), best_probe->stages);
-    }
+    LogMessage(Level::kInfo, "usb: importing the shader cache from %s (%zu stage(s))",
+               best_probe->dir.c_str(), best_probe->stages);
     const std::string& from = best_probe->dir;
     (void)bbx::hostfs::MkDir(dst_dir, true);
 

@@ -525,7 +525,12 @@ Status GuestMemory::Create(Device& device, Budget& budget, const GuestPlan& plan
     list->ResourceBarrier(1, &page_table_barrier);
     list->Close();
     ID3D12CommandList* lists[] = {list.Get()};
-    const std::uint64_t value = owner_->ExecuteAndSignal(lists, 1);
+    GpuSubmitRecord boot_meta{};
+    boot_meta.kind = GpuSubmitKind::kUpload;
+    boot_meta.bytes = bytes.size();
+    boot_meta.slab = 0;
+    boot_meta.ops = 1;
+    const std::uint64_t value = owner_->ExecuteAndSignal(lists, 1, boot_meta);
     if (!WaitForRetirement(*owner_, value)) {
         struct BootUpload {
             BudgetAccount charge;
@@ -761,6 +766,10 @@ Status GuestMemory::BeginBatch() {
     slab_batch_dirty_mask_.reset();
     batch_open_ = true;
     batch_ops_ = 0;
+    batch_kind_ = GpuSubmitKind::kUpload;
+    batch_bytes_ = 0;
+    batch_first_slab_ = GpuSubmitRecord::kNoSlab;
+    batch_last_slab_ = GpuSubmitRecord::kNoSlab;
     return Status::kOk;
 }
 
@@ -798,14 +807,26 @@ Status GuestMemory::Flush() {
         active_list_->ResourceBarrier(barrier_count, barriers);
     }
     const HRESULT closed = active_list_->Close();
+    GpuSubmitRecord meta{};
+    meta.kind = batch_kind_;
+    meta.ops = batch_ops_;
+    meta.bytes = batch_bytes_;
+    meta.slab = batch_last_slab_;
+    if (batch_first_slab_ != GpuSubmitRecord::kNoSlab && batch_first_slab_ != batch_last_slab_) {
+        meta.tag = (static_cast<std::uint64_t>(batch_first_slab_) << 32) |
+                   static_cast<std::uint64_t>(batch_last_slab_);
+    }
     batch_open_ = false;
     batch_ops_ = 0;
+    batch_bytes_ = 0;
+    batch_first_slab_ = GpuSubmitRecord::kNoSlab;
+    batch_last_slab_ = GpuSubmitRecord::kNoSlab;
     if (FAILED(closed)) {
         free_allocators_.push_back(std::move(active_allocator_));
         return FromHresult(closed);
     }
     ID3D12CommandList* lists[] = {active_list_.Get()};
-    const std::uint64_t fence = owner_->ExecuteAndSignal(lists, 1);
+    const std::uint64_t fence = owner_->ExecuteAndSignal(lists, 1, meta);
     pending_allocators_.push_back(PendingAllocator{std::move(active_allocator_), fence});
     ++flushes_;
     return owner_->DeviceLost() ? Status::kDeviceLost : Status::kOk;
@@ -833,8 +854,11 @@ Status GuestMemory::WriteGuest(const GuestPageTable& table, std::uint64_t va, co
             ID3D12Resource* target = slabs_.at(run.slab).Get();
             TransitionSlab(run.slab, D3D12_RESOURCE_STATE_COPY_DEST);
             active_list_->CopyBufferRegion(target, run.offset, upload_.Get(), ring_offset + from, run.bytes);
+            if (batch_first_slab_ == GpuSubmitRecord::kNoSlab) batch_first_slab_ = run.slab;
+            batch_last_slab_ = run.slab;
             from += run.bytes;
         }
+        batch_bytes_ += chunk;
         ++batch_ops_;
         if (batch_ops_ >= kMaxBatchOps) {
             if (const Status flushed = Flush(); flushed != Status::kOk) return flushed;
@@ -869,8 +893,11 @@ Status GuestMemory::FillGuest(const GuestPageTable& table, std::uint64_t va, std
             ID3D12Resource* target = slabs_.at(run.slab).Get();
             TransitionSlab(run.slab, D3D12_RESOURCE_STATE_COPY_DEST);
             active_list_->CopyBufferRegion(target, run.offset, upload_.Get(), ring_offset + from, run.bytes);
+            if (batch_first_slab_ == GpuSubmitRecord::kNoSlab) batch_first_slab_ = run.slab;
+            batch_last_slab_ = run.slab;
             from += run.bytes;
         }
+        batch_bytes_ += chunk;
         ++batch_ops_;
         if (batch_ops_ >= kMaxBatchOps) {
             if (const Status flushed = Flush(); flushed != Status::kOk) return flushed;
@@ -915,12 +942,17 @@ Status GuestMemory::ReadGuest(const GuestPageTable& table, std::uint64_t va, voi
     if (!any_resident) return Status::kOk;
 
     if (const Status begun = BeginBatch(); begun != Status::kOk) return begun;
+    batch_kind_ = GpuSubmitKind::kReadback;
     std::size_t at = 0;
     for (const GuestRun& run : runs_scratch_) {
         const auto it = slabs_.find(run.slab);
         if (it != slabs_.end()) {
             TransitionSlab(run.slab, D3D12_RESOURCE_STATE_COPY_SOURCE);
             active_list_->CopyBufferRegion(readback_.Get(), at, it->second.Get(), run.offset, run.bytes);
+            if (batch_first_slab_ == GpuSubmitRecord::kNoSlab) batch_first_slab_ = run.slab;
+            batch_last_slab_ = run.slab;
+            batch_bytes_ += run.bytes;
+            ++batch_ops_;
         }
         at += run.bytes;
     }
@@ -976,6 +1008,10 @@ Status GuestMemory::CopyGuest(const GuestPageTable& table, std::uint64_t dst_va,
                 TransitionSlab(dr.slab, D3D12_RESOURCE_STATE_COPY_DEST);
                 active_list_->CopyBufferRegion(slabs_.at(dr.slab).Get(), dr.offset + d_off + z_done,
                                                upload_.Get(), ring_offset, chunk);
+                batch_kind_ = GpuSubmitKind::kCopy;
+                if (batch_first_slab_ == GpuSubmitRecord::kNoSlab) batch_first_slab_ = dr.slab;
+                batch_last_slab_ = dr.slab;
+                batch_bytes_ += chunk;
                 ++batch_ops_;
                 if (batch_ops_ >= kMaxBatchOps) {
                     if (const Status flushed = Flush(); flushed != Status::kOk) return flushed;
@@ -988,6 +1024,10 @@ Status GuestMemory::CopyGuest(const GuestPageTable& table, std::uint64_t dst_va,
             TransitionSlab(dr.slab, D3D12_RESOURCE_STATE_COPY_DEST);
             active_list_->CopyBufferRegion(slabs_.at(dr.slab).Get(), dr.offset + d_off,
                                            src_it->second.Get(), sr.offset + s_off, step);
+            batch_kind_ = GpuSubmitKind::kCopy;
+            if (batch_first_slab_ == GpuSubmitRecord::kNoSlab) batch_first_slab_ = sr.slab;
+            batch_last_slab_ = dr.slab;
+            batch_bytes_ += step;
             ++batch_ops_;
             if (batch_ops_ >= kMaxBatchOps) {
                 if (const Status flushed = Flush(); flushed != Status::kOk) return flushed;
@@ -1014,6 +1054,10 @@ Status GuestMemory::CopyGuest(const GuestPageTable& table, std::uint64_t dst_va,
                 const D3D12_RESOURCE_BARRIER restore =
                     Transition(copy_scratch_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                 active_list_->ResourceBarrier(1, &restore);
+                batch_kind_ = GpuSubmitKind::kCopy;
+                if (batch_first_slab_ == GpuSubmitRecord::kNoSlab) batch_first_slab_ = sr.slab;
+                batch_last_slab_ = sr.slab;
+                batch_bytes_ += sub;
                 ++batch_ops_;
                 if (batch_ops_ >= kMaxBatchOps) {
                     if (const Status flushed = Flush(); flushed != Status::kOk) return flushed;

@@ -149,8 +149,13 @@ struct D3d12Session::Impl {
     static std::uint64_t FenceSignal(void* user) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        const std::uint64_t before = impl.device.SubmittedValue();
         impl.FlushAllLocked();
-        return impl.device.Signal();
+        const std::uint64_t after = impl.device.SubmittedValue();
+        // FlushAllLocked() already calls ExecuteAndSignal(), advancing the queue
+        // fence past `before`. Avoid emitting a redundant empty Signal(N+1) right
+        // behind Signal(N) on every host_gpu_mem_write_serial / _ordered call.
+        return after > before ? after : impl.device.Signal();
     }
     static bool FenceWait(void* user, std::uint64_t value, std::uint64_t timeout_ms) {
         // Flush any open batched command lists before waiting, then release
@@ -375,9 +380,12 @@ struct D3d12Session::Impl {
             health.outstanding > 0xffffffffull ? 0xffffffffull : health.outstanding);
         diag.removed_reason = static_cast<long>(device.RemovedReason());
         diag.present = outcome;
+        diag.submit_ms = replay.LastSubmitMs();
+        diag.dxgi_present_ms = replay.LastDxgiPresentMs();
         diag_prev_draws = diag.draws;
         diag_prev_dispatches = diag.dispatches;
-        if (!d3d12::GpuFrameDiagWanted(diag)) { return; }
+        const bool dump_ring = d3d12::GpuSubmitRingDumpWanted(diag);
+        if (!d3d12::GpuFrameDiagWanted(diag) && !dump_ring) { return; }
         if (diag_lines >= kMaxDiagLines) {
             if (diag_lines == kMaxDiagLines) {
                 ++diag_lines;
@@ -390,14 +398,25 @@ struct D3d12Session::Impl {
         }
         ++diag_lines;
         const bool healthy = (diag.health == d3d12::GpuHealth::kOk || diag.health == d3d12::GpuHealth::kIdle) &&
-                             diag.removed_reason == 0 && diag.end_frame_ms < 250 &&
+                             diag.removed_reason == 0 && diag.end_frame_ms <= d3d12::kSlowPresentRingMs &&
                              diag.present != d3d12::PresentOutcome::kRefusedHung;
         // Flushed *before* the next frame: a hang takes the log with it otherwise.
         // Mirrored and flushed: a hang takes an unflushed line with it, and this
         // is the line that says which flip began the hang.
         LogMirroredMessage(healthy ? Level::kInfo : Level::kWarn, "d3d12: %s",
                            d3d12::FormatGpuFrameDiag(diag).c_str());
+        // On a GPU hang or any slow present (> 200 ms), flush the last 8
+        // pre-submit GPU breadcrumbs to errors.log in one write+flush pass.
+        if (dump_ring && ring_dumps < kMaxRingDumps) {
+            ++ring_dumps;
+            char ring_buf[2900];
+            if (device.FormatSubmitRingTo(ring_buf, sizeof(ring_buf), /*non_blocking=*/true) > 0) {
+                LogMirroredBlock(ring_buf);
+            }
+        }
     }
+    static constexpr std::uint64_t kMaxRingDumps = 64;
+    std::uint64_t ring_dumps = 0;
 
     void FillReport() {
         report.ready = ready;
@@ -1028,7 +1047,35 @@ ConsoleCaps D3d12Session::Console() const {
 }
 
 bool D3d12Session::DeviceLost() const {
-    return impl_ != nullptr && impl_->device.DeviceLost();
+    return impl_ != nullptr && (impl_->device.Halted() || impl_->device.DeviceLost());
+}
+
+bool D3d12Session::LastFramePaced() const {
+    return impl_ != nullptr && impl_->replay.LastFramePaced();
+}
+
+void D3d12Session::PollHealth() {
+    if (impl_ == nullptr || !impl_->ready) { return; }
+    (void)impl_->device.SampleHealth();
+}
+
+void D3d12Session::SetHangCallback(HangCallback cb, void* user) {
+    if (impl_ == nullptr) { return; }
+    impl_->device.SetHangCallback(cb, user);
+}
+
+std::size_t D3d12Session::FormatSubmitRingTo(char* out, std::size_t cap,
+                                             bool non_blocking) const {
+    if (impl_ == nullptr) {
+        if (out != nullptr && cap > 0) out[0] = '\0';
+        return 0;
+    }
+    return impl_->device.FormatSubmitRingTo(out, cap, non_blocking);
+}
+
+std::string D3d12Session::DescribeHealth() const {
+    if (impl_ == nullptr) { return "no device"; }
+    return impl_->device.DescribeHealth();
 }
 
 const char* D3d12Session::PresentPhase() const {

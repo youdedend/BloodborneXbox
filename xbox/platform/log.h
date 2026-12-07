@@ -30,6 +30,19 @@ void LogVF(Level level, const char* format, std::va_list args);
 // USB mirrors when active) and flushes immediately.
 void LogMirroredMessage(Level level, const char* format, ...);
 
+// Writes a pre-formatted multi-line block (e.g. the 8-entry GPU submit ring) to
+// both `loader.log` and `errors.log` (plus USB mirrors) in a single write+flush
+// per handle without the 1024-byte single-line truncation limit.
+void LogMirroredBlock(const char* text);
+
+// Emergency hang/watchdog exit helpers: zero `g_mutex`, zero heap allocation,
+// zero `OutputDebugStringA`, single `WriteFile` + `FlushFileBuffers` per handle.
+// `LogEmergencyHalt()` stops all non-emergency log writes from other threads so
+// guest threads cannot race on file/USB handles before TerminateProcess().
+void LogEmergencyHalt();
+void LogEmergencyWriteLocal(const char* text);
+void LogEmergencyWriteMirror(const char* text);
+
 // Independent append handles for the 5s bake sampler: never acquires the
 // normal logger/recent-line/mirror mutexes. Called OFF the UI thread because
 // storage itself can block. Debug output precedes any disk operation.

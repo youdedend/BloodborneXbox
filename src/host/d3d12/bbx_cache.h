@@ -159,6 +159,16 @@ struct PsoKey {
 // child directory it finds.
 [[nodiscard]] std::vector<std::vector<std::string>> CacheImportParentDirs();
 
+// Expand the selected dump directory (e.g. `E:\XStation\CUSA00900\GameData109`),
+// optional patch directory, and any extra roots (saved ini path, FutureAccessList
+// grants, discovered dumps, removable drive roots) into a deduplicated,
+// priority-ordered list of roots for `sync-cache-from-usb`. Includes each dump's
+// own folder, parent, grandparent, and (for non-system drives) drive root, while
+// never climbing above `LocalState` or into protected OS/user directories.
+[[nodiscard]] std::vector<std::string> BuildCacheImportRoots(
+    const std::string& selected_dump, const std::string& patch_dir,
+    const std::vector<std::string>& extra_roots);
+
 // CRC-32 (IEEE), used for the entry directory.
 [[nodiscard]] std::uint32_t Crc32(std::span<const std::uint8_t> bytes);
 

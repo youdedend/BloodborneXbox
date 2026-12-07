@@ -29,7 +29,7 @@ What that number is made of, and what was fixed to get it:
 * **Zero-PC diagnostics**: the log tail on the LAN at `http://<xbox-ip>:8080/logs`,
   read-only, opt-out in the ini, `privateNetworkClientServer` in the manifest.
 * **CI**: ninja `-k 0`, and the playbook's audit runs against the *packed* manifest.
-* **447 host tests** (was 424): the guard, the log page and the theme.
+* **453 host tests** (was 447): adds GPU pre-submit ring breadcrumbs, slow-present/1500 ms watchdog threshold checks, and multi-root `BuildCacheImportRoots` tests.
 
 Still not verified: anything that needs a TV. `docs/NEXT_CONSOLE_TEST.md` is the
 fifteen-minute checklist for the next physical run.
@@ -608,7 +608,7 @@ run has to show before "boots" may be written down.
 
 ## Verified here (build machine)
 
-* **447 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
+* **453 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
   stream, untile, precompile, barriers, dump layout, ini, launcher, chords/keyboard, overlay, spill,
   guest-memory ledger (W^X), caps, PSO cache, tessellation policy, display plan, the shader manifest,
   the GPU-progress watch (`tests/gpu_watch_test.cpp`: stall, hang, idle-is-not-silence, the present

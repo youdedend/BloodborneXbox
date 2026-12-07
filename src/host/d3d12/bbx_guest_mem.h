@@ -220,6 +220,7 @@ bool SlabRuns(const GuestPageTable& table, std::uint64_t va, std::size_t bytes, 
 
 #include "src/host/d3d12/bbx_d3d12.h"
 #include "src/host/d3d12/bbx_budget.h"
+#include "src/host/d3d12/bbx_gpu_watch.h"
 
 namespace bbx::d3d12 {
 
@@ -359,6 +360,10 @@ private:
     ComPtr<ID3D12GraphicsCommandList> active_list_;
     bool batch_open_ = false;
     std::uint32_t batch_ops_ = 0;
+    GpuSubmitKind batch_kind_ = GpuSubmitKind::kUpload;
+    std::uint64_t batch_bytes_ = 0;
+    std::uint32_t batch_first_slab_ = GpuSubmitRecord::kNoSlab;
+    std::uint32_t batch_last_slab_ = GpuSubmitRecord::kNoSlab;
     std::array<D3D12_RESOURCE_STATES, kGuestSlabCount> slab_batch_state_{};
     std::bitset<kGuestSlabCount> slab_batch_dirty_mask_;
     std::vector<GuestRun> runs_scratch_;

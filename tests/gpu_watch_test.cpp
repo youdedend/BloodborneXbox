@@ -337,3 +337,102 @@ TEST(GpuWatchACompletedFenceAheadOfTheSubmissionIsNotAHang) {
     CHECK(sample.gate.present);
     CHECK(watch.Sample(9000, 3, 7).health == GpuHealth::kIdle);
 }
+
+TEST(GpuWatchDefaultHangThresholdStaysTightAt1500Ms) {
+    GpuProgressWatch watch;
+    CHECK_EQ(watch.config().stall_ms, std::uint64_t{250});
+    CHECK_EQ(watch.config().hang_ms, std::uint64_t{1500});
+}
+
+TEST(GpuSubmitRingKeepsLastEightInOrderAndMarksInFlight) {
+    bbx::d3d12::GpuSubmitRing ring;
+    CHECK_EQ(ring.TotalRecorded(), std::uint64_t{0});
+
+    std::uint64_t first_seq = 0;
+    for (std::uint64_t i = 1; i <= 11; ++i) {
+        bbx::d3d12::GpuSubmitRecord meta{};
+        if (i == 9) {
+            meta.kind = bbx::d3d12::GpuSubmitKind::kUntile;
+            meta.dispatch_x = 240;
+            meta.dispatch_y = 135;
+            meta.dispatch_z = 1;
+            meta.bytes = 8294400;
+            meta.ops = 1;
+        } else if (i == 10) {
+            meta.kind = bbx::d3d12::GpuSubmitKind::kUpload;
+            meta.bytes = 2097152;
+            meta.slab = 7;
+            meta.ops = 4;
+        } else if (i == 11) {
+            meta.kind = bbx::d3d12::GpuSubmitKind::kPresent;
+            meta.ops = 12;
+        } else {
+            meta.kind = bbx::d3d12::GpuSubmitKind::kCompute;
+            meta.dispatch_x = static_cast<std::uint32_t>(i);
+            meta.dispatch_y = 1;
+            meta.dispatch_z = 1;
+        }
+        const std::uint64_t seq = ring.Begin(meta, 6960 + i, 80000 + i * 10);
+        if (i == 1) first_seq = seq;
+        if (i < 11) {
+            ring.Complete(seq, static_cast<std::uint32_t>(i * 3));
+        }
+    }
+    // Completing an already-evicted entry must not overwrite slot #9.
+    ring.Complete(first_seq, 999);
+
+    CHECK_EQ(ring.TotalRecorded(), std::uint64_t{11});
+    std::array<bbx::d3d12::GpuSubmitRecord, bbx::d3d12::GpuSubmitRing::kCapacity> snap{};
+    const std::size_t n = ring.Snapshot(snap);
+    CHECK_EQ(n, std::size_t{8});
+    CHECK_EQ(snap[0].seq, std::uint64_t{4});
+    CHECK_EQ(snap[7].seq, std::uint64_t{11});
+    CHECK_EQ(snap[5].submit_ms, std::uint32_t{27});  // seq 9 was untouched by stale Complete(1)
+    CHECK_EQ(snap[7].submit_ms, bbx::d3d12::GpuSubmitRecord::kInFlight);
+
+    const std::string text = ring.Format(/*completed_fence=*/6969);
+    CHECK(text.find("type=untile dispatch=(240,135,1) bytes=8294400 slab=none") != std::string::npos);
+    CHECK(text.find("fence=6969") != std::string::npos);
+    CHECK(text.find("[done]") != std::string::npos);
+    CHECK(text.find("type=upload dispatch=(0,0,0) bytes=2097152 slab=7 ops=4") != std::string::npos);
+    CHECK(text.find("fence=6971 type=present") != std::string::npos);
+    CHECK(text.find("cpu=IN_SUBMIT") != std::string::npos);
+    CHECK(text.find("[PENDING]") != std::string::npos);
+}
+
+TEST(GpuSubmitRingDumpTriggersOnHangOrSlowPresentOver200Ms) {
+    GpuFrameDiag diag{};
+    diag.health = GpuHealth::kOk;
+    diag.present = PresentOutcome::kPresented;
+    diag.end_frame_ms = 200;
+    CHECK(!bbx::d3d12::GpuSubmitRingDumpWanted(diag));
+
+    diag.end_frame_ms = 201;
+    CHECK(bbx::d3d12::GpuSubmitRingDumpWanted(diag));
+
+    diag.end_frame_ms = 0;
+    diag.present = PresentOutcome::kPaced;
+    CHECK(!bbx::d3d12::GpuSubmitRingDumpWanted(diag));
+
+    diag.present = PresentOutcome::kRefusedHung;
+    CHECK(bbx::d3d12::GpuSubmitRingDumpWanted(diag));
+
+    diag.present = PresentOutcome::kPresented;
+    diag.health = GpuHealth::kHung;
+    CHECK(bbx::d3d12::GpuSubmitRingDumpWanted(diag));
+
+    diag.health = GpuHealth::kOk;
+    diag.removed_reason = 0x887A0005L;
+    CHECK(bbx::d3d12::GpuSubmitRingDumpWanted(diag));
+}
+
+TEST(GpuFrameDiagIncludesEndFrameSplitWhenProvided) {
+    GpuFrameDiag diag{};
+    diag.frame = 6037;
+    diag.end_frame_ms = 529;
+    CHECK(FormatGpuFrameDiag(diag).find("end_frame split") == std::string::npos);
+    diag.submit_ms = 412;
+    diag.dxgi_present_ms = 117;
+    const std::string line = FormatGpuFrameDiag(diag);
+    CHECK(line.find("end_frame split submit 412 ms + dxgi 117 ms") != std::string::npos);
+}

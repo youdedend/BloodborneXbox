@@ -98,6 +98,15 @@ private:
                                         const std::string& dst_dir,
                                         std::string* detail = nullptr);
 
+// Probes every root in `src_roots` (in priority order, deduplicating candidate
+// subdirectories case-insensitively) and copies the validated shader cache with
+// the most stages atomically into `dst_dir`. Used by `sync-cache-from-usb` so
+// the selected dump dir, its parent/grandparent (e.g. E:\XStation\CUSA00900),
+// patch dir, and removable roots are all searched, not just one root.
+[[nodiscard]] bool SyncShaderCacheFilesFromRoots(const std::vector<std::string>& src_roots,
+                                                 const std::string& dst_dir,
+                                                 std::string* detail = nullptr);
+
 // Backs up Bloodborne save data (`LocalState\data\savedata` + `bbxbox.ini`) and
 // console logs (`loader.log`, `errors.log`, `crash.log`) into
 // `<usb_root>\bbxbox_backups` so reinstalling the .appx never loses progress.

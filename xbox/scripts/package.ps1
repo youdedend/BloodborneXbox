@@ -59,10 +59,12 @@ Copy-Item $exe.FullName (Join-Path $layout "bbxbox.exe")
 # in the artifact a reviewer downloads, it is what turns a stack from the
 # player's USB stick (`bbxbox_logs\crash.log`) into names with
 # `xbox/scripts/symbolicate.py`.
+$symbolsDir = Join-Path (Split-Path $out -Parent) "symbols"
+if (-not (Test-Path $symbolsDir)) { New-Item -ItemType Directory -Path $symbolsDir -Force | Out-Null }
 foreach ($name in @("bbxbox.map", "bbxbox.pdb", "SDL3.pdb")) {
     $found = Get-ChildItem -Recurse -Path $build -Filter $name | Select-Object -First 1
     if ($found) {
-        Copy-Item $found.FullName (Join-Path $out $name) -Force
+        Copy-Item $found.FullName (Join-Path $symbolsDir $name) -Force
     } elseif ($name -ne "SDL3.pdb") {
         Write-Warning "no $name under build: a crash report from the console cannot be symbolised"
     }
@@ -275,7 +277,7 @@ Write-Host "package: bbxbox.msix is the same signed UWP container as bbxbox.appx
 # costs, and the guest runtime's link is most of it. An annotation because a
 # run's log is not always reachable afterwards.
 $exeSize = (Get-Item $exe.FullName).Length
-$pdbItem = Get-Item (Join-Path $out "bbxbox.pdb") -ErrorAction SilentlyContinue
+$pdbItem = Get-Item (Join-Path $symbolsDir "bbxbox.pdb") -ErrorAction SilentlyContinue
 $pdbSize = if ($pdbItem) { $pdbItem.Length } else { 0 }
 $appxSize = (Get-Item $appx).Length
 if ($env:GITHUB_ACTIONS -eq 'true') {

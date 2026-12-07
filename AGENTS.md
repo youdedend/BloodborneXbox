@@ -1,3 +1,12 @@
+## MANDATORY PRE-TASK PLAYBOOK SYNC (Before Every Task)
+
+Follow this rule before EVERY new task:
+
+1. Check the latest commit on `https://github.com/youdedend/xbox-uwp-playbook` (`main`) via `git ls-remote https://github.com/youdedend/xbox-uwp-playbook.git refs/heads/main` or `gh api repos/youdedend/xbox-uwp-playbook/commits/main --jq '.sha'`.
+2. Compare against `.xbox_playbook_sha`. If NEW commits exist, inspect the diff, sync updated `scripts/xbox_preflight_audit.py` and `docs/XBOX_LANDMINES.md`, and save the new SHA to `.xbox_playbook_sha`.
+
+---
+
 # AGENTS.md — how work on this repository is done
 
 **Read [`docs/XBOX_LANDMINES.md`](docs/XBOX_LANDMINES.md) first.** It is the

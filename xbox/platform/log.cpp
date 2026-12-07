@@ -29,6 +29,7 @@ std::mutex g_mutex;
 std::atomic<int> g_file{-1};
 std::atomic<int> g_errors{-1};
 std::atomic<int> g_bake_telemetry{-1}, g_bake_mirror{-1};
+std::atomic<bool> g_emergency_halted{false};
 Level g_level = Level::kInfo;
 std::uint64_t g_start = 0;
 char g_last_line[512] = {};
@@ -329,6 +330,7 @@ void OnTerminate() {
 }
 
 void FormatAndWrite(Level level, bool mirror_to_errors, const char* format, std::va_list args) {
+    if (g_emergency_halted.load(std::memory_order_acquire)) return;
     if (level < g_level) return;
     thread_local bool in_log = false;
     if (in_log) return;
@@ -434,6 +436,7 @@ void LogClose() {
 }
 
 void LogIndependentTelemetry(const char* text) {
+    if (g_emergency_halted.load(std::memory_order_acquire)) return;
     char line[1200];
     const auto ms = LogElapsedMs();
     std::snprintf(line, sizeof(line), "[%7llu.%03llu I] %s\n",
@@ -457,11 +460,38 @@ void LogMessage(Level level, const char* format, ...) {
 }
 
 void LogMirroredMessage(Level level, const char* format, ...) {
+    if (g_emergency_halted.load(std::memory_order_acquire)) return;
     std::va_list args;
     va_start(args, format);
+    // FormatAndWrite calls WriteRaw -> WriteAndFlush (hostfs::Flush / FlushFileBuffers)
+    // on every open local and mirror handle once; avoid a second redundant flush pass.
     FormatAndWrite(level, /*mirror_to_errors=*/true, format, args);
     va_end(args);
-    LogFlush();
+}
+
+void LogMirroredBlock(const char* text) {
+    if (text == nullptr || text[0] == '\0') return;
+    if (g_emergency_halted.load(std::memory_order_acquire)) return;
+    WriteRaw(text, /*also_errors=*/true, /*to_debugger=*/false);
+}
+
+void LogEmergencyHalt() { g_emergency_halted.store(true, std::memory_order_release); }
+
+void LogEmergencyWriteLocal(const char* text) {
+    if (text == nullptr || text[0] == '\0') return;
+    WriteAndFlush(g_file.load(std::memory_order_relaxed), text);
+    WriteAndFlush(g_errors.load(std::memory_order_relaxed), text);
+}
+
+void LogEmergencyWriteMirror(const char* text) {
+    if (text == nullptr || text[0] == '\0') return;
+    const int mirror = g_mirror.load(std::memory_order_relaxed);
+    const int mirror_err = g_mirror_errors.load(std::memory_order_relaxed);
+    if (mirror < 0 && mirror_err < 0) return;
+    std::unique_lock<std::mutex> lock(g_mirror_mu, std::try_to_lock_t());
+    if (!lock.owns_lock()) return;
+    WriteAndFlush(mirror, text);
+    WriteAndFlush(mirror_err, text);
 }
 
 std::uint64_t LogElapsedMs() {

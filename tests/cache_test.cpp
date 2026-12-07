@@ -518,3 +518,47 @@ TEST(CacheStampSurvivesTheImportPath) {
     CHECK(cache.entries() == 1u);
     CHECK(cache.stamp_digest() == console.Digest());
 }
+
+TEST(BuildCacheImportRootsIncludesSelectedDumpParentGrandparentAndExtras) {
+    const std::vector<std::string> roots = BuildCacheImportRoots(
+        "E:\\XStation\\CUSA00900\\GameData109\\", "E:\\Patches\\CUSA00900-patch",
+        {"e:/xstation/cusa00900/", "E:\\Bloodborne", "D:\\DevelopmentFiles"});
+    CHECK(roots.size() >= 6u);
+    CHECK(roots[0] == "E:\\XStation\\CUSA00900\\GameData109");
+    CHECK(roots[1] == "E:\\XStation\\CUSA00900");
+    CHECK(roots[2] == "E:\\XStation");
+    auto has = [&roots](const std::string& want) {
+        return std::find(roots.begin(), roots.end(), want) != roots.end();
+    };
+    CHECK(has("E:\\Patches\\CUSA00900-patch"));
+    CHECK(has("E:\\Patches"));
+    CHECK(has("E:\\Bloodborne"));
+    CHECK(has("D:\\DevelopmentFiles"));
+    CHECK(has("E:\\"));
+    // Case-insensitive / slash-normalized deduplication: `e:/xstation/cusa00900/`
+    // must not appear alongside `E:\XStation\CUSA00900`.
+    std::size_t cusa_hits = 0;
+    for (const std::string& r : roots) {
+        if (r == "E:\\XStation\\CUSA00900" || r == "e:/xstation/cusa00900") ++cusa_hits;
+    }
+    CHECK_EQ(cusa_hits, std::size_t{1});
+}
+
+TEST(BuildCacheImportRootsNeverClimbsAboveLocalStateOrSystemUsers) {
+    const std::string local_dump =
+        "Q:\\Users\\UserMgr0\\AppData\\Local\\Packages\\bbxbox_123\\LocalState\\dump";
+    const std::vector<std::string> roots = BuildCacheImportRoots(
+        local_dump, "", {"C:\\Data\\Users\\DefaultAccount\\AppData\\Local\\Temp\\dump"});
+    auto has = [&roots](const std::string& want) {
+        return std::find(roots.begin(), roots.end(), want) != roots.end();
+    };
+    CHECK(has(local_dump));
+    CHECK(has("Q:\\Users\\UserMgr0\\AppData\\Local\\Packages\\bbxbox_123\\LocalState"));
+    CHECK(!has("Q:\\Users\\UserMgr0\\AppData\\Local\\Packages\\bbxbox_123"));
+    CHECK(!has("Q:\\Users\\UserMgr0\\AppData\\Local\\Packages"));
+    CHECK(!has("Q:\\Users"));
+    CHECK(!has("Q:\\"));
+    CHECK(!has("C:\\"));
+    CHECK(!has("C:\\Data\\Users"));
+}
+

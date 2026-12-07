@@ -416,24 +416,66 @@ jobs:
           $sha = "${{ github.sha }}".Substring(0, 7)
           $tag = "Xbox-Pre-release-$(Get-Date -Format yyyyMMdd)-$sha"
           $zip = "build/bbxbox-XboxSeriesXS-UWP.zip"
+          $zipStage = "build/release-zip"
           if (Test-Path $zip) { Remove-Item $zip -Force }
-          Compress-Archive -Path build/appx/* -DestinationPath $zip -CompressionLevel Optimal
+          if (Test-Path $zipStage) { Remove-Item $zipStage -Recurse -Force }
+          New-Item -ItemType Directory -Path $zipStage -Force | Out-Null
+
+          # Minimal release ZIP (xbox-uwp-playbook rule 20): ONLY the signed
+          # installer (.appx or .msix), required Dependencies/*.appx, and the
+          # matching .cer certificate. Never include .pdb/.map/logs/reports or
+          # duplicate installer copies (symbols live in the bbxbox-symbols artifact).
+          $installer = Get-ChildItem -Path "build/appx" -Filter "*.appx" -File | Select-Object -First 1
+          if (-not $installer) {
+            $installer = Get-ChildItem -Path "build/appx" -Filter "*.msix" -File | Select-Object -First 1
+          }
+          if (-not $installer) { throw "no signed .appx/.msix installer found in build/appx" }
+          Copy-Item $installer.FullName $zipStage -Force
+
+          $cer = Get-ChildItem -Path "build/appx" -Filter "*.cer" -File
+          foreach ($c in $cer) { Copy-Item $c.FullName $zipStage -Force }
+
+          $depsSrc = "build/appx/Dependencies"
+          if (Test-Path $depsSrc) {
+            $depFiles = Get-ChildItem -Path $depsSrc -Filter "*.appx" -File
+            if ($depFiles.Count -gt 0) {
+              $depsDst = Join-Path $zipStage "Dependencies"
+              New-Item -ItemType Directory -Path $depsDst -Force | Out-Null
+              foreach ($d in $depFiles) { Copy-Item $d.FullName $depsDst -Force }
+            }
+          }
+
+          $unexpected = Get-ChildItem -Path $zipStage -Recurse -File |
+            Where-Object { $_.Extension -notin @('.appx', '.msix', '.cer') }
+          if ($unexpected) {
+            throw ("release zip contains non-minimal files: " + (($unexpected.Name) -join ', '))
+          }
+          Write-Output "release zip contents:"
+          Get-ChildItem -Path $zipStage -Recurse -File |
+            ForEach-Object { Write-Output ("  {0} ({1:N0} B)" -f $_.FullName.Substring((Resolve-Path $zipStage).Path.Length + 1), $_.Length) }
+
+          $installerName = $installer.Name
+          Compress-Archive -Path (Join-Path $zipStage '*') -DestinationPath $zip -CompressionLevel Optimal
           $body = @"
           Unsigned-trust UWP build of bbxbox for Xbox Series X|S, made from ${{ github.sha }} (${{ github.ref_name }}).
 
           **Install the Microsoft.VCLibs.140.00.UWPDesktop framework package first**
-          (it is in `Dependencies/` inside the zip, and the app will not launch without
-          it). Then install `bbxbox.appx` after trusting `bbxbox.cer` in the console's
+          (it is in Dependencies/ inside the zip, and the app will not launch without
+          it). Then install $installerName after trusting bbxbox.cer in the console's
           Device Portal, as the README's sideloading section describes.
 
-          This is a prerelease: it packages the port, and it does not claim the game
-          boots. The build's own gates are in the run that produced it.
+          This archive is intentionally minimal (signed installer, required Dependencies/,
+          and bbxbox.cer only). .pdb/.map debug symbols are published separately in
+          the workflow's bbxbox-symbols artifact.
           "@
           $same = gh release list --limit 100 --json tagName |
             ConvertFrom-Json |
             Where-Object { $_.tagName -eq $tag }
-          foreach ($s in $same) {
-            gh release delete $s.tagName --yes --cleanup-tag
+          if ($same) {
+            foreach ($s in $same) {
+              gh release delete $s.tagName --yes --cleanup-tag
+            }
+            Start-Sleep -Seconds 10
           }
           gh release create $tag $zip --target "${{ github.sha }}" --prerelease --title $tag --notes $body
           # Rolling: the previous builds go, so the tag list is one link and not a

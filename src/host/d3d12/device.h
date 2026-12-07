@@ -132,6 +132,23 @@ public:
     }
     [[nodiscard]] std::string DescribeHealth() const { return watch_.Describe(); }
 
+    // Pre-submit ring breadcrumb (last 8 queue submits, recorded *before*
+    // ExecuteCommandLists / Signal).
+    [[nodiscard]] const GpuSubmitRing& SubmitRing() const { return submit_ring_; }
+    [[nodiscard]] std::string FormatSubmitRing() const {
+        return submit_ring_.Format(CompletedValue());
+    }
+    std::size_t FormatSubmitRingTo(char* out, std::size_t cap, bool non_blocking = false) const {
+        return submit_ring_.FormatTo(out, cap, CompletedValue(), non_blocking);
+    }
+
+    // Optional callback fired synchronously (at most once per device lifetime)
+    // the instant `gpu_watch` latches `kHung` or a device-removed fence appears,
+    // *after* `watch_hung_` and `device_lost_` are latched and *without* issuing
+    // any further D3D12 work. Plain function pointer for -fno-exceptions safety.
+    using HangCallback = void (*)(void* user, const char* detail);
+    void SetHangCallback(HangCallback cb, void* user);
+
     [[nodiscard]] bool IsUma() const { return uma_; }
     [[nodiscard]] bool TearingSupported() const { return tearing_supported_; }
     [[nodiscard]] bool DeviceLost() const { return device_lost_.load(std::memory_order_acquire) ||
@@ -157,7 +174,12 @@ public:
     // Atomically submits command lists on GraphicsQueue() and signals the fence
     // under signal_mutex_ so concurrent guest and UI submissions never race on
     // ID3D12CommandQueue (which is not free-threaded in Direct3D 12).
+    // Always checks `SampleHealth()` *before* submitting so a hung queue never
+    // receives another command list, and writes `meta` into `submit_ring_`
+    // before entering `ExecuteCommandLists`.
     std::uint64_t ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count);
+    std::uint64_t ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count,
+                                   const GpuSubmitRecord& meta);
     std::uint64_t Signal();
     // Waits until `value` is complete. False on device loss, a latched hang, or
     // the bounded timeout (`kFenceTimeoutMs` by default) - all three mean "the
@@ -206,7 +228,13 @@ private:
     // The watch's latch, mirrored as an atomic so `Halted()` is one load on the
     // hot path instead of a mutex on every draw.
     std::atomic<bool> watch_hung_{false};
+    std::atomic<bool> hang_cb_fired_{false};
+    std::mutex hang_cb_mutex_;
+    HangCallback hang_cb_ = nullptr;
+    void* hang_cb_user_ = nullptr;
     GpuProgressWatch watch_;
+    GpuSubmitRing submit_ring_;
+    void FireHangCallback(const char* detail);
     std::array<ComPtr<ID3D12CommandAllocator>, kFrameCount> frames_{};
     std::array<std::uint64_t, kFrameCount> frame_fences_{};
     std::uint32_t frame_ = 0;

@@ -441,6 +441,9 @@ struct GuestGraphics::Impl {
     CommandSlot active_cmd;
     bool batch_open = false;
     std::uint32_t batch_ops = 0;
+    std::uint64_t batch_drawn_base = 0;
+    std::uint64_t batch_clears_base = 0;
+    std::uint64_t batch_copies_base = 0;
     bool batch_heaps_bound = false;
     bool batch_root_bound = false;
     bool batch_samplers_bound = false;
@@ -628,6 +631,9 @@ struct GuestGraphics::Impl {
         if (!AcquireCommandList(&active_cmd)) return false;
         ResetBatchState();
         batch_open = true;
+        batch_drawn_base = counts.drawn;
+        batch_clears_base = counts.target_clears;
+        batch_copies_base = counts.target_copies;
         return true;
     }
 
@@ -636,12 +642,19 @@ struct GuestGraphics::Impl {
         const auto submit_started = std::chrono::steady_clock::now();
         ID3D12GraphicsCommandList* list = active_cmd.list.Get();
         const HRESULT close_hr = list->Close();
+        d3d12::GpuSubmitRecord meta{};
+        meta.kind = d3d12::GpuSubmitKind::kGraphics;
+        meta.ops = batch_ops;
+        meta.dispatch_x = static_cast<std::uint32_t>(counts.drawn - batch_drawn_base);
+        meta.dispatch_y = static_cast<std::uint32_t>(counts.target_clears - batch_clears_base);
+        meta.dispatch_z = static_cast<std::uint32_t>(counts.target_copies - batch_copies_base);
+        meta.tag = last_vs_key;
         ResetBatchState();
 
         std::uint64_t fence = device->SubmittedValue();
         if (SUCCEEDED(close_hr)) {
             ID3D12CommandList* lists[1] = {list};
-            fence = device->ExecuteAndSignal(lists, 1);
+            fence = device->ExecuteAndSignal(lists, 1, meta);
             memory->Submitted(fence);
             active_cmd.fence = fence;
             last_draw_fence = fence;

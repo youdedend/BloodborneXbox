@@ -37,6 +37,8 @@
 
 namespace bbx::d3d12 {
 
+struct GpuSubmitRecord;
+
 class Device;
 class PipelineSet;
 class Swapchain;
@@ -136,6 +138,9 @@ public:
     // owned every buffer (DXGI_ERROR_WAS_STILL_DRAWING). That is pacing - a loop
     // faster than the refresh - and must never be reported as a hang.
     [[nodiscard]] bool LastFramePaced() const { return last_frame_paced_; }
+    // Split of the last EndFrame wall clock: CloseAndSubmit vs DXGI Present.
+    [[nodiscard]] std::uint64_t LastSubmitMs() const { return last_submit_ms_; }
+    [[nodiscard]] std::uint64_t LastDxgiPresentMs() const { return last_dxgi_present_ms_; }
     // The swapchain this replay presents into (its present/skip counters are what
     // the frame diagnostic quotes).
     [[nodiscard]] const Swapchain* Chain() const { return swapchain_; }
@@ -154,6 +159,7 @@ private:
     Status CreateFrameImage(std::uint32_t width, std::uint32_t height, DxgiFormat format);
     Status CreateSelftestResources(std::uint32_t elements);
     Status CloseAndSubmit();
+    Status CloseAndSubmit(const GpuSubmitRecord& meta);
     Status TransitionBarrier(ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
                              D3D12_RESOURCE_STATES after, bool uav = false);
 
@@ -216,6 +222,14 @@ private:
     bool in_frame_ = false;
     bool last_frame_presented_ = false;
     bool last_frame_paced_ = false;
+    std::uint64_t last_submit_ms_ = 0;
+    std::uint64_t last_dxgi_present_ms_ = 0;
+    bool frame_untiled_this_frame_ = false;
+    std::uint32_t frame_untile_gx_ = 0;
+    std::uint32_t frame_untile_gy_ = 0;
+    std::uint32_t frame_untile_gz_ = 0;
+    std::uint32_t frame_untile_ops_ = 0;
+    std::uint64_t frame_upload_bytes_ = 0;
     bool selftest_passed_ = false;
     std::string selftest_report_ = "not run";
     ReplayStats stats_{};
