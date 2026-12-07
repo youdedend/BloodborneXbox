@@ -2111,6 +2111,7 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
 void AppendControllerLostCard(bbx::platform::Hud& hud) {
     if (!g_controller_lost.load(std::memory_order_relaxed)) return;
     using bbx::platform::Hud;
+    using bbx::platform::HudColor;
     const float u = std::clamp(hud.Height() / bbx::platform::kReferenceHeightPx, 0.65f, 2.2f);
     const bbx::platform::SafeInsets safe = hud.SafeArea();
     const float title_s = 3.0f * u;
