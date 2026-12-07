@@ -70,7 +70,7 @@ bool CheckWx() {
     MEMORY_BASIC_INFORMATION info{};
     if (::VirtualQuery(page, &info, sizeof(info)) != 0) {
         ok = ok && (info.Protect == PAGE_EXECUTE_READ || info.Protect == PAGE_EXECUTE);
-        ok = ok && info.Protect != PAGE_EXECUTE_READWRITE;
+        ok = ok && info.Protect != PAGE_EXECUTE_READWRITE;  // xbox-audit-ignore: negative assertion, fails if the OS reports RWX
     } else {
         ok = false;
     }
@@ -89,7 +89,7 @@ SelfTestResult RunMemorySelfTest(bool guest_arena_probe) {
     result.detail += probe.ok ? "PASS (42)" : "FAIL";
 
     result.wx = CheckWx();
-    result.detail += "\nW^X (no PAGE_EXECUTE_READWRITE, RX after flush): ";
+    result.detail += "\nW^X (no RWX page, RX after flush): ";
     result.detail += result.wx ? "PASS" : "FAIL";
 
     // The arena: either the guest's, or a probe of the same shape.

@@ -17,6 +17,27 @@ import unittest
 NON_CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.S)
 FORBIDDEN = re.compile(r'\b(UpdateTileMappings|CreateReservedResource(?:1|2)?|GetCachedBlob)\b')
 
+# scripts/xbox_preflight_audit.py (the playbook's guardrail) has one escape hatch:
+# a per-line `xbox-audit-ignore` comment. It is the right mechanism for the
+# vendored desktop arms of upstream/bbhost and for assertions that *forbid* a bad
+# constant, but a bare marker is a silent "trust me". Require a reason on the
+# marker, so the next reader can tell the two apart without opening the guard.
+MARKER = 'xbox-audit-ignore'
+MARKER_RE = re.compile(re.escape(MARKER) + r':\s*(\S.*)$')
+MIN_REASON = 20
+
+
+def marker_violations(source):
+    """Lines carrying the audit's escape hatch without a reason."""
+    out = []
+    for index, line in enumerate(source.splitlines(), 1):
+        if MARKER not in line:
+            continue
+        match = MARKER_RE.search(line)
+        if match is None or len(match.group(1).strip()) < MIN_REASON:
+            out.append(index)
+    return out
+
 
 def violations(source):
     code = NON_CODE.sub(lambda m: '\n' * m.group().count('\n'), source)
@@ -38,6 +59,13 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(violations('/* comment\n */\nlog("a\\\"b");\npso->GetCachedBlob(x);'),
                          [(4, 'GetCachedBlob')])
 
+    def test_audit_marker_needs_a_reason(self):
+        self.assertEqual(marker_violations('x = PAGE_EXECUTE_READWRITE;  // xbox-audit-ignore\n'), [1])
+        self.assertEqual(marker_violations('x = 1;  // xbox-audit-ignore: too short\n'), [1])
+        self.assertEqual(marker_violations(
+            'x = 1;  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP\n'), [])
+        self.assertEqual(marker_violations('x = 1;  // an ordinary comment\n'), [])
+
     def test_similar_names_and_safe_allocations(self):
         self.assertEqual(violations('CreateHeap(x); CreatePlacedResource(x); '
                                     'CreateCommittedResource(x); GetCachedBlobCount();'), [])
@@ -53,6 +81,16 @@ def main():
             return 1
     root = Path(__file__).resolve().parent.parent
     failed = False
+    # Every escape hatch in the tree needs a reason, vendored code included: the
+    # audit script reads the whole repository, so an unexplained marker in a
+    # desktop arm is exactly as invisible as one in the console's own sources.
+    for path in sorted((root / 'upstream' / 'bbhost' / 'src').rglob('*')):
+        if path.suffix not in ('.cpp', '.h', '.inc', '.hpp'):
+            continue
+        for line in marker_violations(path.read_text(encoding='utf-8')):
+            print(f'{path.relative_to(root)}:{line}: xbox-audit-ignore without a reason',
+                  file=sys.stderr)
+            failed = True
     for directory in ('src', 'xbox'):
         for path in sorted((root / directory).rglob('*')):
             if path.suffix not in ('.cpp', '.h', '.inc', '.hpp'):

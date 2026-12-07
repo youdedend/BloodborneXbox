@@ -343,9 +343,9 @@ void* page_near(std::uint64_t at) {
 #if defined(_WIN32)
     const std::uint64_t reach = 0x7ff00000ull, base = at & ~0xffffull;
     for (std::uint64_t a = base - 0x10000; a > 0x10000 && base - a < reach; a -= 0x10000)
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;
+        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;  // xbox-audit-ignore: this file is not in the UWP build (desktop only)
     for (std::uint64_t a = base + 0x10000; a - base < reach; a += 0x10000)
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;
+        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;  // xbox-audit-ignore: this file is not in the UWP build (desktop only)
     return nullptr;
 #else
     void* p = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);

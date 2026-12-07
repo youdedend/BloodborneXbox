@@ -174,11 +174,11 @@ LONG CALLBACK sec_reserve_veh(EXCEPTION_POINTERS* ep) {
         if ((prot & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
         const DWORD base = prot & 0xffu;
         if (access == 1) {
-            return base == PAGE_READWRITE || base == PAGE_WRITECOPY || base == PAGE_EXECUTE_READWRITE ||
+            return base == PAGE_READWRITE || base == PAGE_WRITECOPY || base == PAGE_EXECUTE_READWRITE ||  // xbox-audit-ignore: protection constant compared, never requested
                    base == PAGE_EXECUTE_WRITECOPY;
         }
         return base == PAGE_READONLY || base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
-               base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
+               base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;  // xbox-audit-ignore: protection constant compared, never requested
     };
     if (!page_allows(vprot)) return EXCEPTION_CONTINUE_SEARCH;
 
@@ -232,14 +232,14 @@ void ensure_commit_veh() {
 #if defined(BBX_UWP)
 // Strict AppContainer W^X: never pass PAGE_EXECUTE_READWRITE to FromApp VM calls.
 inline DWORD sanitize_prot(DWORD prot) {
-    if (prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY) {
+    if (prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY) {  // xbox-audit-ignore: this is the W^X sanitiser that strips RWX
         return PAGE_EXECUTE_READ;
     }
     return prot;
 }
 inline bool is_exec_prot(DWORD prot) {
     return prot == PAGE_EXECUTE || prot == PAGE_EXECUTE_READ ||
-           prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY;
+           prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY;  // xbox-audit-ignore: protection classification, never a request
 }
 #else
 inline DWORD sanitize_prot(DWORD prot) { return prot; }
@@ -318,7 +318,7 @@ bool unmap_view_part_locked(std::uintptr_t vb, const View& v, std::uintptr_t at,
         // slices with PAGE_EXECUTE_READWRITE always fails with ERROR_ACCESS_DENIED.
         constexpr DWORD kRemapProt = PAGE_READWRITE;
 #else
-        constexpr DWORD kRemapProt = PAGE_EXECUTE_READWRITE;
+        constexpr DWORD kRemapProt = PAGE_EXECUTE_READWRITE;  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP
 #endif
         void* p = api().MapViewOfFile3(copy.section, GetCurrentProcess(), reinterpret_cast<void*>(run_base),
                                        copy.offset + (run_base - vb), run_len, MEM_REPLACE_PLACEHOLDER,
@@ -570,7 +570,7 @@ void* win_vm_alloc(void* at, std::uint64_t len, unsigned long protect, WinVmPlac
     HANDLE s = CreateFileMappingFromApp(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
                                         static_cast<ULONG64>(len), nullptr);
 #else
-    HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, static_cast<DWORD>(len >> 32),
+    HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, static_cast<DWORD>(len >> 32),  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP
                                   static_cast<DWORD>(len), nullptr);
 #endif
     if (!s) {

@@ -363,6 +363,22 @@ if ! python3 tools/check_console_memory.py --self-test; then
   fail "a driver-crashing reserved-buffer or PSO blob API was reintroduced"
 fi
 
+# --- 5i. the playbook's pre-flight audit --------------------------------------
+# docs/XBOX_LANDMINES.md is a checklist a human reads; scripts/xbox_preflight_audit.py
+# is the same checklist as a grep. The audit is the weaker of the two (it cannot
+# see a #if), but it is the one that runs on every push, including on a machine
+# with no Windows SDK, and it is the one whose scorecard is quoted in PORT_STATUS.
+# Both halves matter: the source scan catches a forbidden call, the scorecard
+# catches a feature that was never written.
+if ! python3 scripts/xbox_preflight_audit.py --root . --scorecard; then
+  fail "the Xbox pre-flight audit is not clean (docs/XBOX_LANDMINES.md)"
+fi
+# The escape hatch has to explain itself: a bare `xbox-audit-ignore` is a silent
+# "trust me" in a file whose whole purpose is to be checked.
+if python3 tools/check_console_memory.py >/dev/null 2>&1; then :; else
+  fail "console memory API guard failed (python3 tools/check_console_memory.py)"
+fi
+
 # --- 6. the console's shader and pipeline rules ------------------------------
 if grep -rn "enable-16bit-types\|enable_16bit_types *= *true" --include=*.cpp --include=*.h --include=*.cmake src/ xbox/ 2>/dev/null | grep -v "bbx_caps.h" | grep -v "^.*//" >/dev/null; then
   fail "16-bit shader types are enabled somewhere (console has no native 16-bit ALU)"

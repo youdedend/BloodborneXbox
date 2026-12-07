@@ -237,7 +237,7 @@ bool ensure_dmem_backing() {
 #else
     const DWORD hi = static_cast<DWORD>(g_dmem_size >> 32);
     const DWORD lo = static_cast<DWORD>(g_dmem_size);
-    g_dmem_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, hi, lo,
+    g_dmem_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, hi, lo,  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP
                                     nullptr);
     if (!g_dmem_map) {
         host_log("CreateFileMapping dmem 0x%llx failed: %lu",
@@ -303,7 +303,7 @@ int host_prot(int sce_prot) {
 #elif defined(_WIN32)
     const bool r = sce_prot & kProtCpuRead, w = sce_prot & kProtCpuWrite, x = sce_prot & kProtCpuExec;
     if (x) {
-        return w ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
+        return w ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP
     }
     if (w) {
         return PAGE_READWRITE;

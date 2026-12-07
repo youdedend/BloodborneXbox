@@ -758,10 +758,12 @@ struct DECLSPEC_UUID("189819f1-1db6-4b57-be54-1821339b85f7") ID3D12Device : ID3D
                                             D3D12_RESOURCE_STATES initial_state,
                                             const D3D12_CLEAR_VALUE* clear_value, REFIID riid,
                                             void** resource) = 0;
-    virtual HRESULT CreateReservedResource(const D3D12_RESOURCE_DESC* desc,
-                                           D3D12_RESOURCE_STATES initial_state,
-                                           const D3D12_CLEAR_VALUE* clear_value, REFIID riid,
-                                           void** resource) = 0;
+    // The tiled/reserved-resource creation entry point is deliberately NOT
+    // declared here. On the console it asserts in the arden UMD and takes the
+    // device down with it, so this backend never calls it (32 MiB committed
+    // slabs instead: src/host/d3d12/bbx_guest_mem.cpp). Leaving the declaration
+    // out turns a reintroduced call into a compile error in
+    // tools/syntax_check.sh rather than a black screen on a TV.
     virtual D3D12_RESOURCE_ALLOCATION_INFO GetResourceAllocationInfo(UINT visible_mask,
                                                                     UINT count,
                                                                     const D3D12_RESOURCE_DESC* descs) = 0;
@@ -784,14 +786,9 @@ struct DECLSPEC_UUID("5d5b7f8a-2f0b-4a6a-9c6c-8e1f0a3d5b11") ID3D12Device8 : ID3
 };
 
 struct DECLSPEC_UUID("8efb471d-616c-4f49-90f7-127bb763fa51") ID3D12CommandQueue : ID3D12Pageable {
-    virtual void UpdateTileMappings(ID3D12Resource* resource, UINT num_resource_regions,
-                                    const D3D12_TILED_RESOURCE_COORDINATE* resource_region_start_coordinates,
-                                    const D3D12_TILE_REGION_SIZE* resource_region_sizes,
-                                    ID3D12Heap* heap, UINT num_ranges,
-                                    const D3D12_TILE_RANGE_FLAGS* range_flags,
-                                    const UINT* heap_range_start_offsets,
-                                    const UINT* range_tile_counts,
-                                    D3D12_TILE_MAPPING_FLAGS flags) = 0;
+    // Tile mapping is deliberately NOT declared here, for the same reason as
+    // the reserved-resource factory above: the arden driver asserts on it for
+    // buffers. tools/check_console_memory.py enforces the same rule by text.
     virtual void CopyTileMappings(void* destination, const void* destination_region,
                                   void* source, const void* source_region, const void* flags,
                                   UINT* total) = 0;

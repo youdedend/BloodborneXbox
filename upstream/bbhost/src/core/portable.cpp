@@ -936,7 +936,7 @@ void* host_page_alloc(std::size_t size, bool exec) {
     (void)exec;
     return VirtualAllocFromApp(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #elif defined(_WIN32)
-    void* p = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, exec ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
+    void* p = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, exec ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP
     return p;
 #else
     void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE | (exec ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -961,7 +961,7 @@ bool host_page_make_writable(void* p, std::size_t size) {
     return VirtualProtectFromApp(p, size, PAGE_READWRITE, &old) != FALSE;
 #elif defined(_WIN32)
     DWORD old = 0;
-    return VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old) != FALSE;
+    return VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old) != FALSE;  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP
 #else
     return mprotect(p, size, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
 #endif

@@ -75,10 +75,10 @@ std::uint8_t* page_near(std::uint64_t lo, std::uint64_t hi) {
     return nullptr;
 #elif defined(_WIN32)
     for (std::uint64_t a = (hi + 0xffff) & ~0xffffull; reaches(a); a += 0x10000)
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), kPage, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), kPage, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP
             return static_cast<std::uint8_t*>(p);
     for (std::uint64_t a = (lo & ~0xffffull) - 0x10000; a > 0x10000 && reaches(a); a -= 0x10000)
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), kPage, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), kPage, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP
             return static_cast<std::uint8_t*>(p);
     return nullptr;
 #else
