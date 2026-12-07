@@ -185,6 +185,9 @@ for asset in $(grep -o 'Assets[\\/][A-Za-z0-9]*\.png' xbox/AppxManifest.xml |
     fail "xbox/Assets/$asset is named by AppxManifest.xml but missing (run tools/make-assets.py)"
   fi
 done
+if [ -f tools/make-assets.py ] && ! python3 tools/make-assets.py --check; then
+  fail "package artwork sources, dimensions, or transparency failed validation"
+fi
 
 # --- 5d. sideload readiness ---------------------------------------------------
 # A console will not install an unsigned package, and Xbox Device Portal refuses

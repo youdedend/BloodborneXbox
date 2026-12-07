@@ -1,24 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Generate the Bloodborne-inspired package logos and splash screen in xbox/Assets.
+"""Build the six manifest-referenced Bloodborne package images.
 
-The manifest names six images; makeappx fails on a package whose manifest points
-at files that are not there. Each asset is generated deterministically in pure
-Python with 4x4 supersampled signed-distance geometry:
-
-  * Deep Yharnam midnight obsidian sky (#09060A) with a glowing Paleblood
-    Crimson Moon and subtle lunar surface texture;
-  * The iconic Bloodborne Hunter's Mark (Caryll Rune of the Hunter) etched in
-    molten tarnished gold, pale ivory, and blood-crimson ember glow;
-  * Gothic cathedral spire silhouettes and Victorian tarnished-brass framing.
+The image inputs are checked-in under tools/art/; this script uses only Python's
+standard library, so a clean checkout can reproduce every output without Pillow
+or a network connection. The photo contains a baked-in title. The generator
+removes that title from the approved photo crop, applies the supplied transparent
+wordmark, and emits a separate transparent wordmark for the UWP splash screen.
 
     python3 tools/make-assets.py            # write xbox/Assets/*.png
-    python3 tools/make-assets.py --check    # exit 1 if they are missing
+    python3 tools/make-assets.py --check    # validate sources and package PNGs
 """
 
 from __future__ import annotations
 
-import math
+import array
 import struct
 import sys
 import zlib
@@ -26,315 +22,593 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "xbox" / "Assets"
+ART = ROOT / "tools" / "art"
+PHOTO_PATH = ART / "bloodborne_photo.png"
+LOGO_PATH = ART / "bloodborne_logo.png"
 
-# (file name, width, height) exactly as AppxManifest.xml names them.
+# (manifest filename, width, height, crop kind)
 IMAGES = [
-    ("StoreLogo.png", 50, 50),
-    ("Square44x44Logo.png", 44, 44),
-    ("Square150x150Logo.png", 150, 150),
-    ("Wide310x150Logo.png", 310, 150),
-    ("LargeTile.png", 310, 310),
-    ("SplashScreen.png", 620, 300),
+    ("StoreLogo.png", 50, 50, "square"),
+    ("Square44x44Logo.png", 44, 44, "square"),
+    ("Square150x150Logo.png", 150, 150, "square"),
+    ("Wide310x150Logo.png", 310, 150, "wide"),
+    ("LargeTile.png", 310, 310, "square"),
+    ("SplashScreen.png", 620, 300, "splash"),
 ]
 
-SUPERSAMPLE = 3
+# Logo placement follows the already-reviewed photo crops. These coordinates are
+# in the 1920x1080 source photo, before each square/wide center crop is applied.
+PHOTO_LOGO_CENTER = (960.0, 398.0)
+PHOTO_LOGO_WIDTH = 1050.0
+LOGO_COLOR = (230, 215, 174)  # warm ivory-gold; transparent source alpha is kept
+SPLASH_LOGO_WIDTH = 430
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def clamp(v: float, lo: float = 0.0, hi: float = 1.0) -> float:
-    return lo if v < lo else (hi if v > hi else v)
+class PngError(ValueError):
+    """Raised when an input PNG is malformed or uses an unsupported encoding."""
 
 
-def smoothstep(edge0: float, edge1: float, x: float) -> float:
-    if edge0 == edge1:
-        return 0.0 if x < edge0 else 1.0
-    t = clamp((x - edge0) / (edge1 - edge0))
-    return t * t * (3.0 - 2.0 * t)
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
 
 
-def lerp(a: float, b: float, t: float) -> float:
-    return a + (b - a) * t
+def read_png_rgba(path: Path) -> tuple[int, int, bytes]:
+    """Decode a non-interlaced 8-bit PNG into RGBA using only the stdlib."""
+    data = path.read_bytes()
+    if not data.startswith(PNG_SIGNATURE):
+        raise PngError(f"{path}: not a PNG")
+
+    width = height = bit_depth = color_type = None
+    palette = b""
+    palette_alpha = b""
+    compressed = bytearray()
+    pos = len(PNG_SIGNATURE)
+    while pos + 12 <= len(data):
+        length = struct.unpack_from(">I", data, pos)[0]
+        tag = data[pos + 4 : pos + 8]
+        start, end = pos + 8, pos + 8 + length
+        if end + 4 > len(data):
+            raise PngError(f"{path}: truncated PNG chunk")
+        payload = data[start:end]
+        if tag == b"IHDR":
+            if length != 13:
+                raise PngError(f"{path}: invalid IHDR")
+            width, height, bit_depth, color_type, compression, filt, interlace = struct.unpack(
+                ">IIBBBBB", payload
+            )
+            if not width or not height or bit_depth != 8:
+                raise PngError(f"{path}: only non-empty 8-bit PNGs are supported")
+            if compression != 0 or filt != 0 or interlace != 0:
+                raise PngError(f"{path}: compressed/filter/interlace mode is unsupported")
+        elif tag == b"PLTE":
+            palette = payload
+        elif tag == b"tRNS":
+            palette_alpha = payload
+        elif tag == b"IDAT":
+            compressed.extend(payload)
+        elif tag == b"IEND":
+            break
+        pos = end + 4
+
+    if width is None or height is None or color_type is None:
+        raise PngError(f"{path}: missing IHDR")
+    channels_by_type = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    channels = channels_by_type.get(color_type)
+    if channels is None:
+        raise PngError(f"{path}: unsupported PNG color type {color_type}")
+    if color_type == 3 and (not palette or len(palette) % 3):
+        raise PngError(f"{path}: indexed PNG has an invalid palette")
+
+    stride = width * channels
+    try:
+        filtered = zlib.decompress(compressed)
+    except zlib.error as exc:
+        raise PngError(f"{path}: invalid IDAT stream: {exc}") from exc
+    if len(filtered) != height * (stride + 1):
+        raise PngError(f"{path}: unexpected decompressed data length")
+
+    rows = bytearray(height * stride)
+    src_pos = 0
+    previous = bytearray(stride)
+    for y in range(height):
+        filter_type = filtered[src_pos]
+        src_pos += 1
+        encoded = filtered[src_pos : src_pos + stride]
+        src_pos += stride
+        row = bytearray(stride)
+        for i, value in enumerate(encoded):
+            left = row[i - channels] if i >= channels else 0
+            above = previous[i]
+            upper_left = previous[i - channels] if i >= channels else 0
+            if filter_type == 0:
+                predictor = 0
+            elif filter_type == 1:
+                predictor = left
+            elif filter_type == 2:
+                predictor = above
+            elif filter_type == 3:
+                predictor = (left + above) // 2
+            elif filter_type == 4:
+                predictor = _paeth(left, above, upper_left)
+            else:
+                raise PngError(f"{path}: unsupported PNG filter {filter_type}")
+            row[i] = (value + predictor) & 0xFF
+        rows[y * stride : (y + 1) * stride] = row
+        previous = row
+
+    rgba = bytearray(width * height * 4)
+    if color_type == 6:
+        return width, height, bytes(rows)
+    if color_type == 2:
+        src = 0
+        dst = 0
+        for _ in range(width * height):
+            rgba[dst : dst + 3] = rows[src : src + 3]
+            rgba[dst + 3] = 255
+            src += 3
+            dst += 4
+    elif color_type == 3:
+        dst = 0
+        palette_size = len(palette) // 3
+        for index in rows:
+            if index >= palette_size:
+                raise PngError(f"{path}: palette index {index} is out of range")
+            offset = index * 3
+            rgba[dst : dst + 3] = palette[offset : offset + 3]
+            rgba[dst + 3] = palette_alpha[index] if index < len(palette_alpha) else 255
+            dst += 4
+    elif color_type == 0:
+        dst = 0
+        for value in rows:
+            rgba[dst : dst + 4] = bytes((value, value, value, 255))
+            dst += 4
+    else:  # grayscale with alpha
+        dst = 0
+        for src in range(0, len(rows), 2):
+            value, alpha = rows[src], rows[src + 1]
+            rgba[dst : dst + 4] = bytes((value, value, value, alpha))
+            dst += 4
+    return width, height, bytes(rgba)
 
 
-def lerp_rgb(
-    c0: tuple[float, float, float], c1: tuple[float, float, float], t: float
-) -> tuple[float, float, float]:
-    t = clamp(t)
-    return (
-        lerp(c0[0], c1[0], t),
-        lerp(c0[1], c1[1], t),
-        lerp(c0[2], c1[2], t),
-    )
+def encode_png_rgba(width: int, height: int, rgba: bytes | bytearray) -> bytes:
+    """Encode non-interlaced RGBA PNG rows with the deterministic None filter."""
+    if len(rgba) != width * height * 4:
+        raise ValueError("RGBA buffer has the wrong length")
+    raw = bytearray()
+    stride = width * 4
+    for y in range(height):
+        raw.append(0)
+        raw.extend(rgba[y * stride : (y + 1) * stride])
 
-
-def sd_segment(
-    px: float, py: float, ax: float, ay: float, bx: float, by: float
-) -> float:
-    pax, pay = px - ax, py - ay
-    bax, bay = bx - ax, by - ay
-    denom = bax * bax + bay * bay
-    h = 0.0 if denom <= 1e-9 else clamp((pax * bax + pay * bay) / denom)
-    dx = pax - bax * h
-    dy = pay - bay * h
-    return math.hypot(dx, dy)
-
-
-def hunters_mark_sdf(px: float, py: float) -> float:
-    """Signed distance to the Bloodborne Hunter's Mark (Caryll Rune of the Hunter).
-
-    Coordinates are in [-1, 1] vertical space with (0, 0) at the rune center
-    and +y pointing down.
-    """
-    ax = abs(px)
-
-    # 1. Central vertical hanging shaft + top spire + lower ritual drip
-    d_spine = sd_segment(ax, py, 0.0, -0.78, 0.0, 0.45)
-    d_drip = sd_segment(ax, py, 0.0, 0.45, 0.0, 0.77)
-
-    # 2. Upper horizontal suspension cross-bar and lower nexus bar
-    d_top_bar = sd_segment(ax, py, 0.0, -0.57, 0.135, -0.57)
-    d_low_bar = sd_segment(ax, py, 0.0, 0.43, 0.095, 0.43)
-
-    # 3. Outer sweeping diamond / crescent arms of the hanging mark
-    d_arm_upper = sd_segment(ax, py, 0.0, -0.43, 0.34, -0.05)
-    d_arm_lower = sd_segment(ax, py, 0.34, -0.05, 0.175, 0.35)
-    d_arm_close = sd_segment(ax, py, 0.175, 0.35, 0.0, 0.45)
-
-    # 4. The four signature inward-hooked Caryll rune barbs
-    d_barb_hi = sd_segment(ax, py, 0.255, -0.155, 0.105, -0.045)
-    d_barb_lo = sd_segment(ax, py, 0.245, 0.145, 0.095, 0.055)
-
-    # 5. Lower ritual fork prongs flanking the central drip
-    d_fork = sd_segment(ax, py, 0.02, 0.44, 0.085, 0.63)
-
-    d = min(
-        d_spine,
-        d_drip,
-        d_top_bar,
-        d_low_bar,
-        d_arm_upper,
-        d_arm_lower,
-        d_arm_close,
-        d_barb_hi,
-        d_barb_lo,
-        d_fork,
-    )
-
-    # Subtle hand-carved organic rune edge variation
-    etch = (
-        0.0035 * math.sin(py * 29.0 + ax * 17.0)
-        + 0.0020 * math.cos(py * 53.0 - ax * 23.0)
-    )
-    return d + etch
-
-
-def gothic_spires_alpha(px: float, py: float) -> float:
-    """Silhouette coverage [0..1] for Yharnam gothic cathedral spires at the horizon."""
-    ax = abs(px)
-    # Base horizon wall
-    horizon = 0.78
-    # Repeated gothic pinnacles and pointed arches
-    spires = (
-        (0.38, 0.38, 0.11),
-        (0.58, 0.18, 0.13),
-        (0.78, 0.44, 0.09),
-        (1.02, 0.08, 0.16),
-        (1.26, 0.34, 0.11),
-        (1.48, 0.22, 0.13),
-        (1.72, 0.42, 0.10),
-    )
-    h = horizon
-    for sx, top_y, half_w in spires:
-        dx = abs(ax - sx)
-        if dx < half_w:
-            # Steep gothic spire profile with a sharp finial needle
-            t = dx / half_w
-            spire_y = top_y + (horizon - top_y) * (t ** 0.65)
-            if spire_y < h:
-                h = spire_y
-        # Spire needle tip
-        if dx < 0.012 and py > top_y - 0.11:
-            h = min(h, top_y - 0.11 + (dx / 0.012) * 0.11)
-    return smoothstep(h - 0.012, h + 0.012, py)
-
-
-def sample_art(u: float, v: float, aspect: float) -> tuple[int, int, int]:
-    """Evaluate the Bloodborne icon/splash artwork at normalized (u, v) in [0, 1]^2."""
-    # Aspect-corrected coordinate system with py in [-1, 1], px in [-aspect, aspect]
-    px = (u - 0.5) * 2.0 * aspect
-    py = (v - 0.5) * 2.0
-    r_center = math.hypot(px, py)
-
-    # 1. Yharnam Midnight Sky & Paleblood Atmosphere
-    night_zenith = (9.0, 6.0, 11.0)
-    night_horizon = (26.0, 9.0, 14.0)
-    sky_t = clamp((py + 1.0) * 0.5)
-    rgb = lerp_rgb(night_zenith, night_horizon, sky_t * sky_t)
-
-    # Atmospheric blood-mist clouds
-    mist = 0.5 + 0.5 * math.sin(px * 2.8 + math.cos(py * 3.4) * 1.2) * math.cos(
-        py * 2.3 - px * 1.4
-    )
-    rgb = lerp_rgb(rgb, (52.0, 11.0, 16.0), mist * 0.28 * smoothstep(1.6, 0.1, r_center))
-
-    # 2. The Paleblood / Red Moon centered behind the Hunter's Mark
-    moon_y = py + 0.03
-    moon_r = math.hypot(px, moon_y)
-    moon_radius = 0.64
-
-    # Outer crimson moon corona
-    corona = math.exp(-max(0.0, moon_r - 0.18) * 2.35)
-    rgb = lerp_rgb(rgb, (132.0, 18.0, 24.0), corona * 0.65)
-
-    # Moon disc with lunar maria texture and bright crimson-gold limb
-    if moon_r < moon_radius + 0.03:
-        disc_mask = 1.0 - smoothstep(moon_radius - 0.02, moon_radius + 0.015, moon_r)
-        crater = (
-            0.5
-            + 0.28 * math.sin(px * 8.5 + py * 5.0)
-            + 0.22 * math.cos(px * 15.0 - py * 12.0)
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + tag
+            + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
         )
-        limb = clamp(moon_r / moon_radius)
-        moon_core = lerp_rgb((150.0, 24.0, 26.0), (88.0, 12.0, 16.0), crater * 0.65)
-        moon_edge = (225.0, 74.0, 42.0)
-        moon_col = lerp_rgb(moon_core, moon_edge, limb ** 2.6)
-        rgb = lerp_rgb(rgb, moon_col, disc_mask * 0.78)
 
-    # Thin tarnished-gold lunar astrolabe ring around the Blood Moon
-    ring_d = abs(moon_r - 0.72)
-    if ring_d < 0.022:
-        ring_t = 1.0 - smoothstep(0.004, 0.020, ring_d)
-        rgb = lerp_rgb(rgb, (176.0, 134.0, 74.0), ring_t * 0.55)
-
-    # 3. Yharnam Gothic Cathedral Spires along the horizon
-    spire_cov = gothic_spires_alpha(px, py)
-    if spire_cov > 0.0:
-        # Dark obsidian silhouette with faint blood-moon rim light
-        spire_col = (10.0, 7.0, 11.0)
-        rgb = lerp_rgb(rgb, spire_col, spire_cov * 0.92)
-
-    # 4. Wide-tile / SplashScreen ornamental Victorian filigree wings
-    if aspect > 1.35:
-        ax = abs(px)
-        if 0.80 < ax < aspect - 0.16:
-            line_d = abs(py)
-            if line_d < 0.03:
-                t = 1.0 - smoothstep(0.005, 0.024, line_d)
-                rgb = lerp_rgb(rgb, (186.0, 142.0, 78.0), t * 0.65)
-            # Diamond finials along the wing rule
-            for gem_x in (0.94, 1.32, 1.68):
-                if gem_x < aspect - 0.20:
-                    gd = abs(ax - gem_x) + abs(py)
-                    if gd < 0.065:
-                        gt = 1.0 - smoothstep(0.02, 0.062, gd)
-                        rgb = lerp_rgb(rgb, (226.0, 178.0, 98.0), gt * 0.85)
-
-    # 5. The Centerpiece: Bloodborne Hunter's Mark (Caryll Rune)
-    d_rune = hunters_mark_sdf(px, py)
-
-    # Outer blood-ember aura around the rune
-    if d_rune < 0.22:
-        aura = math.exp(-max(0.0, d_rune) * 18.0)
-        rgb = lerp_rgb(rgb, (212.0, 28.0, 28.0), aura * 0.72)
-
-    # Carved crimson-bronze bevel
-    if d_rune < 0.048:
-        bevel = 1.0 - smoothstep(0.022, 0.046, d_rune)
-        rgb = lerp_rgb(rgb, (228.0, 82.0, 44.0), bevel * 0.92)
-
-    # Molten tarnished-gold & paleblood ivory rune core
-    if d_rune < 0.026:
-        core = 1.0 - smoothstep(0.007, 0.025, d_rune)
-        hot_center = 1.0 - smoothstep(0.0, 0.013, d_rune)
-        rune_col = lerp_rgb((228.0, 178.0, 96.0), (252.0, 236.0, 198.0), hot_center)
-        rgb = lerp_rgb(rgb, rune_col, core)
-
-    # 6. Ornate Victorian Tarnished-Gold & Blood-Iron Border Frame
-    # Convert border distance to normalized [0..0.5] edge distance
-    edge_x = min(u, 1.0 - u) * aspect
-    edge_y = min(v, 1.0 - v)
-    edge = min(edge_x, edge_y)
-
-    # Outer dark vignette
-    if edge < 0.09:
-        vig = 1.0 - smoothstep(0.0, 0.09, edge)
-        rgb = lerp_rgb(rgb, (7.0, 5.0, 8.0), vig * 0.65)
-
-    # Tarnished brass frame line
-    frame_d = abs(edge - 0.045)
-    if frame_d < 0.014:
-        ft = 1.0 - smoothstep(0.003, 0.013, frame_d)
-        rgb = lerp_rgb(rgb, (172.0, 128.0, 68.0), ft * 0.80)
-
-    # Corner diamond studs
-    corner_d = abs(edge_x - 0.045) + abs(edge_y - 0.045)
-    if corner_d < 0.045:
-        ct = 1.0 - smoothstep(0.012, 0.042, corner_d)
-        rgb = lerp_rgb(rgb, (228.0, 176.0, 96.0), ct * 0.90)
-
-    return (
-        int(clamp(rgb[0], 0.0, 255.0) + 0.5),
-        int(clamp(rgb[1], 0.0, 255.0) + 0.5),
-        int(clamp(rgb[2], 0.0, 255.0) + 0.5),
-    )
-
-
-def render(width: int, height: int) -> bytes:
-    """RGBA rows, supersampled, as the raw IDAT payload."""
-    rows = bytearray()
-    step = 1.0 / SUPERSAMPLE
-    aspect = float(width) / float(height)
-    n = SUPERSAMPLE * SUPERSAMPLE
-    for py in range(height):
-        rows.append(0)  # filter: none
-        for px in range(width):
-            r = g = b = 0
-            for sy in range(SUPERSAMPLE):
-                v = (py + (sy + 0.5) * step) / height
-                for sx in range(SUPERSAMPLE):
-                    u = (px + (sx + 0.5) * step) / width
-                    cr, cg, cb = sample_art(u, v, aspect)
-                    r += cr
-                    g += cg
-                    b += cb
-            rows.extend((r // n, g // n, b // n, 255))
-    return bytes(rows)
-
-
-def chunk(tag: bytes, payload: bytes) -> bytes:
-    return (
-        struct.pack(">I", len(payload))
-        + tag
-        + payload
-        + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
-    )
-
-
-def png(width: int, height: int) -> bytes:
     header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
     return (
-        b"\x89PNG\r\n\x1a\n"
+        PNG_SIGNATURE
         + chunk(b"IHDR", header)
-        + chunk(b"IDAT", zlib.compress(render(width, height), 9))
+        + chunk(b"IDAT", zlib.compress(raw, 9))
         + chunk(b"IEND", b"")
     )
 
 
-def main(argv: list[str]) -> int:
-    check = "--check" in argv
-    missing = []
-    for name, width, height in IMAGES:
-        path = ASSETS / name
-        if check:
-            if not path.is_file():
-                missing.append(name)
+class IntegralPlane:
+    """Summed-area table for one RGBA component, supporting fractional boxes."""
+
+    def __init__(self, width: int, height: int, rgba: bytes, channel: int):
+        self.width = width
+        self.height = height
+        self.pitch = width + 1
+        self.values = array.array("I", [0]) * ((width + 1) * (height + 1))
+        for y in range(height):
+            source = y * width * 4 + channel
+            previous_row = y * self.pitch
+            row = (y + 1) * self.pitch
+            row_sum = 0
+            for x in range(width):
+                row_sum += rgba[source + x * 4]
+                self.values[row + x + 1] = self.values[previous_row + x + 1] + row_sum
+
+    def _at(self, x: float, y: float) -> float:
+        x = max(0.0, min(float(self.width), x))
+        y = max(0.0, min(float(self.height), y))
+        ix, iy = int(x), int(y)
+        dx, dy = x - ix, y - iy
+        index = iy * self.pitch + ix
+        total = float(self.values[index])
+        if dx and ix < self.width:
+            total += dx * (self.values[index + 1] - self.values[index])
+        if dy and iy < self.height:
+            below = index + self.pitch
+            total += dy * (self.values[below] - self.values[index])
+        if dx and dy and ix < self.width and iy < self.height:
+            below = index + self.pitch
+            pixel = (
+                self.values[below + 1]
+                - self.values[index + 1]
+                - self.values[below]
+                + self.values[index]
+            )
+            total += dx * dy * pixel
+        return total
+
+    def mean(self, x0: float, y0: float, x1: float, y1: float) -> int:
+        area = (x1 - x0) * (y1 - y0)
+        if area <= 0.0:
+            return 0
+        total = (
+            self._at(x1, y1)
+            - self._at(x0, y1)
+            - self._at(x1, y0)
+            + self._at(x0, y0)
+        )
+        return max(0, min(255, int(total / area + 0.5)))
+
+
+def center_crop(width: int, height: int, target_width: int, target_height: int) -> tuple[float, float, float, float]:
+    """Return a centered source-pixel crop matching the target aspect ratio."""
+    target_aspect = target_width / target_height
+    source_aspect = width / height
+    if source_aspect > target_aspect:
+        crop_width = height * target_aspect
+        left = (width - crop_width) / 2.0
+        return left, 0.0, left + crop_width, float(height)
+    crop_height = width / target_aspect
+    top = (height - crop_height) / 2.0
+    return 0.0, top, float(width), top + crop_height
+
+
+def remove_embedded_title(width: int, height: int, rgba: bytes) -> bytes:
+    """Inpaint the original pale-gold title before adding the replacement logo.
+
+    The approved 1920x1080 photo has a known title band. A color-keyed mask and a
+    three-pixel dilation remove only its warm, bright lettering. Each short run
+    is filled by horizontal interpolation from the untouched photo on either
+    side, which keeps the surrounding low-contrast texture continuous at tile
+    sizes without introducing a flat banner or duplicate lettering.
+    """
+    mask = bytearray(width * height)
+    x0, x1 = max(0, 440), min(width, 1490)
+    y0, y1 = max(0, 285), min(height, 505)
+    for y in range(y0, y1):
+        src = y * width * 4
+        row = y * width
+        for x in range(x0, x1):
+            offset = src + x * 4
+            r, g, b = rgba[offset], rgba[offset + 1], rgba[offset + 2]
+            if r >= 100 and g >= 72 and r * 4 >= b * 5 and g * 20 >= b * 23:
+                mask[row + x] = 1
+
+    radius = 3
+    horizontal = bytearray(width * height)
+    for y in range(height):
+        row = y * width
+        x = 0
+        while x < width:
+            if not mask[row + x]:
+                x += 1
+                continue
+            start = x
+            while x < width and mask[row + x]:
+                x += 1
+            for xx in range(max(0, start - radius), min(width, x + radius)):
+                horizontal[row + xx] = 1
+
+    dilated = bytearray(width * height)
+    for y in range(height):
+        row = y * width
+        for x in range(width):
+            if horizontal[row + x]:
+                for yy in range(max(0, y - radius), min(height, y + radius + 1)):
+                    dilated[yy * width + x] = 1
+
+    cleaned = bytearray(rgba)
+    for y in range(height):
+        row = y * width
+        x = 0
+        while x < width:
+            if not dilated[row + x]:
+                x += 1
+                continue
+            start = x
+            while x < width and dilated[row + x]:
+                x += 1
+            end = x - 1
+            left_x = max(0, start - 1)
+            right_x = min(width - 1, end + 1)
+            left = (row + left_x) * 4
+            right = (row + right_x) * 4
+            span = end - start + 2
+            for xx in range(start, end + 1):
+                t = (xx - start + 1) / span
+                dst = (row + xx) * 4
+                for channel in range(3):
+                    a, b = rgba[left + channel], rgba[right + channel]
+                    cleaned[dst + channel] = int(a * (1.0 - t) + b * t + 0.5)
+                cleaned[dst + 3] = 255
+    return bytes(cleaned)
+
+
+def resize_photo(
+    planes: tuple[IntegralPlane, IntegralPlane, IntegralPlane],
+    target_width: int,
+    target_height: int,
+    crop: tuple[float, float, float, float],
+) -> bytearray:
+    """Area-resample a centered photo crop into an opaque RGBA buffer."""
+    left, top, right, bottom = crop
+    crop_width, crop_height = right - left, bottom - top
+    output = bytearray(target_width * target_height * 4)
+    for y in range(target_height):
+        sy0 = top + y * crop_height / target_height
+        sy1 = top + (y + 1) * crop_height / target_height
+        for x in range(target_width):
+            sx0 = left + x * crop_width / target_width
+            sx1 = left + (x + 1) * crop_width / target_width
+            dst = (y * target_width + x) * 4
+            output[dst] = planes[0].mean(sx0, sy0, sx1, sy1)
+            output[dst + 1] = planes[1].mean(sx0, sy0, sx1, sy1)
+            output[dst + 2] = planes[2].mean(sx0, sy0, sx1, sy1)
+            output[dst + 3] = 255
+    return output
+
+
+def resize_alpha(
+    width: int,
+    height: int,
+    alpha_plane: IntegralPlane,
+    target_width: int,
+    target_height: int,
+) -> bytearray:
+    """Area-resample the logo's alpha channel without introducing a halo."""
+    output = bytearray(target_width * target_height)
+    for y in range(target_height):
+        sy0 = y * height / target_height
+        sy1 = (y + 1) * height / target_height
+        for x in range(target_width):
+            sx0 = x * width / target_width
+            sx1 = (x + 1) * width / target_width
+            output[y * target_width + x] = alpha_plane.mean(sx0, sy0, sx1, sy1)
+    return output
+
+
+def composite_wordmark(
+    rgba: bytearray,
+    target_width: int,
+    target_height: int,
+    crop: tuple[float, float, float, float],
+    logo_width: int,
+    logo_height: int,
+    logo_alpha: IntegralPlane,
+    color: tuple[int, int, int] = LOGO_COLOR,
+) -> None:
+    """Composite the replacement wordmark at the reviewed photo-logo position."""
+    left, top, right, bottom = crop
+    crop_width, crop_height = right - left, bottom - top
+    scale = target_width / crop_width
+    mark_width = max(1, int(PHOTO_LOGO_WIDTH * scale + 0.5))
+    mark_height = max(1, int(logo_height * mark_width / logo_width + 0.5))
+    center_x = (PHOTO_LOGO_CENTER[0] - left) * scale
+    center_y = (PHOTO_LOGO_CENTER[1] - top) * target_height / crop_height
+    mark_x = int(center_x - mark_width / 2.0 + 0.5)
+    mark_y = int(center_y - mark_height / 2.0 + 0.5)
+    alpha = resize_alpha(logo_width, logo_height, logo_alpha, mark_width, mark_height)
+
+    for y in range(mark_height):
+        dest_y = mark_y + y
+        if dest_y < 0 or dest_y >= target_height:
             continue
-        ASSETS.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(png(width, height))
-        print(f"wrote {path.relative_to(ROOT)} ({width}x{height})")
-    if check and missing:
-        print("missing assets: " + ", ".join(missing), file=sys.stderr)
+        for x in range(mark_width):
+            dest_x = mark_x + x
+            if dest_x < 0 or dest_x >= target_width:
+                continue
+            a = alpha[y * mark_width + x]
+            if not a:
+                continue
+            inv = 255 - a
+            dst = (dest_y * target_width + dest_x) * 4
+            rgba[dst] = (color[0] * a + rgba[dst] * inv + 127) // 255
+            rgba[dst + 1] = (color[1] * a + rgba[dst + 1] * inv + 127) // 255
+            rgba[dst + 2] = (color[2] * a + rgba[dst + 2] * inv + 127) // 255
+            rgba[dst + 3] = 255
+
+
+def make_photo_asset(
+    photo_width: int,
+    photo_height: int,
+    photo_planes: tuple[IntegralPlane, IntegralPlane, IntegralPlane],
+    logo_size: tuple[int, int],
+    logo_alpha: IntegralPlane,
+    width: int,
+    height: int,
+) -> bytes:
+    crop = center_crop(photo_width, photo_height, width, height)
+    pixels = resize_photo(photo_planes, width, height, crop)
+    composite_wordmark(
+        pixels,
+        width,
+        height,
+        crop,
+        logo_size[0],
+        logo_size[1],
+        logo_alpha,
+    )
+    return bytes(pixels)
+
+
+def make_transparent_splash(
+    width: int,
+    height: int,
+    logo_size: tuple[int, int],
+    logo_alpha: IntegralPlane,
+) -> bytes:
+    """Place only the supplied warm-ivory logo on a fully transparent canvas."""
+    source_width, source_height = logo_size
+    mark_width = min(width, SPLASH_LOGO_WIDTH)
+    mark_height = max(1, int(source_height * mark_width / source_width + 0.5))
+    alpha = resize_alpha(source_width, source_height, logo_alpha, mark_width, mark_height)
+    left = (width - mark_width) // 2
+    top = (height - mark_height) // 2
+    pixels = bytearray(width * height * 4)
+    for y in range(mark_height):
+        for x in range(mark_width):
+            a = alpha[y * mark_width + x]
+            if not a:
+                continue
+            dst = ((top + y) * width + left + x) * 4
+            pixels[dst : dst + 4] = bytes((LOGO_COLOR[0], LOGO_COLOR[1], LOGO_COLOR[2], a))
+    return bytes(pixels)
+
+
+def render_assets(
+    photo_size: tuple[int, int, bytes], logo_size: tuple[int, int, bytes]
+) -> dict[str, tuple[int, int, bytes]]:
+    """Render all package assets as RGBA pixels, before PNG compression."""
+    photo_width, photo_height, photo_rgba = photo_size
+    logo_width, logo_height, logo_rgba = logo_size
+    if (photo_width, photo_height) != (1920, 1080):
+        raise ValueError("photo source must remain 1920x1080 to match the reviewed crop")
+    if (logo_width, logo_height) != (2876, 547):
+        raise ValueError("replacement wordmark source must remain 2876x547")
+
+    photo_rgba = remove_embedded_title(photo_width, photo_height, photo_rgba)
+    photo_planes = tuple(
+        IntegralPlane(photo_width, photo_height, photo_rgba, channel)
+        for channel in range(3)
+    )
+    logo_alpha = IntegralPlane(logo_width, logo_height, logo_rgba, 3)
+    rendered: dict[str, tuple[int, int, bytes]] = {}
+    for name, width, height, kind in IMAGES:
+        if kind == "splash":
+            pixels = make_transparent_splash(
+                width, height, (logo_width, logo_height), logo_alpha
+            )
+        else:
+            pixels = make_photo_asset(
+                photo_width,
+                photo_height,
+                photo_planes,
+                (logo_width, logo_height),
+                logo_alpha,
+                width,
+                height,
+            )
+        rendered[name] = (width, height, pixels)
+    return rendered
+
+
+def check_assets() -> int:
+    problems = []
+    source_sizes: dict[Path, tuple[int, int]] = {
+        PHOTO_PATH: (1920, 1080),
+        LOGO_PATH: (2876, 547),
+    }
+    decoded_sources: dict[Path, tuple[int, int, bytes]] = {}
+    for source, expected_size in source_sizes.items():
+        if not source.is_file():
+            problems.append(f"missing art source: {source.relative_to(ROOT)}")
+            continue
+        try:
+            source_width, source_height, source_pixels = read_png_rgba(source)
+        except (OSError, PngError) as exc:
+            problems.append(str(exc))
+            continue
+        if (source_width, source_height) != expected_size:
+            problems.append(
+                f"{source.relative_to(ROOT)} is {source_width}x{source_height}, expected {expected_size[0]}x{expected_size[1]}"
+            )
+        decoded_sources[source] = (source_width, source_height, source_pixels)
+
+    if PHOTO_PATH in decoded_sources:
+        photo_alpha = decoded_sources[PHOTO_PATH][2][3::4]
+        if any(a != 255 for a in photo_alpha):
+            problems.append(f"{PHOTO_PATH.relative_to(ROOT)} should be an opaque photo")
+    if LOGO_PATH in decoded_sources:
+        logo_alpha = decoded_sources[LOGO_PATH][2][3::4]
+        if not any(a == 0 for a in logo_alpha) or not any(a != 0 for a in logo_alpha):
+            problems.append(f"{LOGO_PATH.relative_to(ROOT)} must contain both transparent and visible pixels")
+
+    decoded_outputs: dict[str, tuple[int, int, bytes]] = {}
+    for name, width, height, kind in IMAGES:
+        path = ASSETS / name
+        if not path.is_file():
+            problems.append(f"missing package image: {path.relative_to(ROOT)}")
+            continue
+        try:
+            actual_width, actual_height, pixels = read_png_rgba(path)
+        except (OSError, PngError) as exc:
+            problems.append(str(exc))
+            continue
+        if (actual_width, actual_height) != (width, height):
+            problems.append(
+                f"{path.relative_to(ROOT)} is {actual_width}x{actual_height}, expected {width}x{height}"
+            )
+        alphas = pixels[3::4]
+        if kind == "splash":
+            if not any(a == 0 for a in alphas) or not any(a != 0 for a in alphas):
+                problems.append(f"{path.relative_to(ROOT)} must contain both transparent and visible pixels")
+        elif any(a != 255 for a in alphas):
+            problems.append(f"{path.relative_to(ROOT)} should be an opaque photo tile")
+        decoded_outputs[name] = (actual_width, actual_height, pixels)
+
+    if not problems:
+        rendered = render_assets(decoded_sources[PHOTO_PATH], decoded_sources[LOGO_PATH])
+        for name, expected in rendered.items():
+            actual = decoded_outputs[name]
+            if actual != expected:
+                problems.append(
+                    f"xbox/Assets/{name} does not match the deterministic source render"
+                )
+
+    if problems:
+        for problem in problems:
+            print(f"assets: FAIL: {problem}", file=sys.stderr)
         print("run: python3 tools/make-assets.py", file=sys.stderr)
         return 1
+    print("assets: all six manifest images match the deterministic source render")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if "--check" in argv:
+        return check_assets()
+    unknown = [arg for arg in argv if arg.startswith("-")]
+    if unknown:
+        print("unknown option(s): " + ", ".join(unknown), file=sys.stderr)
+        return 2
+
+    for source in (PHOTO_PATH, LOGO_PATH):
+        if not source.is_file():
+            print(f"missing art source: {source.relative_to(ROOT)}", file=sys.stderr)
+            return 1
+
+    try:
+        photo = read_png_rgba(PHOTO_PATH)
+        logo = read_png_rgba(LOGO_PATH)
+        rendered = render_assets(photo, logo)
+    except (OSError, PngError, ValueError) as exc:
+        print(f"assets: {exc}", file=sys.stderr)
+        return 1
+
+    ASSETS.mkdir(parents=True, exist_ok=True)
+    for name, (width, height, pixels) in rendered.items():
+        path = ASSETS / name
+        path.write_bytes(encode_png_rgba(width, height, pixels))
+        print(f"wrote {path.relative_to(ROOT)} ({width}x{height})")
     return 0
 
 
