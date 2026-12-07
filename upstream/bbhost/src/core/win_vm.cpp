@@ -2,11 +2,14 @@
 
 #if defined(_WIN32)
 
+#include "core/win_vm_prot.h"
 #include "log.h"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -14,6 +17,7 @@
 namespace {
 
 constexpr std::uint64_t kGran = 0x10000;  // the allocation granularity
+constexpr std::uint64_t kHostPage = 0x1000;
 
 #if defined(BBX_UWP)
 // The two plain calls this file still makes, through the AppContainer's
@@ -101,17 +105,60 @@ const Api& api() {
 }
 #endif  // BBX_UWP
 
-// Every view this layer made: base -> section, offset, length, ownership.
+// Every view this layer made: base -> section, offset, length, ownership, and
+// per-subrange tracked protections (BBX_UWP: prevents a sub-range mprotect from
+// clobbering unrelated uncommitted 64 KiB chunks in the same SEC_RESERVE view).
 struct View {
     HANDLE section = nullptr;
     std::uint64_t offset = 0;
     std::uint64_t len = 0;
-    bool owned = false;     // a private section: closed when its last view goes
-    bool noaccess = false;  // mapped with PAGE_NOACCESS; VEH must not commit on fault
-    DWORD prot = PAGE_READWRITE;
+    bool owned = false;  // a private section: closed when its last view goes
+    WinVmProtMap prots;
 };
 SRWLOCK g_srw = SRWLOCK_INIT;
 thread_local int t_vm_lock_depth = 0;
+
+struct LastFaultDiag {
+    std::atomic<const char*> reason{nullptr};
+    std::atomic<std::uint64_t> addr{0};
+    std::atomic<std::uint32_t> access{0};
+    std::atomic<std::uint64_t> view_base{0};
+    std::atomic<std::uint64_t> view_len{0};
+    std::atomic<std::uint64_t> span_lo{0};
+    std::atomic<std::uint64_t> span_hi{0};
+    std::atomic<std::uint32_t> span_prot{0};
+    std::atomic<std::uint32_t> mbi_state{0};
+    std::atomic<std::uint32_t> mbi_prot{0};
+    std::atomic<std::uint32_t> mbi_alloc_prot{0};
+    std::atomic<std::uint64_t> chunk_lo{0};
+    std::atomic<std::uint64_t> chunk_hi{0};
+    std::atomic<std::uint32_t> commit_err{0};
+    std::atomic<std::uint32_t> page_err{0};
+    std::atomic<std::uint32_t> prot_err{0};
+};
+LastFaultDiag g_last_fault;
+
+void record_fault_diag(const char* reason, std::uintptr_t addr, ULONG_PTR access, std::uintptr_t vb,
+                       std::uint64_t vlen, const WinVmProtSpan& span, const MEMORY_BASIC_INFORMATION& m,
+                       std::uint64_t chunk_lo, std::uint64_t chunk_hi, DWORD commit_err, DWORD page_err,
+                       DWORD prot_err) {
+    g_last_fault.addr.store(static_cast<std::uint64_t>(addr), std::memory_order_relaxed);
+    g_last_fault.access.store(static_cast<std::uint32_t>(access), std::memory_order_relaxed);
+    g_last_fault.view_base.store(static_cast<std::uint64_t>(vb), std::memory_order_relaxed);
+    g_last_fault.view_len.store(vlen, std::memory_order_relaxed);
+    g_last_fault.span_lo.store(span.lo, std::memory_order_relaxed);
+    g_last_fault.span_hi.store(span.hi, std::memory_order_relaxed);
+    g_last_fault.span_prot.store(span.prot, std::memory_order_relaxed);
+    g_last_fault.mbi_state.store(static_cast<std::uint32_t>(m.State), std::memory_order_relaxed);
+    g_last_fault.mbi_prot.store(static_cast<std::uint32_t>(m.Protect), std::memory_order_relaxed);
+    g_last_fault.mbi_alloc_prot.store(static_cast<std::uint32_t>(m.AllocationProtect), std::memory_order_relaxed);
+    g_last_fault.chunk_lo.store(chunk_lo, std::memory_order_relaxed);
+    g_last_fault.chunk_hi.store(chunk_hi, std::memory_order_relaxed);
+    g_last_fault.commit_err.store(static_cast<std::uint32_t>(commit_err), std::memory_order_relaxed);
+    g_last_fault.page_err.store(static_cast<std::uint32_t>(page_err), std::memory_order_relaxed);
+    g_last_fault.prot_err.store(static_cast<std::uint32_t>(prot_err), std::memory_order_relaxed);
+    g_last_fault.reason.store(reason, std::memory_order_release);
+}
 
 struct ExclusiveLock {
     ExclusiveLock() {
@@ -143,15 +190,19 @@ LONG CALLBACK sec_reserve_veh(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const ULONG_PTR access = ep->ExceptionRecord->ExceptionInformation[0];
+    const std::uintptr_t addr = static_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+    MEMORY_BASIC_INFORMATION empty_m{};
+    WinVmProtSpan span{};
     if (access == 8) return EXCEPTION_CONTINUE_SEARCH;  // never treat DEP/execute as demand-commit
     // Never deadlock if a fault occurs on the same thread already holding g_srw exclusively.
-    if (t_vm_lock_depth > 0) return EXCEPTION_CONTINUE_SEARCH;
-    const std::uintptr_t addr = static_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+    if (t_vm_lock_depth > 0) {
+        record_fault_diag("vm_lock_reentrant", addr, access, 0, 0, span, empty_m, 0, 0, 0, 0, 0);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     std::uintptr_t vb = 0;
     std::uint64_t vlen = 0;
-    bool noaccess = false;
-    DWORD vprot = PAGE_READWRITE;
     bool found = false;
+    bool span_found = false;
     {
         // Block on shared lock so concurrent guest threads faulting while
         // another thread maps/unmaps wait cleanly instead of crashing with AV.
@@ -162,13 +213,24 @@ LONG CALLBACK sec_reserve_veh(EXCEPTION_POINTERS* ep) {
             if (addr >= it->first && addr - it->first < it->second.len) {
                 vb = it->first;
                 vlen = it->second.len;
-                noaccess = it->second.noaccess;
-                vprot = it->second.prot;
+                span_found = it->second.prots.lookup(static_cast<std::uint64_t>(addr), &span);
                 found = true;
             }
         }
     }
-    if (!found || noaccess) return EXCEPTION_CONTINUE_SEARCH;
+    if (!found) {
+        record_fault_diag("not_in_view", addr, access, 0, 0, span, empty_m, 0, 0, 0, 0, 0);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (!span_found) {
+        record_fault_diag("missing_prot_span", addr, access, vb, vlen, span, empty_m, 0, 0, 0, 0, 0);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const DWORD vprot = static_cast<DWORD>(span.prot);
+    if (vprot == PAGE_NOACCESS) {
+        record_fault_diag("span_noaccess", addr, access, vb, vlen, span, empty_m, 0, 0, 0, 0, 0);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
 
     auto page_allows = [access](DWORD prot) {
         if ((prot & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
@@ -180,30 +242,75 @@ LONG CALLBACK sec_reserve_veh(EXCEPTION_POINTERS* ep) {
         return base == PAGE_READONLY || base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
                base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;  // xbox-audit-ignore: protection constant compared, never requested
     };
-    if (!page_allows(vprot)) return EXCEPTION_CONTINUE_SEARCH;
-
-    MEMORY_BASIC_INFORMATION m{};
-    if (!VirtualQuery(reinterpret_cast<void*>(addr), &m, sizeof(m))) return EXCEPTION_CONTINUE_SEARCH;
-    if (m.State == MEM_RESERVE) {
-        const std::uintptr_t chunk_lo = std::max(vb, addr & ~static_cast<std::uintptr_t>(kGran - 1));
-        const std::uintptr_t chunk_hi = std::min(vb + static_cast<std::uintptr_t>(vlen),
-                                                 chunk_lo + static_cast<std::uintptr_t>(kGran));
-        if (chunk_hi > chunk_lo &&
-            api().VirtualAlloc2(GetCurrentProcess(), reinterpret_cast<void*>(chunk_lo), chunk_hi - chunk_lo,
-                                MEM_COMMIT, vprot, nullptr, 0) != nullptr) {
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        // Re-check in case another thread committed the same 64 KiB chunk concurrently.
-        if (VirtualQuery(reinterpret_cast<void*>(addr), &m, sizeof(m)) && m.State == MEM_COMMIT &&
-            page_allows(m.Protect)) {
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
+    if (!page_allows(vprot)) {
+        record_fault_diag("span_prot_denied", addr, access, vb, vlen, span, empty_m, 0, 0, 0, 0, 0);
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if (m.State == MEM_COMMIT && page_allows(m.Protect)) {
-        // Another thread already committed this page between the fault and our lock.
-        return EXCEPTION_CONTINUE_EXECUTION;
+
+    MEMORY_BASIC_INFORMATION m{};
+    if (!VirtualQuery(reinterpret_cast<void*>(addr), &m, sizeof(m))) {
+        record_fault_diag("vq_failed", addr, access, vb, vlen, span, empty_m, 0, 0, GetLastError(), 0, 0);
+        return EXCEPTION_CONTINUE_SEARCH;
     }
+    const std::uintptr_t page_lo = addr & ~static_cast<std::uintptr_t>(kHostPage - 1);
+    if (m.State == MEM_RESERVE) {
+        const std::uint64_t m_lo = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(m.BaseAddress));
+        const std::uint64_t m_hi = m_lo + static_cast<std::uint64_t>(m.RegionSize);
+        const WinVmRange win = win_vm_compute_commit_window(
+            static_cast<std::uint64_t>(addr), static_cast<std::uint64_t>(vb),
+            static_cast<std::uint64_t>(vb) + vlen, span.lo, span.hi, m_lo, m_hi, kGran, kHostPage);
+        DWORD commit_err = 0;
+        if (win.len() > 0) {
+            if (api().VirtualAlloc2(GetCurrentProcess(),
+                                    reinterpret_cast<void*>(static_cast<std::uintptr_t>(win.lo)),
+                                    static_cast<SIZE_T>(win.len()), MEM_COMMIT, vprot, nullptr, 0) != nullptr) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            commit_err = GetLastError();
+        }
+        // Fallback: if the 64 KiB chunk commit failed (partial boundary conflict
+        // or tight memory), commit just the faulting 4 KiB host page.
+        DWORD page_err = 0;
+        if (win.len() != kHostPage) {
+            if (api().VirtualAlloc2(GetCurrentProcess(), reinterpret_cast<void*>(page_lo),
+                                    static_cast<SIZE_T>(kHostPage), MEM_COMMIT, vprot, nullptr, 0) != nullptr) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            page_err = GetLastError();
+        }
+        // Re-check in case another thread committed the same page concurrently.
+        MEMORY_BASIC_INFORMATION m2{};
+        if (VirtualQuery(reinterpret_cast<void*>(addr), &m2, sizeof(m2)) && m2.State == MEM_COMMIT &&
+            page_allows(m2.Protect)) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        record_fault_diag("commit_failed", addr, access, vb, vlen, span, m, win.lo, win.hi, commit_err, page_err, 0);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (m.State == MEM_COMMIT) {
+        if (page_allows(m.Protect)) {
+            // Another thread already committed this page between the fault and our lock.
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+#if defined(BBX_UWP)
+        // write_watch is disabled under BBX_UWP, so View::prots is the sole
+        // authoritative protection record. Heal any stale committed PTE left by
+        // a race between sec_reserve_veh committing under an older stricter prot
+        // and a concurrent sceKernelMprotect upgrading the span to vprot.
+        DWORD old = 0;
+        if (VmProtect(reinterpret_cast<void*>(page_lo), static_cast<SIZE_T>(kHostPage), vprot, &old)) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        record_fault_diag("committed_prot_upgrade_failed", addr, access, vb, vlen, span, m, page_lo,
+                          page_lo + kHostPage, 0, 0, GetLastError());
+        return EXCEPTION_CONTINUE_SEARCH;
+#else
+        record_fault_diag("committed_prot_denied", addr, access, vb, vlen, span, m, page_lo, page_lo + kHostPage, 0,
+                          0, 0);
+        return EXCEPTION_CONTINUE_SEARCH;
+#endif
+    }
+    record_fault_diag("unexpected_mbi_state", addr, access, vb, vlen, span, m, 0, 0, 0, 0, 0);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -282,6 +389,7 @@ bool unmap_view_part_locked(std::uintptr_t vb, const View& v, std::uintptr_t at,
         std::uintptr_t base;
         std::uint64_t len;
         DWORD protect;
+        bool committed;
     };
     std::vector<Part> kept;
     if (!whole) {
@@ -292,7 +400,7 @@ bool unmap_view_part_locked(std::uintptr_t vb, const View& v, std::uintptr_t at,
                 if (!VirtualQuery(reinterpret_cast<void*>(p), &m, sizeof(m))) break;
                 const std::uintptr_t end = reinterpret_cast<std::uintptr_t>(m.BaseAddress) + m.RegionSize;
                 const std::uintptr_t e = end < r[1] ? end : r[1];
-                kept.push_back({p, e - p, m.Protect ? m.Protect : PAGE_READWRITE});
+                kept.push_back({p, e - p, m.Protect ? m.Protect : PAGE_READWRITE, m.State == MEM_COMMIT});
                 p = e;
             }
         }
@@ -327,9 +435,15 @@ bool unmap_view_part_locked(std::uintptr_t vb, const View& v, std::uintptr_t at,
             host_log("win-vm: remapping the kept part at %p (0x%llx) failed: error %lu",
                      reinterpret_cast<void*>(run_base), static_cast<unsigned long long>(run_len), GetLastError());
         } else {
-            g_views[run_base] = View{copy.section, copy.offset + (run_base - vb), run_len, copy.owned, copy.noaccess,
-                                     copy.prot};
+            g_views[run_base] = View{
+                copy.section,
+                copy.offset + (run_base - vb),
+                run_len,
+                copy.owned,
+                copy.prots.slice(static_cast<std::uint64_t>(run_base), run_len, PAGE_READWRITE),
+            };
             for (const Part& k : kept) {
+                if (!k.committed) continue;
                 const DWORD target_prot = sanitize_prot(k.protect);
                 if (k.base >= run_base && k.base < run_base + run_len && target_prot != kRemapProt) {
                     DWORD old = 0;
@@ -518,11 +632,21 @@ static void* win_vm_map_impl(void* section, void* at, std::uint64_t len, std::ui
         base = reinterpret_cast<std::uintptr_t>(at);
         if (!carve_locked(base, len, place == WinVmPlace::Exact)) return nullptr;
     }
-    // Views take a real page protection; NOACCESS is applied afterwards.
+    // Views take a writable maximum protection when mapping NOACCESS or READONLY
+    // so a later sceKernelMprotect(..., CPU_READ|CPU_WRITE) or SEC_RESERVE
+    // demand-commit is never rejected with ERROR_ACCESS_DENIED on a read-only VAD.
     const DWORD clean_prot = sanitize_prot(static_cast<DWORD>(protect));
-    DWORD view_prot = clean_prot == PAGE_NOACCESS ? PAGE_READWRITE : clean_prot;
+    DWORD tracked_prot = clean_prot;
+    DWORD view_prot = (clean_prot == PAGE_NOACCESS || clean_prot == PAGE_READONLY)
+                          ? PAGE_READWRITE
+                          : clean_prot;
     void* p = api().MapViewOfFile3(section, GetCurrentProcess(), reinterpret_cast<void*>(base), offset, len,
                                    MEM_REPLACE_PLACEHOLDER, view_prot, nullptr, 0);
+    if (!p && clean_prot == PAGE_READONLY && GetLastError() == ERROR_ACCESS_DENIED) {
+        view_prot = PAGE_READONLY;
+        p = api().MapViewOfFile3(section, GetCurrentProcess(), reinterpret_cast<void*>(base), offset, len,
+                                 MEM_REPLACE_PLACEHOLDER, view_prot, nullptr, 0);
+    }
 #if defined(BBX_UWP)
     // Our UWP direct-memory and private sections are created with
     // PAGE_READWRITE | SEC_RESERVE (non-executable under W^X), so an RX view
@@ -530,6 +654,7 @@ static void* win_vm_map_impl(void* section, void* at, std::uint64_t len, std::ui
     // PAGE_READWRITE rather than failing the guest mapping.
     if (!p && is_exec_prot(view_prot) && GetLastError() == ERROR_ACCESS_DENIED) {
         view_prot = PAGE_READWRITE;
+        tracked_prot = PAGE_READWRITE;
         p = api().MapViewOfFile3(section, GetCurrentProcess(), reinterpret_cast<void*>(base), offset, len,
                                  MEM_REPLACE_PLACEHOLDER, view_prot, nullptr, 0);
     }
@@ -544,12 +669,24 @@ static void* win_vm_map_impl(void* section, void* at, std::uint64_t len, std::ui
     ensure_commit_veh();
     // Under BBX_UWP, SEC_RESERVE views are demand-committed in 64 KiB chunks by
     // sec_reserve_veh on first access so unused guest memory never counts
-    // against the console's 5,120 MiB Game Mode cap.
-    if (clean_prot == PAGE_NOACCESS) {
-        DWORD old = 0;
-        VmProtect(p, len, PAGE_NOACCESS, &old);
+    // against the console's 5,120 MiB Game Mode cap. Only protect pages that
+    // are already committed (e.g. an alias view of committed direct memory).
+    if (tracked_prot != view_prot) {
+        const std::uintptr_t end = base + static_cast<std::uintptr_t>(len);
+        for (std::uintptr_t cur = base; cur < end;) {
+            MEMORY_BASIC_INFORMATION m{};
+            if (!VirtualQuery(reinterpret_cast<void*>(cur), &m, sizeof(m))) break;
+            const std::uintptr_t region_end = reinterpret_cast<std::uintptr_t>(m.BaseAddress) + m.RegionSize;
+            const std::uintptr_t seg_end = region_end < end ? region_end : end;
+            if (m.State == MEM_COMMIT) {
+                DWORD old = 0;
+                VmProtect(reinterpret_cast<void*>(cur), static_cast<SIZE_T>(seg_end - cur), tracked_prot, &old);
+            }
+            cur = seg_end;
+        }
     }
-    g_views[base] = View{section, offset, len, owned, clean_prot == PAGE_NOACCESS, view_prot};
+    g_views[base] = View{section, offset, len, owned,
+                         WinVmProtMap(static_cast<std::uint64_t>(base), len, static_cast<std::uint32_t>(tracked_prot))};
     return p;
 }
 
@@ -649,24 +786,97 @@ bool win_vm_unmap(void* at, std::uint64_t len) {
 
 void win_vm_set_view_prot(void* at, std::uint64_t len, unsigned long protect) {
     if (at == nullptr || len == 0) return;
-    const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(at);
-    const std::uintptr_t hi = lo + static_cast<std::uintptr_t>(len);
+    const std::uint64_t lo = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(at));
+    const std::uint64_t hi = (len > UINT64_MAX - lo) ? UINT64_MAX : (lo + len);
     const DWORD clean_prot = sanitize_prot(static_cast<DWORD>(protect));
-    const bool noaccess = clean_prot == PAGE_NOACCESS;
-    const DWORD view_prot = noaccess ? PAGE_READWRITE : clean_prot;
+#if defined(BBX_UWP)
+    // Data sections are PAGE_READWRITE | SEC_RESERVE, so demand-commit uses
+    // PAGE_READWRITE rather than execute protections while keeping PAGE_NOACCESS
+    // and PAGE_READONLY exact on the target sub-range only.
+    const DWORD tracked_prot = (clean_prot != PAGE_NOACCESS && is_exec_prot(clean_prot))
+                                   ? PAGE_READWRITE
+                                   : clean_prot;
+#else
+    const DWORD tracked_prot = clean_prot;
+#endif
     ExclusiveLock lk;
     for (auto& [vb, v] : g_views) {
-        if (vb + v.len <= lo) continue;
-        if (vb >= hi) break;
-        v.noaccess = noaccess;
-        if (!noaccess) {
-#if defined(BBX_UWP)
-            // Data sections are PAGE_READWRITE | SEC_RESERVE, so demand-commit
-            // uses PAGE_READWRITE rather than execute protections.
-            v.prot = is_exec_prot(view_prot) ? PAGE_READWRITE : view_prot;
-#else
-            v.prot = view_prot;
-#endif
+        const std::uint64_t vlo = static_cast<std::uint64_t>(vb);
+        const std::uint64_t vhi = vlo + v.len;
+        if (vhi <= lo) continue;
+        if (vlo >= hi) break;
+        v.prots.set_range(lo, hi, static_cast<std::uint32_t>(tracked_prot));
+    }
+}
+
+void win_vm_describe_fault(std::uintptr_t addr, char* out, std::size_t cap) {
+    if (out == nullptr || cap == 0) return;
+    out[0] = '\0';
+    std::size_t used = 0;
+    auto advance = [&](int n) {
+        if (n <= 0) return;
+        const std::size_t avail = cap > used ? cap - used - 1 : 0;
+        const std::size_t added = static_cast<std::size_t>(n);
+        used += added < avail ? added : avail;
+    };
+
+    if (t_vm_lock_depth > 0) {
+        advance(std::snprintf(out + used, cap - used, "view=locked(depth=%d)", t_vm_lock_depth));
+    } else if (TryAcquireSRWLockShared(&g_srw)) {
+        auto it = g_views.upper_bound(addr);
+        bool matched = false;
+        if (it != g_views.begin()) {
+            --it;
+            if (addr >= it->first && addr - it->first < it->second.len) {
+                WinVmProtSpan span{};
+                const bool has_span = it->second.prots.lookup(static_cast<std::uint64_t>(addr), &span);
+                if (has_span) {
+                    advance(std::snprintf(
+                        out + used, cap - used,
+                        "view=[0x%llx,+0x%llx) spans=%zu span=[0x%llx,0x%llx) prot=0x%x",
+                        static_cast<unsigned long long>(it->first),
+                        static_cast<unsigned long long>(it->second.len),
+                        it->second.prots.size(),
+                        static_cast<unsigned long long>(span.lo),
+                        static_cast<unsigned long long>(span.hi),
+                        static_cast<unsigned>(span.prot)));
+                } else {
+                    advance(std::snprintf(
+                        out + used, cap - used,
+                        "view=[0x%llx,+0x%llx) spans=%zu span=none",
+                        static_cast<unsigned long long>(it->first),
+                        static_cast<unsigned long long>(it->second.len),
+                        it->second.prots.size()));
+                }
+                matched = true;
+            }
+        }
+        if (!matched) {
+            advance(std::snprintf(out + used, cap - used, "view=none (total=%zu)", g_views.size()));
+        }
+        ReleaseSRWLockShared(&g_srw);
+    } else {
+        advance(std::snprintf(out + used, cap - used, "view=busy(srw)"));
+    }
+
+    const char* reason = g_last_fault.reason.load(std::memory_order_acquire);
+    if (reason != nullptr) {
+        const std::uint64_t faddr = g_last_fault.addr.load(std::memory_order_relaxed);
+        if (faddr == static_cast<std::uint64_t>(addr)) {
+            advance(std::snprintf(
+                out + used, cap - used,
+                " veh=%s access=%u span_prot=0x%x chunk=[0x%llx,0x%llx) err=%u page_err=%u prot_err=%u",
+                reason,
+                static_cast<unsigned>(g_last_fault.access.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(g_last_fault.span_prot.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_last_fault.chunk_lo.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_last_fault.chunk_hi.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(g_last_fault.commit_err.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(g_last_fault.page_err.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(g_last_fault.prot_err.load(std::memory_order_relaxed))));
+        } else {
+            advance(std::snprintf(out + used, cap - used, " last_veh=%s@0x%llx", reason,
+                                  static_cast<unsigned long long>(faddr)));
         }
     }
 }

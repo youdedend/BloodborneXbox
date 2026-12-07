@@ -309,8 +309,15 @@ bool Swapchain::AcquireFrameSlot(std::uint32_t timeout_ms) {
     last_present_paced_ = true;
     if (waitable_timeout_logged_ == 0) {
         waitable_timeout_logged_ = 1;
-        Log("swapchain: frame latency waitable busy (timeout=%ums, rc=0x%lX); skipping frame instead of blocking Present",
-            timeout_ms, static_cast<unsigned long>(wait_rc));
+        const std::uint64_t completed = device_ != nullptr ? device_->CompletedValue() : 0u;
+        const std::uint64_t submitted = device_ != nullptr ? device_->SubmittedValue() : 0u;
+        const std::uint64_t pending = submitted > completed ? (submitted - completed) : 0u;
+        Log("swapchain: frame latency waitable busy (timeout=%ums, rc=0x%lX, completed=%llu, "
+            "submitted=%llu, pending=%llu); skipping frame instead of blocking Present",
+            timeout_ms, static_cast<unsigned long>(wait_rc),
+            static_cast<unsigned long long>(completed),
+            static_cast<unsigned long long>(submitted),
+            static_cast<unsigned long long>(pending));
     }
     return false;
 }

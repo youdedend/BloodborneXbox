@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "core/win_vm.h"
 #include "xbox/platform/guest_memory.h"
 #include "xbox/platform/host_fs.h"
 
@@ -183,8 +184,9 @@ int AppendFrames(const CONTEXT& context, char* out, std::size_t cap, std::size_t
     return frames;
 }
 
-// The guest's own address, when the fault is inside the arena: a guest
-// pointer's offset is what the game's own crash reports use.
+// The guest's own address, when the fault is inside the arena or one of the
+// fixed Orbis direct-memory windows: a guest pointer's offset is what the
+// game's own crash reports use.
 void DescribeTarget(std::uintptr_t address, char* out, std::size_t cap) {
     const bbx::guest::Arena& arena = bbx::guest::GlobalArena();
     if (arena.base != nullptr && address >= arena.slide &&
@@ -193,9 +195,57 @@ void DescribeTarget(std::uintptr_t address, char* out, std::size_t cap) {
                       static_cast<unsigned long long>(address - arena.slide));
         return;
     }
+    constexpr std::uint64_t kDmemVaBase = 0x100000000ull;
+    constexpr std::uint64_t kGpuDmemBase = 0xff00000000ull;
+    constexpr std::uint64_t kDmemMaxSize = 0x1f0000000ull;
+    const std::uint64_t a = static_cast<std::uint64_t>(address);
+    if (a >= kDmemVaBase && a < kDmemVaBase + kDmemMaxSize) {
+        std::snprintf(out, cap, " guest-dmem (dmem+0x%llx)",
+                      static_cast<unsigned long long>(a - kDmemVaBase));
+        return;
+    }
+    if (a >= kGpuDmemBase && a < kGpuDmemBase + kDmemMaxSize) {
+        std::snprintf(out, cap, " guest-gpu-dmem (phys+0x%llx)",
+                      static_cast<unsigned long long>(a - kGpuDmemBase));
+        return;
+    }
     const char* where = "host";
     if (address >= bbx::guest::kAddressLimit) where = "host (above the guest's 1 TiB)";
     std::snprintf(out, cap, " %s", where);
+}
+
+const char* MemStateName(DWORD state) {
+    switch (state) {
+        case MEM_COMMIT: return "MEM_COMMIT";
+        case MEM_RESERVE: return "MEM_RESERVE";
+        case MEM_FREE: return "MEM_FREE";
+        default: return "UNKNOWN";
+    }
+}
+
+const char* MemTypeName(DWORD type) {
+    switch (type) {
+        case MEM_MAPPED: return "MEM_MAPPED";
+        case MEM_PRIVATE: return "MEM_PRIVATE";
+        case MEM_IMAGE: return "MEM_IMAGE";
+        case 0: return "NONE";
+        default: return "UNKNOWN";
+    }
+}
+
+const char* PageProtName(DWORD prot) {
+    switch (prot & 0xffu) {
+        case 0: return "NONE";
+        case PAGE_NOACCESS: return "PAGE_NOACCESS";
+        case PAGE_READONLY: return "PAGE_READONLY";
+        case PAGE_READWRITE: return "PAGE_READWRITE";
+        case PAGE_WRITECOPY: return "PAGE_WRITECOPY";
+        case PAGE_EXECUTE: return "PAGE_EXECUTE";
+        case PAGE_EXECUTE_READ: return "PAGE_EXECUTE_READ";
+        case PAGE_EXECUTE_READWRITE: return "PAGE_EXECUTE_READWRITE";  // xbox-audit-ignore: formatting VirtualQuery bitmask in crash log, never requested
+        case PAGE_EXECUTE_WRITECOPY: return "PAGE_EXECUTE_WRITECOPY";
+        default: return "PAGE_OTHER";
+    }
 }
 
 const char* FaultKind(ULONG_PTR code) {
@@ -205,6 +255,36 @@ const char* FaultKind(ULONG_PTR code) {
         case 8: return "execute";
         default: return "?";
     }
+}
+
+// Flushes local and mirrored crash logs without blocking on busy locks, then
+// ends the process cleanly so Xbox OS never hangs in WER or DLL teardown behind
+// detached guest threads.
+[[noreturn]] void FatalFlushAndTerminate(const char* report_text) {
+    LogEmergencyHalt();
+    if (report_text != nullptr && report_text[0] != '\0') {
+        WriteAndFlush(g_file, report_text);
+        WriteAndFlush(g_errors, report_text);
+    } else {
+        if (g_file >= 0) (void)hostfs::Flush(g_file);
+        if (g_errors >= 0) (void)hostfs::Flush(g_errors);
+    }
+    if (g_mirror >= 0 || g_mirror_errors >= 0 || g_crash >= 0) {
+        std::unique_lock<std::mutex> lock(g_mirror_mu, std::try_to_lock_t());
+        if (lock.owns_lock()) {
+            if (report_text != nullptr && report_text[0] != '\0') {
+                WriteAndFlush(g_mirror, report_text);
+                WriteAndFlush(g_mirror_errors, report_text);
+                WriteAndFlush(g_crash, report_text);
+            } else {
+                if (g_mirror >= 0) (void)hostfs::Flush(g_mirror);
+                if (g_mirror_errors >= 0) (void)hostfs::Flush(g_mirror_errors);
+                if (g_crash >= 0) (void)hostfs::Flush(g_crash);
+            }
+        }
+    }
+    ::TerminateProcess(::GetCurrentProcess(), 1u);
+    std::_Exit(1);
 }
 
 void ReportFault(const EXCEPTION_POINTERS* info, const char* lead) {
@@ -240,6 +320,34 @@ void ReportFault(const EXCEPTION_POINTERS* info, const char* lead) {
                               FaultKind(record->ExceptionInformation[0]),
                               static_cast<unsigned long long>(address), target);
         advance(wrote);
+
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (::VirtualQuery(reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi)) != 0) {
+            wrote = std::snprintf(
+                g_report + used, cap - used,
+                "  vquery: State=%s(0x%lx) Protect=%s%s(0x%lx) AllocProtect=%s(0x%lx) "
+                "AllocBase=0x%llx Base=0x%llx RegionSize=0x%llx Type=%s(0x%lx)\n",
+                MemStateName(mbi.State), static_cast<unsigned long>(mbi.State),
+                PageProtName(mbi.Protect), (mbi.Protect & PAGE_GUARD) ? "+GUARD" : "",
+                static_cast<unsigned long>(mbi.Protect),
+                PageProtName(mbi.AllocationProtect), static_cast<unsigned long>(mbi.AllocationProtect),
+                static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(mbi.AllocationBase)),
+                static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(mbi.BaseAddress)),
+                static_cast<unsigned long long>(mbi.RegionSize),
+                MemTypeName(mbi.Type), static_cast<unsigned long>(mbi.Type));
+        } else {
+            wrote = std::snprintf(g_report + used, cap - used,
+                                  "  vquery: failed (err=%lu)\n",
+                                  static_cast<unsigned long>(::GetLastError()));
+        }
+        advance(wrote);
+
+        char vm_desc[320] = {};
+        win_vm_describe_fault(address, vm_desc, sizeof(vm_desc));
+        if (vm_desc[0] != '\0') {
+            wrote = std::snprintf(g_report + used, cap - used, "  win_vm: %s\n", vm_desc);
+            advance(wrote);
+        }
     }
 
     if (context != nullptr) {
@@ -325,8 +433,10 @@ LONG CALLBACK LastChance(EXCEPTION_POINTERS* info) {
 }
 
 void OnTerminate() {
-    WriteRaw("\n! std::terminate: unhandled exception\n", true, /*to_debugger=*/false);
-    std::abort();
+    std::snprintf(g_report, sizeof(g_report),
+                  "\n! std::terminate: unhandled exception\n  backend: %s\n  last: %s\n",
+                  g_crumb[0] != '\0' ? g_crumb : "(nothing recorded)", g_last_line);
+    FatalFlushAndTerminate(g_report);
 }
 
 void FormatAndWrite(Level level, bool mirror_to_errors, const char* format, std::va_list args) {
@@ -614,30 +724,14 @@ void InstallLastChanceLogger() {
     }
     ::SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* info) -> LONG {
         ReportFault(info, "unhandled");
-        WriteRaw(g_report, true, /*to_debugger=*/false);
-        if (g_crash >= 0) {
-            std::unique_lock<std::mutex> lock(g_mirror_mu, std::try_to_lock_t());
-            if (lock.owns_lock()) {
-                MirrorWrite(g_crash, g_report);
-                (void)hostfs::Flush(g_crash);
-            }
-        }
-        return EXCEPTION_EXECUTE_HANDLER;
+        FatalFlushAndTerminate(g_report);
     });
     std::set_terminate(&OnTerminate);
     std::signal(SIGABRT, [](int) {
         std::snprintf(g_report, sizeof(g_report),
                       "=== bbxbox abort (SIGABRT) ===\ncrumb: %s\nlast_line: %s\n",
                       g_crumb, g_last_line);
-        WriteRaw(g_report, true, /*to_debugger=*/false);
-        if (g_crash >= 0) {
-            std::unique_lock<std::mutex> lock(g_mirror_mu, std::try_to_lock_t());
-            if (lock.owns_lock()) {
-                MirrorWrite(g_crash, g_report);
-                (void)hostfs::Flush(g_crash);
-            }
-        }
-        std::_Exit(134);
+        FatalFlushAndTerminate(g_report);
     });
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     std::atexit([] { LogFlush(); });

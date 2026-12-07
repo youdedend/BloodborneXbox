@@ -750,6 +750,10 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     if (!impl.swapchain.AcquireFrameSlot(16u)) {
         impl.last_waitable_paced = true;
         impl.present_phase.store("idle", std::memory_order_relaxed);
+        (void)impl.device.SampleHealth();
+        if (impl.device.Halted()) {
+            return d3d12::Status::kDeviceLost;
+        }
         return d3d12::Status::kOk;
     }
     impl.present_phase.store("BeginFrame", std::memory_order_relaxed);

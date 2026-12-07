@@ -41,6 +41,7 @@
 #if defined(_WIN32)
 #include "core/host_clock_shim.h"  // clock_gettime for a Store build (trap: no pthread_time.h)
 #include "core/win_vm.h"
+#include "core/win_vm_prot.h"
 #if !defined(_MSC_VER) && !defined(BBX_UWP)
 #include <pthread_time.h>  // winpthreads: clock_gettime and the POSIX clock ids
 #endif
@@ -618,6 +619,13 @@ int unmap_range(std::uintptr_t addr, std::uint64_t len) {
     }
     std::vector<MappedRegion> cut;
     std::vector<MappedRegion> views;  // placed mappings whose views go (host_place_dmem)
+#if defined(_WIN32)
+    // BBX_UWP / Windows: plan 64 KiB view unmaps against the remaining live
+    // g_maps entries so unmapping a 16/32/48 KiB sub-range never rounds up and
+    // tears down live sibling pages sharing the same 64 KiB Windows block.
+    std::vector<WinVmRange> win_unmaps;
+    std::vector<WinVmRange> win_noaccess;
+#endif
     {
         std::lock_guard<std::mutex> lock(g_dmem_mu);
         cut = maps_cut_locked(addr, addr + len);
@@ -656,12 +664,38 @@ int unmap_range(std::uintptr_t addr, std::uint64_t len) {
                 views.push_back(c);
             }
         }
+#if defined(_WIN32)
+        auto block_has_live = [&](std::uint64_t blk_lo, std::uint64_t blk_hi) {
+            return std::any_of(g_maps.begin(), g_maps.end(), [&](const MappedRegion& r) {
+                return static_cast<std::uint64_t>(r.start) < blk_hi &&
+                       static_cast<std::uint64_t>(r.start) + r.len > blk_lo;
+            });
+        };
+        for (const auto& c : cut) {
+            if (c.view) {
+                continue;
+            }
+            const auto c_lo = static_cast<std::uint64_t>(c.start);
+            const auto plan = win_vm_plan_unmap_64k(c_lo, c_lo + c.len, block_has_live, kViewBlock);
+            win_unmaps.insert(win_unmaps.end(), plan.unmap_blocks.begin(), plan.unmap_blocks.end());
+            win_noaccess.insert(win_noaccess.end(), plan.protect_noaccess.begin(), plan.protect_noaccess.end());
+        }
+#endif
     }
+#if defined(_WIN32)
+    for (const auto& u : win_unmaps) {
+        host_unmap(static_cast<std::uintptr_t>(u.lo), u.len(), false);
+    }
+    for (const auto& p : win_noaccess) {
+        (void)host_protect(static_cast<std::uintptr_t>(p.lo), p.len(), 0);
+    }
+#else
     for (const auto& c : cut) {
         if (!c.view) {
             host_unmap(c.start, c.len, c.dmem);
         }
     }
+#endif
     for (const auto& v : views) {
         host_unmap_view(v.view, v.view_len);
         host_log("munmap: the view at 0x%llx (0x%llx) of a placed mapping of phys 0x%llx unmapped",
