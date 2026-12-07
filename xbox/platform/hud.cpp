@@ -65,6 +65,31 @@ float Hud::UiTextWidth(std::string_view text, float scale) {
     return w;
 }
 
+float Hud::HintBar(std::string_view hints, float scale) {
+    if (hints.empty() || width_ <= 0.0f || height_ <= 0.0f) return 0.0f;
+    const SafeInsets safe = SafeArea();
+    const float safe_w = safe.Width(width_);
+    if (safe_w <= 0.0f) return 0.0f;
+    const float text_h = UiTextHeight(scale);
+    const float pad = std::max(8.0f, text_h * 0.55f);
+    const float bar_h = text_h + pad * 2.0f;
+    // Truncate rather than overflow: a hint cut off at the safe edge is a hint
+    // that vanishes on a TV with overscan instead of one that says less.
+    std::string fitted(hints);
+    while (!fitted.empty() && UiTextWidth(fitted, scale) > safe_w - pad * 2.0f) {
+        fitted.pop_back();
+    }
+    const float y = height_ - safe.bottom - bar_h;
+    RoundedPanel(safe.left, y, safe_w, bar_h, bar_h * 0.5f, HudColor::AppleSurface());
+    Hairline(safe.left + bar_h * 0.5f, y, safe_w - bar_h, HudColor::AppleHairline());
+    if (!fitted.empty()) {
+        const float text_w = UiTextWidth(fitted, scale);
+        UiText(safe.left + (safe_w - text_w) * 0.5f, y + (bar_h - text_h) * 0.5f, scale, fitted,
+               HudColor::AppleSecondary());
+    }
+    return bar_h;
+}
+
 float Hud::UiTextHeight(float scale) {
     if (scale <= 0.0f) scale = 1.0f;
     return 7.0f * scale;

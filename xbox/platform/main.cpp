@@ -153,6 +153,12 @@ std::atomic<std::uint64_t> g_present_count{0};
 // stopped on the way out; the ini's `[debug] wifi_log` decides whether it runs.
 bbx::platform::WifiLogServer g_wifi_log;
 
+// No pad in the room while the guest is running. The game keeps its own threads,
+// so this cannot pause it the way the title's own menu would; what it can do is
+// stop feeding it input (a disconnected pad reads as a stuck stick otherwise) and
+// put the reason on the TV. Cleared the moment a pad comes back.
+std::atomic<bool> g_controller_lost{false};
+
 // Physical USB keyboard queue populated by CoreWindow::CharacterReceived / KeyDown
 // and drained on ui-main for Hunter Name IME and menu navigation.
 std::mutex g_key_mu;
@@ -2099,11 +2105,56 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
 // up - or a present fails because it went away - the loop keeps running and the
 // 1 Hz gate line keeps printing why; there is no second renderer to fall back to
 // and no reason to exit.
+// The card that says the pad is gone. Drawn on top of everything, inside the TV
+// safe area, in the theme's warning colour: a player who just unplugged a
+// controller needs one sentence, not a log line.
+void AppendControllerLostCard(bbx::platform::Hud& hud) {
+    if (!g_controller_lost.load(std::memory_order_relaxed)) return;
+    using bbx::platform::Hud;
+    const float u = std::clamp(hud.Height() / bbx::platform::kReferenceHeightPx, 0.65f, 2.2f);
+    const bbx::platform::SafeInsets safe = hud.SafeArea();
+    const float title_s = 3.0f * u;
+    const float body_s = 2.3f * u;
+    const std::string title = "Controller disconnected";
+    const std::string body =
+        "Press the Xbox button to reconnect. Input is paused so nothing runs blind.";
+    const float card_w = std::min(safe.Width(hud.Width()) * 0.8f, u * 720.0f);
+    const float pad = u * 22.0f;
+    const float card_h = pad * 2.0f + Hud::UiTextHeight(title_s) + u * 10.0f +
+                         Hud::UiTextHeight(body_s);
+    const float cx = (hud.Width() - card_w) * 0.5f;
+    const float cy = (hud.Height() - card_h) * 0.5f;
+    hud.RoundedPanel(cx, cy, card_w, card_h, u * 18.0f, HudColor::AppleSurfaceElevated());
+    hud.Hairline(cx + u * 18.0f, cy, card_w - u * 36.0f, HudColor::AppleHairline());
+    float y = cy + pad;
+    const float title_w = Hud::UiTextWidth(title, title_s);
+    hud.UiText(cx + (card_w - title_w) * 0.5f, y, title_s, title, HudColor::AppleOrange());
+    y += Hud::UiTextHeight(title_s) + u * 10.0f;
+    // The body is truncated to the card, not squeezed: at 720p the sentence is
+    // longer than the card is wide.
+    std::string fitted = body;
+    while (!fitted.empty() && Hud::UiTextWidth(fitted, body_s) > card_w - pad * 2.0f) {
+        fitted.pop_back();
+    }
+    const float body_w = Hud::UiTextWidth(fitted, body_s);
+    hud.UiText(cx + (card_w - body_w) * 0.5f, y, body_s, fitted, HudColor::AppleSecondary());
+}
+
 void DrawFrame() {
     if (g_session.gpu) {
         bbx::platform::Hud hud = g_session.gpu->BuildReportHud();
         AppendLauncherToHud(hud);
         AppendInGameOverlays(hud);
+        // The launcher is a 10-foot menu, so it carries the 10-foot hint bar: the
+        // buttons are the only manual there is, and they are at the bottom edge
+        // inside the 5% safe area. The in-game overlays do not get it - a hint bar
+        // over Bloodborne's HUD is furniture, not help.
+        if (bbx::bridge::Flips() == 0 && !bbx::bridge::Running()) {
+            const float u = std::clamp(hud.Height() / bbx::platform::kReferenceHeightPx, 0.65f, 2.2f);
+            hud.HintBar("A  Select     B  Back     Menu  Tabs     View  Detail     L3+R3  Quick Menu",
+                        2.15f * u);
+        }
+        AppendControllerLostCard(hud);
         // Only unlock VSync / VRR tearing while Bloodborne is actually running;
         // keeping the launcher and shader baker synced to display refresh avoids
         // spinning at 110+ FPS in a static menu and frees CPU/GPU for DXC baking.
@@ -2251,10 +2302,31 @@ void InitGamepadInput() {
                 Gamepad::GamepadAdded([](const auto&, const Gamepad&) {
                     bbx::platform::LogF("input: Gamepad connected (total=%u)",
                                         Gamepad::Gamepads().Size());
+                    // Reconnecting clears the disconnect: the player is holding a pad
+                    // again, and the guest's input resumes where it stopped.
+                    if (g_controller_lost.exchange(false, std::memory_order_relaxed)) {
+                        bbx::bridge::SetGuestInputSuppressed(false);
+                        bbx::platform::LogMirroredMessage(
+                            bbx::platform::Level::kInfo,
+                            "input: controller reconnected; guest input resumed");
+                    }
                 });
                 Gamepad::GamepadRemoved([](const auto&, const Gamepad&) {
+                    const unsigned remaining = Gamepad::Gamepads().Size() +
+                                               RawGameController::RawGameControllers().Size();
                     bbx::platform::LogF("input: Gamepad disconnected (total=%u)",
                                         Gamepad::Gamepads().Size());
+                    if (remaining == 0 && bbx::bridge::Running()) {
+                        // Every pad is gone: neutralise the pad the HLE keeps reading
+                        // and say why on screen. A stuck thumbstick on a black screen
+                        // is how a disconnect turns into a lost character.
+                        g_controller_lost.store(true, std::memory_order_relaxed);
+                        bbx::bridge::SetGuestInputSuppressed(true);
+                        bbx::platform::LogMirroredMessage(
+                            bbx::platform::Level::kWarn,
+                            "input: no controller left; guest input suppressed until one "
+                            "reconnects (press the Xbox button)");
+                    }
                 });
                 RawGameController::RawGameControllerAdded(
                     [](const auto&, const RawGameController&) {
@@ -3083,6 +3155,11 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
             const bbx::platform::ButtonMask pressed = active_win ? ((held & ~previous) | key_nav) : 0u;
             const bbx::platform::ButtonMask released = active_win ? (previous & ~held) : 0u;
             previous = held;
+            if (g_controller_lost.load(std::memory_order_relaxed) && bbx::bridge::Running()) {
+                // Re-asserted, not set once: the IME and the quick menu both write the
+                // same suppression flag, and a disconnect has to win over both.
+                bbx::bridge::SetGuestInputSuppressed(true);
+            }
             if (!active_win) {
                 emergency_holding = false;
                 g_session.chords.Reset();

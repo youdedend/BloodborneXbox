@@ -179,6 +179,7 @@ if(BBX_BUILD_TESTS)
         tests/hud_test.cpp
         tests/boot_guard_test.cpp
         tests/wifi_log_page_test.cpp
+        tests/theme_test.cpp
         tests/self_test.cpp
         tests/host_fs_test.cpp
         tests/hostfs_tree_test.cpp

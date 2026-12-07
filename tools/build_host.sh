@@ -89,6 +89,7 @@ sources=(
   "$root"/tests/hud_test.cpp
   "$root"/tests/boot_guard_test.cpp
   "$root"/tests/wifi_log_page_test.cpp
+  "$root"/tests/theme_test.cpp
   "$root"/tests/self_test.cpp
   "$root"/tests/host_fs_test.cpp
   "$root"/tests/hostfs_tree_test.cpp
