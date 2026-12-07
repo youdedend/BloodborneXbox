@@ -26,8 +26,8 @@ ART = ROOT / "tools" / "art"
 PHOTO_PATH = ART / "bloodborne_photo.png"
 LOGO_PATH = ART / "bloodborne_logo.png"
 
-# (manifest filename, width, height, crop kind)
-IMAGES = [
+# The manifest's base images plus high-DPI resource-qualified 2x variants.
+BASE_IMAGES = [
     ("StoreLogo.png", 50, 50, "square"),
     ("Square44x44Logo.png", 44, 44, "square"),
     ("Square150x150Logo.png", 150, 150, "square"),
@@ -35,6 +35,11 @@ IMAGES = [
     ("LargeTile.png", 310, 310, "square"),
     ("SplashScreen.png", 620, 300, "splash"),
 ]
+SCALE_200_IMAGES = [
+    (name[:-4] + ".scale-200.png", width * 2, height * 2, kind)
+    for name, width, height, kind in BASE_IMAGES
+]
+IMAGES = BASE_IMAGES + SCALE_200_IMAGES
 
 # Logo placement follows the already-reviewed photo crops. These coordinates are
 # in the 1920x1080 source photo, before each square/wide center crop is applied.
@@ -458,7 +463,7 @@ def make_transparent_splash(
 ) -> bytes:
     """Place only the supplied warm-ivory logo on a fully transparent canvas."""
     source_width, source_height = logo_size
-    mark_width = min(width, SPLASH_LOGO_WIDTH)
+    mark_width = min(width, int(SPLASH_LOGO_WIDTH * width / 620.0 + 0.5))
     mark_height = max(1, int(source_height * mark_width / source_width + 0.5))
     alpha = resize_alpha(source_width, source_height, logo_alpha, mark_width, mark_height)
     left = (width - mark_width) // 2
@@ -579,7 +584,7 @@ def check_assets() -> int:
             print(f"assets: FAIL: {problem}", file=sys.stderr)
         print("run: python3 tools/make-assets.py", file=sys.stderr)
         return 1
-    print("assets: all six manifest images match the deterministic source render")
+    print("assets: all 12 base/scale-200 images match the deterministic source render")
     return 0
 
 

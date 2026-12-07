@@ -11,6 +11,9 @@ photo pixels, then composites the replacement wordmark in warm ivory-gold. The
 UWP splash is the replacement wordmark alone on a 620x300 transparent canvas;
 its transparent pixels reveal the manifest's `#09060A` background color.
 
-Run `python3 tools/make-assets.py` to regenerate `xbox/Assets/*.png`, or
+Run `python3 tools/make-assets.py` to regenerate the six base images and their
+six 2x resource-qualified variants under `xbox/Assets/`, or
 `python3 tools/make-assets.py --check` to verify source files, dimensions,
-transparency, and pixel-for-pixel output without rewriting files.
+transparency, and pixel-for-pixel output without rewriting files. Each scale-200
+image is rendered directly from the original photo/logo inputs, not enlarged from
+its 1x counterpart.
