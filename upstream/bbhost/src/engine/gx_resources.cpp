@@ -1201,6 +1201,7 @@ GUEST_ABI std::int64_t scaleform_init_hook(std::uint64_t, const std::uint64_t* s
 // (BBHOST_RES_SCALEFORM): a 2D texture over [memory, +size) with its data in,
 // a new generation - unless a live GX resource holds that memory already.
 void register_scaleform_plane(std::uint64_t texture, unsigned plane, std::uint64_t memory, std::uint32_t size) {
+    if (!memory || memory == ~0ull || !size) return;  // BBX_UWP: never register null/zero-byte texture planes
     const std::uint64_t key = scaleform_key(texture, plane);
     {
         std::lock_guard<std::mutex> lk(g_mu);

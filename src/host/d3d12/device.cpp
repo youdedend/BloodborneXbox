@@ -684,8 +684,9 @@ GpuHealthSample Device::SampleHealth() {
         device_lost_.store(true, std::memory_order_release);
         removed_reason_ = kDeviceHung;
         char detail[3200];
-        const std::string desc = watch_.Describe();
-        const int head = std::snprintf(detail, sizeof(detail), "gpu hung: %s\n", desc.c_str());
+        char desc[256];
+        (void)watch_.FormatDescribeTo(desc, sizeof(desc), /*non_blocking=*/true);
+        const int head = std::snprintf(detail, sizeof(detail), "gpu hung: %s\n", desc);
         const std::size_t off = (head > 0 && static_cast<std::size_t>(head) < sizeof(detail))
                                     ? static_cast<std::size_t>(head)
                                     : 0;
@@ -700,6 +701,66 @@ GpuHealthSample Device::SampleHealth() {
         // If the callback returned (e.g. launcher-only before guest launch),
         // mirror the full hang description and 8-entry submit ring into errors.log.
         bbx::platform::LogMirroredBlock(detail);
+    }
+    return sample;
+}
+
+GpuHealthSample Device::SampleHealthNonBlocking() {
+    if (fence_ == nullptr) {
+        GpuHealthSample idle{};
+        idle.health = GpuHealth::kIdle;
+        idle.gate.present = true;
+        idle.gate.why = "no device";
+        return idle;
+    }
+    const std::uint64_t submitted = submitted_.load(std::memory_order_acquire);
+    const std::uint64_t raw_completed = fence_->GetCompletedValue();
+    if (raw_completed == kFenceDeviceRemoved) {
+        device_lost_.store(true, std::memory_order_release);
+        removed_reason_ = DXGI_ERROR_DEVICE_REMOVED;
+        if (!watch_hung_.exchange(true, std::memory_order_acq_rel)) {
+            char detail[3200];
+            char desc[256];
+            (void)watch_.FormatDescribeTo(desc, sizeof(desc), /*non_blocking=*/true);
+            const int head = std::snprintf(
+                detail, sizeof(detail),
+                "gpu device removed (fence=~0, submitted=%llu): %s\n",
+                static_cast<unsigned long long>(submitted), desc);
+            const std::size_t off = (head > 0 && static_cast<std::size_t>(head) < sizeof(detail))
+                                        ? static_cast<std::size_t>(head)
+                                        : 0;
+            if (off + 1 < sizeof(detail)) {
+                (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, 0,
+                                            /*non_blocking=*/true);
+            }
+            FireHangCallback(detail);
+        }
+        GpuHealthSample lost{};
+        lost.health = GpuHealth::kHung;
+        lost.submitted = submitted;
+        lost.latched = true;
+        lost.gate.present = false;
+        lost.gate.do_not_wait = true;
+        lost.gate.why = "device removed fence";
+        return lost;
+    }
+    const std::uint64_t completed = FenceForReclamation(raw_completed);
+    const GpuHealthSample sample = watch_.SampleNonBlocking(SteadyMs(), submitted, completed);
+    if (sample.health == GpuHealth::kHung && !watch_hung_.exchange(true, std::memory_order_acq_rel)) {
+        device_lost_.store(true, std::memory_order_release);
+        removed_reason_ = kDeviceHung;
+        char detail[3200];
+        char desc[256];
+        (void)watch_.FormatDescribeTo(desc, sizeof(desc), /*non_blocking=*/true);
+        const int head = std::snprintf(detail, sizeof(detail), "gpu hung: %s\n", desc);
+        const std::size_t off = (head > 0 && static_cast<std::size_t>(head) < sizeof(detail))
+                                    ? static_cast<std::size_t>(head)
+                                    : 0;
+        if (off + 1 < sizeof(detail)) {
+            (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, completed,
+                                        /*non_blocking=*/true);
+        }
+        FireHangCallback(detail);
     }
     return sample;
 }

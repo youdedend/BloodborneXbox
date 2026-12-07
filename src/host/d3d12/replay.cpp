@@ -942,6 +942,9 @@ Status Replay::DispatchUntile(const UntilePlan& plan, ID3D12Resource* tiled_sour
     command_list_->SetComputeRootSignature(pipelines_->RootSignature(PassKind::kUntile));
     command_list_->SetPipelineState(pso);
     for (const UntileDispatch& dispatch : plan.dispatches) {
+        if (dispatch.groups_x == 0 || dispatch.groups_y == 0 || dispatch.groups_z == 0) {
+            continue;
+        }
         // b0, in untile.hlsl's own declaration order: uint2 tile_counts,
         // uint2 pixels, uint swizzle, uint bytes_per_tile, uint src_origin,
         // uint dst_row_pitch. The dispatch's src_offset is the only origin the

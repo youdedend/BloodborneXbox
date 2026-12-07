@@ -111,6 +111,12 @@ public:
     // moment the watch calls it a hang: from that point on nothing is submitted,
     // nothing is presented, and every wait returns at once.
     GpuHealthSample SampleHealth();
+    // 100% lock-free / allocation-free poll for the dedicated hardware watchdog
+    // thread. Never acquires `watch_.mutex_`, never logs via `g_mutex`, and
+    // never calls `GetDeviceRemovedReason()` on the driver; latches
+    // `watch_hung_` + `device_lost_` and fires the hang callback synchronously
+    // on either `kFenceDeviceRemoved` or `silent_ms >= hang_ms`.
+    GpuHealthSample SampleHealthNonBlocking();
     // The present decision for this instant: sample, then answer with the gate.
     // A `present == false` answer is "do not touch DXGI Present this frame".
     PresentGate PresentDecision(bool* skipped = nullptr);
@@ -131,6 +137,9 @@ public:
         return device_lost_.load(std::memory_order_acquire) || watch_.Stalled();
     }
     [[nodiscard]] std::string DescribeHealth() const { return watch_.Describe(); }
+    std::size_t FormatHealthTo(char* out, std::size_t cap, bool non_blocking = false) const {
+        return watch_.FormatDescribeTo(out, cap, non_blocking);
+    }
 
     // Pre-submit ring breadcrumb (last 8 queue submits, recorded *before*
     // ExecuteCommandLists / Signal).

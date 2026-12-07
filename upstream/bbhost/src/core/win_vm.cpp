@@ -117,10 +117,13 @@ struct View {
 };
 SRWLOCK g_srw = SRWLOCK_INIT;
 thread_local int t_vm_lock_depth = 0;
+thread_local WinVmFaultRetryTracker t_fault_retry;
 
 struct LastFaultDiag {
     std::atomic<const char*> reason{nullptr};
     std::atomic<std::uint64_t> addr{0};
+    std::atomic<std::uint64_t> rip{0};
+    std::atomic<std::uint32_t> retries{0};
     std::atomic<std::uint32_t> access{0};
     std::atomic<std::uint64_t> view_base{0};
     std::atomic<std::uint64_t> view_len{0};
@@ -138,11 +141,13 @@ struct LastFaultDiag {
 };
 LastFaultDiag g_last_fault;
 
-void record_fault_diag(const char* reason, std::uintptr_t addr, ULONG_PTR access, std::uintptr_t vb,
-                       std::uint64_t vlen, const WinVmProtSpan& span, const MEMORY_BASIC_INFORMATION& m,
-                       std::uint64_t chunk_lo, std::uint64_t chunk_hi, DWORD commit_err, DWORD page_err,
-                       DWORD prot_err) {
+void record_fault_diag(const char* reason, std::uintptr_t addr, std::uint64_t rip, std::uint32_t retries,
+                       ULONG_PTR access, std::uintptr_t vb, std::uint64_t vlen, const WinVmProtSpan& span,
+                       const MEMORY_BASIC_INFORMATION& m, std::uint64_t chunk_lo, std::uint64_t chunk_hi,
+                       DWORD commit_err, DWORD page_err, DWORD prot_err) {
     g_last_fault.addr.store(static_cast<std::uint64_t>(addr), std::memory_order_relaxed);
+    g_last_fault.rip.store(rip, std::memory_order_relaxed);
+    g_last_fault.retries.store(retries, std::memory_order_relaxed);
     g_last_fault.access.store(static_cast<std::uint32_t>(access), std::memory_order_relaxed);
     g_last_fault.view_base.store(static_cast<std::uint64_t>(vb), std::memory_order_relaxed);
     g_last_fault.view_len.store(vlen, std::memory_order_relaxed);
@@ -191,12 +196,42 @@ LONG CALLBACK sec_reserve_veh(EXCEPTION_POINTERS* ep) {
     }
     const ULONG_PTR access = ep->ExceptionRecord->ExceptionInformation[0];
     const std::uintptr_t addr = static_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+    const std::uint64_t rip =
+        ep->ContextRecord != nullptr
+            ? static_cast<std::uint64_t>(ep->ContextRecord->Rip)
+            : static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress));
     MEMORY_BASIC_INFORMATION empty_m{};
     WinVmProtSpan span{};
     if (access == 8) return EXCEPTION_CONTINUE_SEARCH;  // never treat DEP/execute as demand-commit
     // Never deadlock if a fault occurs on the same thread already holding g_srw exclusively.
     if (t_vm_lock_depth > 0) {
-        record_fault_diag("vm_lock_reentrant", addr, access, 0, 0, span, empty_m, 0, 0, 0, 0, 0);
+        record_fault_diag("vm_lock_reentrant", addr, rip, 0, access, 0, 0, span, empty_m, 0, 0, 0, 0, 0);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // Lock-free per-thread consecutive retry cap (max 2 retries at the same
+    // (rip, addr)): on the 3rd consecutive fault at the same instruction and
+    // address, break out immediately so a stuck fault never turns into a
+    // kernel page-fault storm that freezes Xbox OS.
+    if (t_fault_retry.would_exceed(rip, static_cast<std::uint64_t>(addr))) {
+        (void)t_fault_retry.allow_retry(rip, static_cast<std::uint64_t>(addr));
+        std::uintptr_t diag_vb = 0;
+        std::uint64_t diag_vlen = 0;
+        if (TryAcquireSRWLockShared(&g_srw)) {
+            auto it = g_views.upper_bound(addr);
+            if (it != g_views.begin()) {
+                --it;
+                if (addr >= it->first && addr - it->first < it->second.len) {
+                    diag_vb = it->first;
+                    diag_vlen = it->second.len;
+                    (void)it->second.prots.lookup(static_cast<std::uint64_t>(addr), &span);
+                }
+            }
+            ReleaseSRWLockShared(&g_srw);
+        }
+        MEMORY_BASIC_INFORMATION diag_m{};
+        (void)VirtualQuery(reinterpret_cast<void*>(addr), &diag_m, sizeof(diag_m));
+        record_fault_diag("retry_cap_exceeded", addr, rip, t_fault_retry.consecutive, access, diag_vb, diag_vlen,
+                          span, diag_m, 0, 0, 0, 0, 0);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     std::uintptr_t vb = 0;
@@ -219,16 +254,16 @@ LONG CALLBACK sec_reserve_veh(EXCEPTION_POINTERS* ep) {
         }
     }
     if (!found) {
-        record_fault_diag("not_in_view", addr, access, 0, 0, span, empty_m, 0, 0, 0, 0, 0);
+        record_fault_diag("not_in_view", addr, rip, 0, access, 0, 0, span, empty_m, 0, 0, 0, 0, 0);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (!span_found) {
-        record_fault_diag("missing_prot_span", addr, access, vb, vlen, span, empty_m, 0, 0, 0, 0, 0);
+        record_fault_diag("missing_prot_span", addr, rip, 0, access, vb, vlen, span, empty_m, 0, 0, 0, 0, 0);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const DWORD vprot = static_cast<DWORD>(span.prot);
     if (vprot == PAGE_NOACCESS) {
-        record_fault_diag("span_noaccess", addr, access, vb, vlen, span, empty_m, 0, 0, 0, 0, 0);
+        record_fault_diag("span_noaccess", addr, rip, 0, access, vb, vlen, span, empty_m, 0, 0, 0, 0, 0);
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
@@ -243,13 +278,23 @@ LONG CALLBACK sec_reserve_veh(EXCEPTION_POINTERS* ep) {
                base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;  // xbox-audit-ignore: protection constant compared, never requested
     };
     if (!page_allows(vprot)) {
-        record_fault_diag("span_prot_denied", addr, access, vb, vlen, span, empty_m, 0, 0, 0, 0, 0);
+        record_fault_diag("span_prot_denied", addr, rip, 0, access, vb, vlen, span, empty_m, 0, 0, 0, 0, 0);
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
+    auto continue_with_cap = [&](const MEMORY_BASIC_INFORMATION& mbi, std::uint64_t clo,
+                                 std::uint64_t chi) -> LONG {
+        if (!t_fault_retry.allow_retry(rip, static_cast<std::uint64_t>(addr))) {
+            record_fault_diag("retry_cap_exceeded", addr, rip, t_fault_retry.consecutive, access, vb, vlen, span,
+                              mbi, clo, chi, 0, 0, 0);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    };
+
     MEMORY_BASIC_INFORMATION m{};
     if (!VirtualQuery(reinterpret_cast<void*>(addr), &m, sizeof(m))) {
-        record_fault_diag("vq_failed", addr, access, vb, vlen, span, empty_m, 0, 0, GetLastError(), 0, 0);
+        record_fault_diag("vq_failed", addr, rip, 0, access, vb, vlen, span, empty_m, 0, 0, GetLastError(), 0, 0);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const std::uintptr_t page_lo = addr & ~static_cast<std::uintptr_t>(kHostPage - 1);
@@ -264,7 +309,7 @@ LONG CALLBACK sec_reserve_veh(EXCEPTION_POINTERS* ep) {
             if (api().VirtualAlloc2(GetCurrentProcess(),
                                     reinterpret_cast<void*>(static_cast<std::uintptr_t>(win.lo)),
                                     static_cast<SIZE_T>(win.len()), MEM_COMMIT, vprot, nullptr, 0) != nullptr) {
-                return EXCEPTION_CONTINUE_EXECUTION;
+                return continue_with_cap(m, win.lo, win.hi);
             }
             commit_err = GetLastError();
         }
@@ -274,7 +319,7 @@ LONG CALLBACK sec_reserve_veh(EXCEPTION_POINTERS* ep) {
         if (win.len() != kHostPage) {
             if (api().VirtualAlloc2(GetCurrentProcess(), reinterpret_cast<void*>(page_lo),
                                     static_cast<SIZE_T>(kHostPage), MEM_COMMIT, vprot, nullptr, 0) != nullptr) {
-                return EXCEPTION_CONTINUE_EXECUTION;
+                return continue_with_cap(m, page_lo, page_lo + kHostPage);
             }
             page_err = GetLastError();
         }
@@ -282,35 +327,50 @@ LONG CALLBACK sec_reserve_veh(EXCEPTION_POINTERS* ep) {
         MEMORY_BASIC_INFORMATION m2{};
         if (VirtualQuery(reinterpret_cast<void*>(addr), &m2, sizeof(m2)) && m2.State == MEM_COMMIT &&
             page_allows(m2.Protect)) {
-            return EXCEPTION_CONTINUE_EXECUTION;
+            return continue_with_cap(m2, page_lo, page_lo + kHostPage);
         }
-        record_fault_diag("commit_failed", addr, access, vb, vlen, span, m, win.lo, win.hi, commit_err, page_err, 0);
+        record_fault_diag("commit_failed", addr, rip, t_fault_retry.consecutive, access, vb, vlen, span, m, win.lo,
+                          win.hi, commit_err, page_err, 0);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (m.State == MEM_COMMIT) {
         if (page_allows(m.Protect)) {
             // Another thread already committed this page between the fault and our lock.
-            return EXCEPTION_CONTINUE_EXECUTION;
+            return continue_with_cap(m, page_lo, page_lo + kHostPage);
         }
 #if defined(BBX_UWP)
         // write_watch is disabled under BBX_UWP, so View::prots is the sole
         // authoritative protection record. Heal any stale committed PTE left by
         // a race between sec_reserve_veh committing under an older stricter prot
-        // and a concurrent sceKernelMprotect upgrading the span to vprot.
+        // and a concurrent sceKernelMprotect upgrading the span to vprot, but
+        // never silently swallow PAGE_GUARD faults or unchanged protections.
+        if ((m.Protect & PAGE_GUARD) != 0) {
+            record_fault_diag("committed_guard_page", addr, rip, t_fault_retry.consecutive, access, vb, vlen, span,
+                              m, page_lo, page_lo + kHostPage, 0, 0, 0);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         DWORD old = 0;
         if (VmProtect(reinterpret_cast<void*>(page_lo), static_cast<SIZE_T>(kHostPage), vprot, &old)) {
-            return EXCEPTION_CONTINUE_EXECUTION;
+            MEMORY_BASIC_INFORMATION m2{};
+            if (VirtualQuery(reinterpret_cast<void*>(addr), &m2, sizeof(m2)) && m2.State == MEM_COMMIT &&
+                page_allows(m2.Protect)) {
+                return continue_with_cap(m2, page_lo, page_lo + kHostPage);
+            }
+            record_fault_diag("committed_prot_unchanged", addr, rip, t_fault_retry.consecutive, access, vb, vlen,
+                              span, m2, page_lo, page_lo + kHostPage, 0, 0, 0);
+            return EXCEPTION_CONTINUE_SEARCH;
         }
-        record_fault_diag("committed_prot_upgrade_failed", addr, access, vb, vlen, span, m, page_lo,
-                          page_lo + kHostPage, 0, 0, GetLastError());
+        record_fault_diag("committed_prot_upgrade_failed", addr, rip, t_fault_retry.consecutive, access, vb, vlen,
+                          span, m, page_lo, page_lo + kHostPage, 0, 0, GetLastError());
         return EXCEPTION_CONTINUE_SEARCH;
 #else
-        record_fault_diag("committed_prot_denied", addr, access, vb, vlen, span, m, page_lo, page_lo + kHostPage, 0,
-                          0, 0);
+        record_fault_diag("committed_prot_denied", addr, rip, t_fault_retry.consecutive, access, vb, vlen, span, m,
+                          page_lo, page_lo + kHostPage, 0, 0, 0);
         return EXCEPTION_CONTINUE_SEARCH;
 #endif
     }
-    record_fault_diag("unexpected_mbi_state", addr, access, vb, vlen, span, m, 0, 0, 0, 0, 0);
+    record_fault_diag("unexpected_mbi_state", addr, rip, t_fault_retry.consecutive, access, vb, vlen, span, m, 0, 0,
+                      0, 0, 0);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -865,9 +925,11 @@ void win_vm_describe_fault(std::uintptr_t addr, char* out, std::size_t cap) {
         if (faddr == static_cast<std::uint64_t>(addr)) {
             advance(std::snprintf(
                 out + used, cap - used,
-                " veh=%s access=%u span_prot=0x%x chunk=[0x%llx,0x%llx) err=%u page_err=%u prot_err=%u",
+                " veh=%s access=%u retries=%u rip=0x%llx span_prot=0x%x chunk=[0x%llx,0x%llx) err=%u page_err=%u prot_err=%u",
                 reason,
                 static_cast<unsigned>(g_last_fault.access.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(g_last_fault.retries.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_last_fault.rip.load(std::memory_order_relaxed)),
                 static_cast<unsigned>(g_last_fault.span_prot.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_last_fault.chunk_lo.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_last_fault.chunk_hi.load(std::memory_order_relaxed)),

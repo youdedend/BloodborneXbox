@@ -29,7 +29,7 @@ What that number is made of, and what was fixed to get it:
 * **Zero-PC diagnostics**: the log tail on the LAN at `http://<xbox-ip>:8080/logs`,
   read-only, opt-out in the ini, `privateNetworkClientServer` in the manifest.
 * **CI**: ninja `-k 0`, and the playbook's audit runs against the *packed* manifest.
-* **464 host tests** (was 458): adds `win_vm_prot_test` covering per-subrange `SEC_RESERVE` view protection tracking (`WinVmProtMap`), slice preservation on partial view unmap, demand-commit window clamping against guard spans and `MEM_RESERVE` region bounds, and 64 KiB partial-unmap planning preserving live sibling 16 KiB pages.
+* **469 host tests** (was 464): adds `WinVmFaultRetryTracker` cap/reset tests (breaking out of stuck same-`(rip, addr)` VEH page-fault loops after 2 retries), lock-free `GpuProgressWatch::SampleNonBlocking` + `FormatDescribeTo` + concurrent stress tests, and `EvaluateUiPresentWatchdog` 3,000 ms stall/re-arm tests.
 
 Still not verified: anything that needs a TV. `docs/NEXT_CONSOLE_TEST.md` is the
 fifteen-minute checklist for the next physical run.
@@ -608,7 +608,7 @@ run has to show before "boots" may be written down.
 
 ## Verified here (build machine)
 
-* **464 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
+* **469 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
   stream, untile, precompile, barriers, dump layout, ini, launcher, chords/keyboard, overlay, spill,
   guest-memory ledger (W^X), caps, PSO cache, tessellation policy, display plan, the shader manifest,
   the GPU-progress watch (`tests/gpu_watch_test.cpp`: stall, hang, idle-is-not-silence, the present

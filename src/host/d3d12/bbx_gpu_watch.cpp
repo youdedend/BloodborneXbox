@@ -71,8 +71,25 @@ void GpuProgressWatch::Configure(GpuHealthConfig config) {
             // anything to report; the order is the meaning, so it is enforced.
             config_.hang_ms = config_.stall_ms;
         }
+        atomic_stall_ms_.store(config_.stall_ms, std::memory_order_relaxed);
+        atomic_hang_ms_.store(config_.hang_ms, std::memory_order_relaxed);
     }
     Reset();
+}
+
+void GpuProgressWatch::PublishAtomicsLocked() {
+    atomic_stall_ms_.store(config_.stall_ms, std::memory_order_relaxed);
+    atomic_hang_ms_.store(config_.hang_ms, std::memory_order_relaxed);
+    atomic_last_completed_.store(last_.completed, std::memory_order_relaxed);
+    atomic_last_submitted_.store(last_.submitted, std::memory_order_relaxed);
+    atomic_last_outstanding_.store(last_.outstanding, std::memory_order_relaxed);
+    atomic_last_silent_ms_.store(last_.silent_ms, std::memory_order_relaxed);
+    atomic_quiet_since_ms_.store(quiet_since_ms_, std::memory_order_relaxed);
+    atomic_have_sample_.store(have_sample_, std::memory_order_relaxed);
+    atomic_health_.store(static_cast<std::uint8_t>(last_.health), std::memory_order_relaxed);
+    if (last_.latched) {
+        atomic_latched_.store(true, std::memory_order_release);
+    }
 }
 
 void GpuProgressWatch::Reset() {
@@ -83,11 +100,84 @@ void GpuProgressWatch::Reset() {
     have_sample_ = false;
     quiet_since_ms_ = 0;
     last_completed_ = 0;
+    atomic_latched_.store(false, std::memory_order_release);
+    PublishAtomicsLocked();
 }
 
 GpuHealthSample GpuProgressWatch::Sample(std::uint64_t now_ms, std::uint64_t submitted,
                                         std::uint64_t completed) {
     std::lock_guard<std::mutex> lock(mutex_);
+    return SampleLocked(now_ms, submitted, completed);
+}
+
+GpuHealthSample GpuProgressWatch::SampleNonBlocking(std::uint64_t now_ms, std::uint64_t submitted,
+                                                    std::uint64_t completed) {
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (lock.owns_lock()) {
+        return SampleLocked(now_ms, submitted, completed);
+    }
+
+    // Fallback when another thread is suspended/wedged while holding `mutex_`:
+    // evaluate health purely from lock-free atomics without waiting.
+    const std::uint64_t stall_ms = atomic_stall_ms_.load(std::memory_order_relaxed);
+    const std::uint64_t hang_ms = atomic_hang_ms_.load(std::memory_order_relaxed);
+    const bool already_latched = atomic_latched_.load(std::memory_order_acquire);
+    const bool had_sample = atomic_have_sample_.load(std::memory_order_relaxed);
+    const std::uint64_t prev_completed = atomic_last_completed_.load(std::memory_order_relaxed);
+    std::uint64_t quiet_since = atomic_quiet_since_ms_.load(std::memory_order_relaxed);
+
+    GpuHealthSample sample{};
+    sample.submitted = submitted;
+    sample.completed = completed;
+    sample.outstanding = submitted > completed ? submitted - completed : 0;
+    sample.progressed = had_sample && completed > prev_completed;
+
+    if (already_latched) {
+        sample.latched = true;
+        sample.health = GpuHealth::kHung;
+        sample.silent_ms = Since(now_ms, quiet_since);
+        sample.gate = GateHung();
+    } else if (sample.outstanding == 0) {
+        quiet_since = now_ms;
+        sample.health = GpuHealth::kIdle;
+        sample.silent_ms = 0;
+        sample.gate = GateIdle();
+    } else if (!had_sample || sample.progressed) {
+        quiet_since = now_ms;
+        sample.health = GpuHealth::kOk;
+        sample.silent_ms = 0;
+        sample.gate = GateHealthy();
+    } else {
+        sample.silent_ms = Since(now_ms, quiet_since);
+        if (sample.silent_ms >= hang_ms) {
+            sample.health = GpuHealth::kHung;
+            sample.latched = true;
+            sample.gate = GateHung();
+            atomic_latched_.store(true, std::memory_order_release);
+        } else if (sample.silent_ms >= stall_ms) {
+            sample.health = GpuHealth::kStalled;
+            sample.gate = GateStalled();
+        } else {
+            sample.health = GpuHealth::kOk;
+            sample.gate = GateHealthy();
+        }
+    }
+
+    atomic_last_completed_.store(completed, std::memory_order_relaxed);
+    atomic_last_submitted_.store(submitted, std::memory_order_relaxed);
+    atomic_last_outstanding_.store(sample.outstanding, std::memory_order_relaxed);
+    atomic_last_silent_ms_.store(sample.silent_ms, std::memory_order_relaxed);
+    atomic_quiet_since_ms_.store(quiet_since, std::memory_order_relaxed);
+    atomic_have_sample_.store(true, std::memory_order_relaxed);
+    atomic_health_.store(static_cast<std::uint8_t>(sample.health), std::memory_order_relaxed);
+    return sample;
+}
+
+GpuHealthSample GpuProgressWatch::SampleLocked(std::uint64_t now_ms, std::uint64_t submitted,
+                                               std::uint64_t completed) {
+    if (atomic_latched_.load(std::memory_order_acquire)) {
+        last_.latched = true;
+    }
 
     GpuHealthSample sample{};
     sample.submitted = submitted;
@@ -135,6 +225,7 @@ GpuHealthSample GpuProgressWatch::Sample(std::uint64_t now_ms, std::uint64_t sub
     last_completed_ = completed;
     have_sample_ = true;
     last_ = sample;
+    PublishAtomicsLocked();
     return sample;
 }
 
@@ -153,16 +244,19 @@ PresentGate GpuProgressWatch::GateLocked(std::uint64_t now_ms) const {
 }
 
 GpuHealth GpuProgressWatch::Health() const {
+    if (atomic_latched_.load(std::memory_order_acquire)) { return GpuHealth::kHung; }
     std::lock_guard<std::mutex> lock(mutex_);
     return last_.health;
 }
 
 bool GpuProgressWatch::Hung() const {
+    if (atomic_latched_.load(std::memory_order_acquire)) { return true; }
     std::lock_guard<std::mutex> lock(mutex_);
     return last_.latched || last_.health == GpuHealth::kHung;
 }
 
 bool GpuProgressWatch::Stalled() const {
+    if (atomic_latched_.load(std::memory_order_acquire)) { return true; }
     std::lock_guard<std::mutex> lock(mutex_);
     return last_.latched || last_.health == GpuHealth::kStalled || last_.health == GpuHealth::kHung;
 }
@@ -177,19 +271,75 @@ GpuHealthConfig GpuProgressWatch::config() const {
     return config_;
 }
 
+std::size_t GpuProgressWatch::FormatDescribeTo(char* out, std::size_t cap,
+                                               bool non_blocking) const {
+    if (out == nullptr || cap == 0) { return 0; }
+    GpuHealth health = GpuHealth::kIdle;
+    std::uint64_t completed = 0;
+    std::uint64_t submitted = 0;
+    std::uint64_t outstanding = 0;
+    std::uint64_t silent_ms = 0;
+    std::uint64_t stall_ms = 0;
+    std::uint64_t hang_ms = 0;
+    bool latched = false;
+
+    auto read_atomics = [&]() {
+        health = static_cast<GpuHealth>(atomic_health_.load(std::memory_order_relaxed));
+        completed = atomic_last_completed_.load(std::memory_order_relaxed);
+        submitted = atomic_last_submitted_.load(std::memory_order_relaxed);
+        outstanding = atomic_last_outstanding_.load(std::memory_order_relaxed);
+        silent_ms = atomic_last_silent_ms_.load(std::memory_order_relaxed);
+        stall_ms = atomic_stall_ms_.load(std::memory_order_relaxed);
+        hang_ms = atomic_hang_ms_.load(std::memory_order_relaxed);
+        latched = atomic_latched_.load(std::memory_order_acquire);
+    };
+
+    if (non_blocking) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (lock.owns_lock()) {
+            health = last_.health;
+            completed = last_.completed;
+            submitted = last_.submitted;
+            outstanding = last_.outstanding;
+            silent_ms = last_.silent_ms;
+            stall_ms = config_.stall_ms;
+            hang_ms = config_.hang_ms;
+            latched = last_.latched || atomic_latched_.load(std::memory_order_acquire);
+        } else {
+            read_atomics();
+        }
+    } else {
+        std::lock_guard<std::mutex> lock(mutex_);
+        health = last_.health;
+        completed = last_.completed;
+        submitted = last_.submitted;
+        outstanding = last_.outstanding;
+        silent_ms = last_.silent_ms;
+        stall_ms = config_.stall_ms;
+        hang_ms = config_.hang_ms;
+        latched = last_.latched || atomic_latched_.load(std::memory_order_acquire);
+    }
+
+    const int n = std::snprintf(
+        out, cap,
+        "gpu watch: %s, fence %llu/%llu (%llu outstanding), silent %llu ms "
+        "(stall %llu, hang %llu)%s",
+        GpuHealthName(health), static_cast<unsigned long long>(completed),
+        static_cast<unsigned long long>(submitted),
+        static_cast<unsigned long long>(outstanding),
+        static_cast<unsigned long long>(silent_ms),
+        static_cast<unsigned long long>(stall_ms),
+        static_cast<unsigned long long>(hang_ms), latched ? ", latched" : "");
+    if (n <= 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    return static_cast<std::size_t>(n) >= cap ? cap - 1 : static_cast<std::size_t>(n);
+}
+
 std::string GpuProgressWatch::Describe() const {
-    std::lock_guard<std::mutex> lock(mutex_);
     char line[192];
-    std::snprintf(line, sizeof(line),
-                  "gpu watch: %s, fence %llu/%llu (%llu outstanding), silent %llu ms "
-                  "(stall %llu, hang %llu)%s",
-                  GpuHealthName(last_.health), static_cast<unsigned long long>(last_.completed),
-                  static_cast<unsigned long long>(last_.submitted),
-                  static_cast<unsigned long long>(last_.outstanding),
-                  static_cast<unsigned long long>(last_.silent_ms),
-                  static_cast<unsigned long long>(config_.stall_ms),
-                  static_cast<unsigned long long>(config_.hang_ms),
-                  last_.latched ? ", latched" : "");
+    (void)FormatDescribeTo(line, sizeof(line), /*non_blocking=*/false);
     return line;
 }
 

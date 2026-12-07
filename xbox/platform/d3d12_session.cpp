@@ -187,6 +187,7 @@ struct D3d12Session::Impl {
     }
 
     static bool MemWrite(void* user, std::uint64_t va, const void* data, std::size_t bytes) {
+        if (va == 0 || va == ~0ull || data == nullptr || bytes == 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
         ScopedOwner own(impl.gpu_mutex_owner, "MemWrite");
@@ -195,6 +196,7 @@ struct D3d12Session::Impl {
         return impl.guest_memory.WriteGuest(impl.guest_plan.table, va, data, bytes) == d3d12::Status::kOk;
     }
     static bool MemFill(void* user, std::uint64_t va, std::uint32_t value, std::size_t bytes) {
+        if (va == 0 || va == ~0ull || bytes == 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
         ScopedOwner own(impl.gpu_mutex_owner, "MemFill");
@@ -203,6 +205,7 @@ struct D3d12Session::Impl {
         return impl.guest_memory.FillGuest(impl.guest_plan.table, va, value, bytes) == d3d12::Status::kOk;
     }
     static bool MemCopy(void* user, std::uint64_t dst, std::uint64_t src, std::size_t bytes) {
+        if (dst == 0 || dst == ~0ull || src == 0 || src == ~0ull || bytes == 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
         ScopedOwner own(impl.gpu_mutex_owner, "MemCopy");
@@ -211,6 +214,7 @@ struct D3d12Session::Impl {
         return impl.guest_memory.CopyGuest(impl.guest_plan.table, dst, src, bytes) == d3d12::Status::kOk;
     }
     static bool ReadGuest(void* user, std::uint64_t va, void* out, std::size_t bytes) {
+        if (va == 0 || va == ~0ull || out == nullptr || bytes == 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
         ScopedOwner own(impl.gpu_mutex_owner, "ReadGuest");
@@ -278,11 +282,16 @@ struct D3d12Session::Impl {
         impl.guest_graphics.ForgetRegion(lo, hi);
     }
     static void TextureWritten(void* user, std::uint64_t va, std::size_t bytes) {
+        // Reject null/zero-byte/wrapping ranges (e.g. deferred Scaleform
+        // stubs reporting memory 0x0, 0 bytes) BEFORE taking gpu_mutex or
+        // flushing graphics/compute queues.
+        if (va == 0 || va == ~0ull || bytes == 0 || bytes > (~0ull - va)) return;
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "TextureWritten");
         impl.FlushComputeLocked();
         impl.FlushGraphicsLocked();
-        if (va != 0 && bytes != 0 && hle_kernel_va_mapped(va, bytes)) {
+        if (hle_kernel_va_mapped(va, bytes)) {
             (void)impl.guest_memory.WriteGuest(
                 impl.guest_plan.table, va,
                 reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
@@ -1095,6 +1104,11 @@ void D3d12Session::PollHealth() {
     (void)impl_->device.SampleHealth();
 }
 
+void D3d12Session::PollHealthLockFree() {
+    if (impl_ == nullptr || !impl_->ready) { return; }
+    (void)impl_->device.SampleHealthNonBlocking();
+}
+
 void D3d12Session::SetHangCallback(HangCallback cb, void* user) {
     if (impl_ == nullptr) { return; }
     impl_->device.SetHangCallback(cb, user);
@@ -1107,6 +1121,14 @@ std::size_t D3d12Session::FormatSubmitRingTo(char* out, std::size_t cap,
         return 0;
     }
     return impl_->device.FormatSubmitRingTo(out, cap, non_blocking);
+}
+
+std::size_t D3d12Session::FormatHealthTo(char* out, std::size_t cap, bool non_blocking) const {
+    if (impl_ == nullptr) {
+        if (out != nullptr && cap > 0) out[0] = '\0';
+        return 0;
+    }
+    return impl_->device.FormatHealthTo(out, cap, non_blocking);
 }
 
 std::string D3d12Session::DescribeHealth() const {

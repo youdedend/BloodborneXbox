@@ -97,12 +97,17 @@ public:
     // Actively poll the GPU fence progress watch (safe from the telemetry thread
     // even when ui-main or guest threads are stuck inside D3D12/DXGI).
     void PollHealth();
+    // 100% lock-free / allocation-free GPU fence watch poll for the dedicated
+    // HIGHEST-priority watchdog thread. Never blocks on any mutex or log handle.
+    void PollHealthLockFree();
     // Register a synchronous callback fired once if `gpu_watch` latches `hung`
     // or a device-removed fence is observed.
     using HangCallback = void (*)(void* user, const char* detail);
     void SetHangCallback(HangCallback cb, void* user);
     // Format the pre-submit 8-entry GPU ring into a stack buffer (no heap).
     std::size_t FormatSubmitRingTo(char* out, std::size_t cap, bool non_blocking = false) const;
+    // Format the gpu_watch health line into a stack buffer (no heap).
+    std::size_t FormatHealthTo(char* out, std::size_t cap, bool non_blocking = false) const;
     [[nodiscard]] std::string DescribeHealth() const;
     [[nodiscard]] const char* PresentPhase() const;
     [[nodiscard]] const char* GpuMutexOwner() const;

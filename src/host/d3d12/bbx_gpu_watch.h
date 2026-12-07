@@ -41,6 +41,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -105,12 +106,23 @@ public:
     // go backwards; a caller whose clock does is clamped, not trusted).
     GpuHealthSample Sample(std::uint64_t now_ms, std::uint64_t submitted, std::uint64_t completed);
 
+    // 100% non-blocking sample for the high-priority hardware watchdog thread.
+    // Uses `std::try_to_lock` on `mutex_` and falls back to lock-free atomic
+    // shadow fields if another thread is stalled/suspended while holding
+    // `mutex_`. Never waits on a lock and never allocates.
+    GpuHealthSample SampleNonBlocking(std::uint64_t now_ms, std::uint64_t submitted,
+                                      std::uint64_t completed);
+
     // The gate for `now_ms` without a new fence reading: what a caller that has
     // no fresher numbers (a second wait in the same frame) should ask.
     PresentGate Gate(std::uint64_t now_ms) const;
 
     [[nodiscard]] GpuHealth Health() const;
     [[nodiscard]] bool Hung() const;
+    // Lock-free sticky hang latch read (safe from watchdog/crash paths).
+    [[nodiscard]] bool HungLockFree() const {
+        return atomic_latched_.load(std::memory_order_acquire);
+    }
     // kStalled or kHung: anything but "the queue is healthy".
     [[nodiscard]] bool Stalled() const;
     [[nodiscard]] GpuHealthSample Last() const;
@@ -122,8 +134,15 @@ public:
     // second Create() reconfigures this one instead of assigning a new one.
     void Configure(GpuHealthConfig config);
     [[nodiscard]] std::string Describe() const;
+    // Format the health line into a caller-provided stack buffer (zero heap
+    // allocation). When `non_blocking` is true, uses `try_to_lock` and falls
+    // back to the atomic shadow snapshot if `mutex_` is held.
+    std::size_t FormatDescribeTo(char* out, std::size_t cap, bool non_blocking = false) const;
 
 private:
+    GpuHealthSample SampleLocked(std::uint64_t now_ms, std::uint64_t submitted,
+                                 std::uint64_t completed);
+    void PublishAtomicsLocked();
     PresentGate GateLocked(std::uint64_t now_ms) const;
 
     mutable std::mutex mutex_;
@@ -133,7 +152,57 @@ private:
     // The last `now_ms` that saw either progress or an empty queue.
     std::uint64_t quiet_since_ms_ = 0;
     std::uint64_t last_completed_ = 0;
+
+    // Lock-free atomic shadow mirrored on every locked update and consulted by
+    // SampleNonBlocking() / FormatDescribeTo(..., true) if `mutex_` is busy.
+    std::atomic<std::uint64_t> atomic_stall_ms_{250};
+    std::atomic<std::uint64_t> atomic_hang_ms_{1500};
+    std::atomic<bool> atomic_latched_{false};
+    std::atomic<bool> atomic_have_sample_{false};
+    std::atomic<std::uint64_t> atomic_quiet_since_ms_{0};
+    std::atomic<std::uint64_t> atomic_last_completed_{0};
+    std::atomic<std::uint64_t> atomic_last_submitted_{0};
+    std::atomic<std::uint64_t> atomic_last_outstanding_{0};
+    std::atomic<std::uint64_t> atomic_last_silent_ms_{0};
+    std::atomic<std::uint8_t> atomic_health_{static_cast<std::uint8_t>(GpuHealth::kIdle)};
 };
+
+// Pure decision helper for the lock-free UI/present stall watchdog.
+// While the guest is running and the app is visible, either `ui-main`'s loop
+// heartbeat (`last_ui_heartbeat_ms`) or its flip timestamp (`last_present_ms`)
+// going silent for strictly more than `threshold_ms` (default 3,000 ms) means
+// the UI/present path is wedged and must be terminated before the Xbox OS
+// hard-freezes. `armed_since_ms` floors both timestamps on guest start or
+// visibility resume so resuming from the Guide never false-fires.
+inline constexpr std::uint64_t kUiPresentWatchdogMs = 3000;
+
+struct UiPresentWatchdogVerdict {
+    bool stalled = false;
+    bool ui_stalled = false;
+    bool present_stalled = false;
+    std::uint64_t ui_silent_ms = 0;
+    std::uint64_t present_silent_ms = 0;
+};
+
+[[nodiscard]] inline UiPresentWatchdogVerdict EvaluateUiPresentWatchdog(
+    std::uint64_t now_ms, std::uint64_t last_ui_heartbeat_ms, std::uint64_t last_present_ms,
+    std::uint64_t armed_since_ms = 0, std::uint64_t threshold_ms = kUiPresentWatchdogMs) {
+    UiPresentWatchdogVerdict v{};
+    const std::uint64_t eff_ui =
+        last_ui_heartbeat_ms > armed_since_ms ? last_ui_heartbeat_ms : armed_since_ms;
+    const std::uint64_t eff_present =
+        last_present_ms > armed_since_ms ? last_present_ms : armed_since_ms;
+    if (eff_ui != 0 && now_ms > eff_ui) {
+        v.ui_silent_ms = now_ms - eff_ui;
+        v.ui_stalled = v.ui_silent_ms > threshold_ms;
+    }
+    if (eff_present != 0 && now_ms > eff_present) {
+        v.present_silent_ms = now_ms - eff_present;
+        v.present_stalled = v.present_silent_ms > threshold_ms;
+    }
+    v.stalled = v.ui_stalled || v.present_stalled;
+    return v;
+}
 
 // ---------------------------------------------------------------------------
 // The per-frame diagnostic line: what a frame submitted, how long its present

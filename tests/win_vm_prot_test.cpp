@@ -178,3 +178,63 @@ TEST(WinVmProt_PlanUnmap64kPreservesLiveSiblingsInPartialBlock) {
     CHECK(p3.protect_noaccess[0].lo == 0x12e43c000ull && p3.protect_noaccess[0].hi == 0x12e440000ull);
     CHECK(p3.protect_noaccess[1].lo == 0x12e450000ull && p3.protect_noaccess[1].hi == 0x12e454000ull);
 }
+
+TEST(WinVmFaultRetryTrackerBreaksOutAfterTwoRetries) {
+    WinVmFaultRetryTracker tracker{};
+    constexpr std::uint64_t kRip = 0x00000000024857dfull;
+    constexpr std::uint64_t kAddr = 0x000000012e4426f8ull;
+
+    CHECK(!tracker.would_exceed(kRip, kAddr));
+    // 1st fault at (rip, addr): retry #1 allowed.
+    CHECK(tracker.allow_retry(kRip, kAddr));
+    CHECK(tracker.consecutive == 1u);
+    CHECK(!tracker.would_exceed(kRip, kAddr));
+
+    // 2nd consecutive fault at same (rip, addr): retry #2 allowed.
+    CHECK(tracker.allow_retry(kRip, kAddr));
+    CHECK(tracker.consecutive == 2u);
+    CHECK(tracker.would_exceed(kRip, kAddr));
+
+    // 3rd consecutive fault at same (rip, addr): MUST break out so
+    // SetUnhandledExceptionFilter logs the fault and terminates instead of
+    // spinning in an infinite kernel page-fault storm.
+    CHECK(!tracker.allow_retry(kRip, kAddr));
+    CHECK(tracker.consecutive == 3u);
+    CHECK(tracker.would_exceed(kRip, kAddr));
+
+    // Subsequent stuck faults stay rejected.
+    CHECK(!tracker.allow_retry(kRip, kAddr));
+    CHECK(tracker.consecutive == 4u);
+}
+
+TEST(WinVmFaultRetryTrackerResetsOnDifferentRipOrAddr) {
+    WinVmFaultRetryTracker tracker{};
+    constexpr std::uint64_t kRipA = 0x00000000024857dfull;
+    constexpr std::uint64_t kRipB = 0x00000000024857e4ull;
+    constexpr std::uint64_t kAddrA = 0x000000012e4426f8ull;
+    constexpr std::uint64_t kAddrB = 0x000000012e443000ull;
+
+    CHECK(tracker.allow_retry(kRipA, kAddrA));
+    CHECK(tracker.allow_retry(kRipA, kAddrA));
+    CHECK(tracker.would_exceed(kRipA, kAddrA));
+
+    // Advancing to a different address resets the streak (new page fault).
+    CHECK(!tracker.would_exceed(kRipA, kAddrB));
+    CHECK(tracker.allow_retry(kRipA, kAddrB));
+    CHECK(tracker.consecutive == 1u);
+    CHECK(tracker.allow_retry(kRipA, kAddrB));
+    CHECK(!tracker.allow_retry(kRipA, kAddrB));
+
+    // Advancing to a different RIP on the same address also resets the streak.
+    CHECK(!tracker.would_exceed(kRipB, kAddrB));
+    CHECK(tracker.allow_retry(kRipB, kAddrB));
+    CHECK(tracker.consecutive == 1u);
+    CHECK(tracker.allow_retry(kRipB, kAddrB));
+    CHECK(!tracker.allow_retry(kRipB, kAddrB));
+
+    // Explicit reset clears state.
+    tracker.reset();
+    CHECK(tracker.consecutive == 0u);
+    CHECK(!tracker.would_exceed(kRipB, kAddrB));
+    CHECK(tracker.allow_retry(kRipB, kAddrB));
+}

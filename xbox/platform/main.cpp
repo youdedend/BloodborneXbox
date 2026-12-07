@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "src/host/d3d12/bbx_cache.h"
+#include "src/host/d3d12/bbx_gpu_watch.h"
 #include "src/host/d3d12/bbx_present.h"
 #include "xbox/platform/boot_guard.h"
 #include "xbox/platform/boot_steps.h"
@@ -154,6 +155,10 @@ std::atomic<const char*> g_display_fault{""};
 std::atomic<std::uint64_t> g_present_count{0};
 std::atomic<bool> g_guest_launching{false};
 std::atomic<std::uint64_t> g_hang_exit_started_ms{0};
+// Lock-free monotonic GetTickCount64() stamps (low bit set when initialized)
+// read exclusively by the dedicated HIGHEST-priority lock-free watchdog thread.
+std::atomic<std::uint64_t> g_last_present_tick_ms{0};
+std::atomic<std::uint64_t> g_last_ui_heartbeat_ms{0};
 
 [[nodiscard]] bool GuestActiveForWatchdog() {
     return bbx::bridge::Running() || g_guest_launching.load(std::memory_order_acquire);
@@ -198,8 +203,10 @@ void EmergencyExitOnGpuHang(const char* reason, const char* detail) {
             off += static_cast<std::size_t>(d) < avail ? static_cast<std::size_t>(d) : avail;
         }
     } else if (g_session.gpu != nullptr && off + 1 < sizeof(block)) {
-        const std::string health_desc = g_session.gpu->DescribeHealth();
-        const int h = std::snprintf(block + off, sizeof(block) - off, "%s\n", health_desc.c_str());
+        char health_desc[256];
+        (void)g_session.gpu->FormatHealthTo(health_desc, sizeof(health_desc),
+                                            /*non_blocking=*/true);
+        const int h = std::snprintf(block + off, sizeof(block) - off, "%s\n", health_desc);
         if (h > 0) {
             const std::size_t avail = sizeof(block) - off - 1;
             off += static_cast<std::size_t>(h) < avail ? static_cast<std::size_t>(h) : avail;
@@ -458,7 +465,11 @@ public:
               } catch (const winrt::hresult_error&) {
               }
               const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
-              (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+              // Keep periodic WinRT/USB/toolhelp telemetry below HIGHEST; the
+              // dedicated lock-free ScopedWatchdogThread owns HIGHEST priority
+              // so WinRT MemoryManager IPC or USB log writes can never stall
+              // GPU-hang or UI-freeze detection.
+              (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
               (void)pthread_setname_np(pthread_self(), "telemetry");
               Steps().RegisterThread(tid, "telemetry");
 
@@ -492,36 +503,28 @@ public:
                                            .count();
                   last_tick = now;
                   if (tick_ms > 0) telemetry_accum_ms += tick_ms;
-                  // Backup hard exit: if another thread latched a GPU hang and
-                  // stalled inside USB mirror FlushFileBuffers, terminate right
-                  // away (LocalState logs are already flushed).
+                  // Backup hard exit: if another thread latched a GPU hang or
+                  // crash fault report and stalled inside USB FlushFileBuffers,
+                  // terminate right away (LocalState logs are already flushed).
+                  const std::uint64_t now_tick =
+                      static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
                   const std::uint64_t hang_started =
                       g_hang_exit_started_ms.load(std::memory_order_acquire);
-                  if (hang_started != 0) {
-                      const std::uint64_t now_tick =
-                          static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
-                      if (now_tick >= hang_started && (now_tick - hang_started) >= 350ull) {
-                          ::TerminateProcess(::GetCurrentProcess(), 1u);
-                          std::_Exit(1);
-                      }
+                  if (hang_started != 0 && now_tick >= hang_started &&
+                      (now_tick - hang_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
                   }
-                  // If a 250 ms sleep on a THREAD_PRIORITY_HIGHEST thread was
-                  // delayed by >=6 seconds while Bloodborne is running, the Xbox
-                  // kernel is thrashing physical memory/pagefile; exit immediately
-                  // before the OS shell locks up.
-                  if (GuestActiveForWatchdog() && tick_ms >= 6000) {
-                      char thrash_msg[192];
-                      std::snprintf(
-                          thrash_msg, sizeof(thrash_msg),
-                          "watchdog: OS thrashing detected (HIGHEST tick took %lld ms)",
-                          static_cast<long long>(tick_ms));
-                      EmergencyExitOnGpuHang(thrash_msg, nullptr);
+                  const std::uint64_t log_halt_started = bbx::platform::LogEmergencyStartedMs();
+                  if (log_halt_started != 0 && now_tick >= log_halt_started &&
+                      (now_tick - log_halt_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
                   }
-                  // Actively sample gpu_watch every 250 ms while the guest is
-                  // active so a 1500 ms GPU hang latches and terminates even if
-                  // both ui-main and guest threads are stuck inside D3D12/DXGI.
+                  // Non-blocking fallback poll (primary polling lives in
+                  // ScopedWatchdogThread with zero mutex/WinRT/log calls).
                   if (GuestActiveForWatchdog() && g_session.gpu != nullptr) {
-                      g_session.gpu->PollHealth();
+                      g_session.gpu->PollHealthLockFree();
                       if (g_session.gpu->DeviceLost()) {
                           EmergencyExitOnGpuHang(
                               "watchdog: D3D12 GPU hung/lost while guest is running", nullptr);
@@ -581,6 +584,126 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     bool stop_ = false;
+    std::thread thread_;
+};
+
+// Dedicated 100% lock-free, allocation-free, WinRT-free hardware freeze
+// watchdog at THREAD_PRIORITY_HIGHEST. Unlike ScopedTelemetryThread, this loop
+// NEVER touches log_mutex, SRWLock, std::mutex, condition_variable, WinRT
+// MemoryManager IPC, CreateToolhelp32Snapshot, Steps(), or the C++ heap.
+// If any emergency flush stalls >350 ms, the OS scheduler stalls >=6,000 ms,
+// `gpu_watch` latches a 1,500 ms fence hang / device-removed fence, or either
+// `last_ui_heartbeat_ms` / `last_present_tick_ms` goes silent >3,000 ms while
+// the guest is running and visible, it writes a single unbuffered emergency
+// line and calls TerminateProcess(GetCurrentProcess(), 1).
+class ScopedWatchdogThread {
+public:
+    ScopedWatchdogThread()
+        : thread_([this]() {
+              (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+              (void)pthread_setname_np(pthread_self(), "watchdog");
+              std::uint64_t last_tick_ms =
+                  static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
+              bool ui_armed = false;
+              std::uint64_t armed_since_ms = 0;
+
+              while (!stop_.load(std::memory_order_acquire)) {
+                  ::Sleep(250);
+                  if (stop_.load(std::memory_order_acquire)) break;
+
+                  const std::uint64_t now_ms =
+                      static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
+                  const std::uint64_t tick_ms =
+                      now_ms >= last_tick_ms ? (now_ms - last_tick_ms) : 0;
+                  last_tick_ms = now_ms;
+
+                  // 1. 350 ms backup kill if EmergencyExitOnGpuHang or
+                  //    FatalFlushAndTerminate stalls inside USB FlushFileBuffers.
+                  const std::uint64_t hang_started =
+                      g_hang_exit_started_ms.load(std::memory_order_acquire);
+                  if (hang_started != 0 && now_ms >= hang_started &&
+                      (now_ms - hang_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
+                  }
+                  const std::uint64_t log_halt_started =
+                      bbx::platform::LogEmergencyStartedMs();
+                  if (log_halt_started != 0 && now_ms >= log_halt_started &&
+                      (now_ms - log_halt_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
+                  }
+
+                  const bool guest_active = GuestActiveForWatchdog();
+                  // 2. OS memory/pagefile thrash detector (250 ms sleep delayed >= 6 s).
+                  if (guest_active && tick_ms >= 6000ull) {
+                      char thrash_msg[192];
+                      std::snprintf(
+                          thrash_msg, sizeof(thrash_msg),
+                          "watchdog: OS thrashing detected (HIGHEST tick took %llu ms)",
+                          static_cast<unsigned long long>(tick_ms));
+                      EmergencyExitOnGpuHang(thrash_msg, nullptr);
+                  }
+
+                  // 3. 100% lock-free gpu_watch fence progress poll (1,500 ms hang cap).
+                  if (guest_active && g_display_ready.load(std::memory_order_acquire) &&
+                      g_session.gpu != nullptr) {
+                      g_session.gpu->PollHealthLockFree();
+                      if (g_session.gpu->DeviceLost()) {
+                          EmergencyExitOnGpuHang(
+                              "watchdog: D3D12 GPU hung/lost while guest is running", nullptr);
+                      }
+                  }
+
+                  // 4. 100% lock-free UI heartbeat & present stall check (>3,000 ms
+                  //    while guest is running and app is visible). Floor both
+                  //    timestamps on arming so guest start or Guide resume never
+                  //    triggers a false positive.
+                  const bool visible = g_app_visible.load(std::memory_order_acquire);
+                  if (guest_active && visible) {
+                      if (!ui_armed) {
+                          ui_armed = true;
+                          armed_since_ms = now_ms;
+                      }
+                      const std::uint64_t last_hb =
+                          g_last_ui_heartbeat_ms.load(std::memory_order_acquire);
+                      const std::uint64_t last_pres =
+                          g_last_present_tick_ms.load(std::memory_order_acquire);
+                      const bbx::d3d12::UiPresentWatchdogVerdict v =
+                          bbx::d3d12::EvaluateUiPresentWatchdog(now_ms, last_hb, last_pres,
+                                                                armed_since_ms);
+                      if (v.stalled) {
+                          char stall_msg[256];
+                          std::snprintf(
+                              stall_msg, sizeof(stall_msg),
+                              "watchdog: UI/present stalled >%llu ms (ui_silent=%llu ms, "
+                              "present_silent=%llu ms, presents=%llu)",
+                              static_cast<unsigned long long>(
+                                  bbx::d3d12::kUiPresentWatchdogMs),
+                              static_cast<unsigned long long>(v.ui_silent_ms),
+                              static_cast<unsigned long long>(v.present_silent_ms),
+                              static_cast<unsigned long long>(
+                                  g_present_count.load(std::memory_order_relaxed)));
+                          EmergencyExitOnGpuHang(stall_msg, nullptr);
+                      }
+                  } else {
+                      ui_armed = false;
+                      armed_since_ms = 0;
+                  }
+              }
+          }) {}
+
+    ~ScopedWatchdogThread() { Stop(); }
+    ScopedWatchdogThread(const ScopedWatchdogThread&) = delete;
+    ScopedWatchdogThread& operator=(const ScopedWatchdogThread&) = delete;
+
+    void Stop() {
+        stop_.store(true, std::memory_order_release);
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    std::atomic<bool> stop_{false};
     std::thread thread_;
 };
 
@@ -2303,6 +2426,9 @@ void DrawFrame() {
         if (status == bbx::d3d12::Status::kOk) {
             if (g_session.gpu->LastFramePresented()) {
                 g_present_count.fetch_add(1, std::memory_order_relaxed);
+                g_last_present_tick_ms.store(
+                    static_cast<std::uint64_t>(::GetTickCount64()) | 1ull,
+                    std::memory_order_release);
                 (void)Steps().FirstFramePresented();
                 // The guard's only evidence of health is frames reaching the display:
                 // a launch that gets here and stays here for kBootGuardHealthySeconds
@@ -3124,9 +3250,11 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         StartBootInstrumentation();
         bbx::platform::InstallLastChanceLogger();
 
-        // 5 s telemetry + 2-sample stall detector and 1 s pre-acquisition gate
-        // logger start immediately so nothing before the loop can block silently.
+        // 5 s telemetry + 2-sample stall detector, dedicated lock-free HIGHEST
+        // hardware freeze watchdog, and 1 s pre-acquisition gate logger start
+        // immediately so nothing before the loop can block silently.
         ScopedTelemetryThread telemetry;
+        ScopedWatchdogThread watchdog_thread;
         ScopedAcquireWatch acquire_watch;
 
         // Point 5: always use the CoreWindow stored in SetWindow, never re-fetching
@@ -3299,6 +3427,9 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         std::string prev_toast;
         bool force_redraw = true;
         while (!g_session.quit && !g_window_closed.load(std::memory_order_relaxed)) {
+            g_last_ui_heartbeat_ms.store(
+                static_cast<std::uint64_t>(::GetTickCount64()) | 1ull,
+                std::memory_order_release);
             // No bake mutex, checkpoint, logger, or disk wait on this path.
             // The background 5s sampler persists the same fields through its
             // independent append handles; the UI also emits to the debugger
@@ -3891,6 +4022,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         }
         LaunchReturnFrontendUri();
         acquire_watch.Stop();
+        watchdog_thread.Stop();
         telemetry.Stop();
         ShutdownDisplay();
         Steps().UnregisterThread(ui_tid);

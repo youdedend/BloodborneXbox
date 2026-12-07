@@ -40,6 +40,10 @@ void LogMirroredBlock(const char* text);
 // `LogEmergencyHalt()` stops all non-emergency log writes from other threads so
 // guest threads cannot race on file/USB handles before TerminateProcess().
 void LogEmergencyHalt();
+// Monotonic GetTickCount64() stamp (low bit set, 0 while not halted) recorded
+// by the first LogEmergencyHalt() call so the lock-free watchdog thread can
+// hard-terminate if FatalFlushAndTerminate() stalls inside a USB flush.
+[[nodiscard]] std::uint64_t LogEmergencyStartedMs();
 void LogEmergencyWriteLocal(const char* text);
 void LogEmergencyWriteMirror(const char* text);
 

@@ -8,7 +8,9 @@
 #include "harness.h"
 #include "src/host/d3d12/bbx_gpu_watch.h"
 
+#include <atomic>
 #include <string>
+#include <thread>
 
 using bbx::d3d12::FormatGpuFrameDiag;
 using bbx::d3d12::GpuFrameDiag;
@@ -435,4 +437,138 @@ TEST(GpuFrameDiagIncludesEndFrameSplitWhenProvided) {
     diag.dxgi_present_ms = 117;
     const std::string line = FormatGpuFrameDiag(diag);
     CHECK(line.find("end_frame split submit 412 ms + dxgi 117 ms") != std::string::npos);
+}
+
+TEST(GpuWatchSampleNonBlockingLatchesAndFormatsToStack) {
+    GpuProgressWatch watch(GpuHealthConfig{/*stall_ms=*/250, /*hang_ms=*/1500});
+    CHECK(!watch.HungLockFree());
+
+    const auto s0 = watch.SampleNonBlocking(/*now_ms=*/1000, /*submitted=*/10, /*completed=*/10);
+    CHECK(s0.health == GpuHealth::kIdle);
+    CHECK(!watch.HungLockFree());
+
+    const auto s1 = watch.SampleNonBlocking(/*now_ms=*/1100, /*submitted=*/11, /*completed=*/10);
+    CHECK(s1.health == GpuHealth::kOk);
+    CHECK(s1.outstanding == 1u);
+
+    const auto s2 = watch.SampleNonBlocking(/*now_ms=*/1400, /*submitted=*/11, /*completed=*/10);
+    CHECK(s2.health == GpuHealth::kStalled);
+    CHECK(s2.silent_ms == 300u);
+    CHECK(!watch.HungLockFree());
+
+    const auto s3 = watch.SampleNonBlocking(/*now_ms=*/2650, /*submitted=*/11, /*completed=*/10);
+    CHECK(s3.health == GpuHealth::kHung);
+    CHECK(s3.latched);
+    CHECK(watch.HungLockFree());
+
+    // Sticky across both locked and non-blocking reads even if fence moves later.
+    const auto s4 = watch.Sample(/*now_ms=*/2800, /*submitted=*/11, /*completed=*/11);
+    CHECK(s4.health == GpuHealth::kHung);
+    CHECK(s4.latched);
+
+    char buf[256]{};
+    const std::size_t n = watch.FormatDescribeTo(buf, sizeof(buf), /*non_blocking=*/true);
+    CHECK(n > 0 && n < sizeof(buf));
+    const std::string text(buf);
+    CHECK(text.find("hung") != std::string::npos);
+    CHECK(text.find("latched") != std::string::npos);
+    CHECK(text.find("hang 1500") != std::string::npos);
+
+    // Tiny output buffer clamps cleanly without overflowing.
+    char tiny[12]{};
+    const std::size_t tn = watch.FormatDescribeTo(tiny, sizeof(tiny), /*non_blocking=*/true);
+    CHECK(tn == sizeof(tiny) - 1);
+    CHECK(tiny[sizeof(tiny) - 1] == '\0');
+    CHECK(watch.FormatDescribeTo(nullptr, 16, true) == 0u);
+    CHECK(watch.FormatDescribeTo(tiny, 0, true) == 0u);
+
+    watch.Reset();
+    CHECK(!watch.HungLockFree());
+}
+
+TEST(EvaluateUiPresentWatchdogThresholdsAndArming) {
+    using bbx::d3d12::EvaluateUiPresentWatchdog;
+    using bbx::d3d12::kUiPresentWatchdogMs;
+
+    CHECK(kUiPresentWatchdogMs == 3000u);
+
+    // Unprimed zero timestamps must not stall.
+    const auto unprimed = EvaluateUiPresentWatchdog(50000, 0, 0, 0);
+    CHECK(!unprimed.stalled);
+
+    // Healthy steady heartbeats & presents.
+    const auto healthy = EvaluateUiPresentWatchdog(45500, 45480, 45460, 10000);
+    CHECK(!healthy.stalled);
+    CHECK(healthy.ui_silent_ms == 20u);
+    CHECK(healthy.present_silent_ms == 40u);
+
+    // Exactly at the 3,000 ms boundary does not trigger (strictly > 3,000 ms).
+    const auto boundary = EvaluateUiPresentWatchdog(48500, 45500, 45500, 10000);
+    CHECK(!boundary.stalled);
+    CHECK(boundary.ui_silent_ms == 3000u);
+    CHECK(boundary.present_silent_ms == 3000u);
+
+    // UI loop stalled > 3,000 ms while present somehow fresher.
+    const auto ui_only = EvaluateUiPresentWatchdog(48501, 45500, 48400, 10000);
+    CHECK(ui_only.stalled);
+    CHECK(ui_only.ui_stalled);
+    CHECK(!ui_only.present_stalled);
+    CHECK(ui_only.ui_silent_ms == 3001u);
+
+    // UI loop spinning (e.g. DXGI_ERROR_WAS_STILL_DRAWING) with no present > 3,000 ms.
+    const auto present_only = EvaluateUiPresentWatchdog(48501, 48490, 45500, 10000);
+    CHECK(present_only.stalled);
+    CHECK(!present_only.ui_stalled);
+    CHECK(present_only.present_stalled);
+    CHECK(present_only.present_silent_ms == 3001u);
+
+    // Resuming from Xbox Guide (stale pre-suspend timestamps floored by armed_since_ms).
+    const auto resumed = EvaluateUiPresentWatchdog(102000, 45500, 45500, 100000);
+    CHECK(!resumed.stalled);
+    CHECK(resumed.ui_silent_ms == 2000u);
+    CHECK(resumed.present_silent_ms == 2000u);
+
+    // If still wedged > 3,000 ms after re-arming, it DOES trip.
+    const auto stuck_after_resume = EvaluateUiPresentWatchdog(103001, 45500, 45500, 100000);
+    CHECK(stuck_after_resume.stalled);
+    CHECK(stuck_after_resume.ui_stalled);
+    CHECK(stuck_after_resume.present_stalled);
+
+    // Backward clock cannot underflow.
+    const auto rewind = EvaluateUiPresentWatchdog(1000, 5000, 5000, 0);
+    CHECK(!rewind.stalled);
+    CHECK(rewind.ui_silent_ms == 0u);
+    CHECK(rewind.present_silent_ms == 0u);
+}
+
+TEST(GpuWatchSampleNonBlockingConcurrentStress) {
+    GpuProgressWatch watch(GpuHealthConfig{/*stall_ms=*/250, /*hang_ms=*/1500});
+    (void)watch.Sample(/*now_ms=*/100, /*submitted=*/5, /*completed=*/4);
+
+    std::atomic<bool> stop{false};
+    std::thread writer([&]() {
+        std::uint64_t t = 100;
+        while (!stop.load(std::memory_order_acquire)) {
+            t += 1;
+            if (t > 1200) t = 100;
+            (void)watch.Sample(t, /*submitted=*/5, /*completed=*/4);
+            (void)watch.Describe();
+        }
+    });
+
+    char buf[256]{};
+    for (int i = 0; i < 400; ++i) {
+        (void)watch.SampleNonBlocking(/*now_ms=*/500, /*submitted=*/5, /*completed=*/4);
+        const std::size_t n = watch.FormatDescribeTo(buf, sizeof(buf), /*non_blocking=*/true);
+        CHECK(n > 0 && n < sizeof(buf));
+    }
+    // Now advance past hang_ms: SampleNonBlocking MUST latch without deadlocking.
+    const auto hung = watch.SampleNonBlocking(/*now_ms=*/5000, /*submitted=*/5, /*completed=*/4);
+    CHECK(hung.health == GpuHealth::kHung);
+    CHECK(hung.latched);
+    CHECK(watch.HungLockFree());
+
+    stop.store(true, std::memory_order_release);
+    writer.join();
+    CHECK(watch.Hung());
 }

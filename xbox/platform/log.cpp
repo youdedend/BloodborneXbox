@@ -31,6 +31,7 @@ std::atomic<int> g_file{-1};
 std::atomic<int> g_errors{-1};
 std::atomic<int> g_bake_telemetry{-1}, g_bake_mirror{-1};
 std::atomic<bool> g_emergency_halted{false};
+std::atomic<std::uint64_t> g_emergency_started_ms{0};
 Level g_level = Level::kInfo;
 std::uint64_t g_start = 0;
 char g_last_line[512] = {};
@@ -585,7 +586,17 @@ void LogMirroredBlock(const char* text) {
     WriteRaw(text, /*also_errors=*/true, /*to_debugger=*/false);
 }
 
-void LogEmergencyHalt() { g_emergency_halted.store(true, std::memory_order_release); }
+void LogEmergencyHalt() {
+    std::uint64_t expected = 0;
+    const std::uint64_t now_ms = static_cast<std::uint64_t>(GetTickCount64()) | 1ull;
+    (void)g_emergency_started_ms.compare_exchange_strong(expected, now_ms,
+                                                         std::memory_order_acq_rel);
+    g_emergency_halted.store(true, std::memory_order_release);
+}
+
+std::uint64_t LogEmergencyStartedMs() {
+    return g_emergency_started_ms.load(std::memory_order_acquire);
+}
 
 void LogEmergencyWriteLocal(const char* text) {
     if (text == nullptr || text[0] == '\0') return;

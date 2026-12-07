@@ -243,3 +243,42 @@ WinVmUnmapPlan win_vm_plan_unmap_64k(std::uint64_t lo, std::uint64_t hi, Fn&& bl
     }
     return plan;
 }
+
+// Per-thread lock-free guard against infinite VEH page-fault retry storms.
+// Allows at most kMaxConsecutiveRetries (2) consecutive retries at the exact
+// same (rip, fault_addr) — enough to survive benign concurrent partial-unmap
+// remap or mprotect races — and rejects the 3rd consecutive fault so the
+// exception reaches SetUnhandledExceptionFilter, logs diagnostics, and exits
+// cleanly instead of locking up Xbox OS in a kernel page-fault loop.
+struct WinVmFaultRetryTracker {
+    static constexpr std::uint32_t kMaxConsecutiveRetries = 2u;
+
+    std::uint64_t last_rip = 0;
+    std::uint64_t last_addr = 0;
+    std::uint32_t consecutive = 0;
+
+    bool would_exceed(std::uint64_t rip, std::uint64_t addr) const {
+        return consecutive >= kMaxConsecutiveRetries && rip == last_rip && addr == last_addr;
+    }
+
+    bool allow_retry(std::uint64_t rip, std::uint64_t addr) {
+        if (rip == last_rip && addr == last_addr) {
+            if (consecutive >= kMaxConsecutiveRetries) {
+                if (consecutive < UINT32_MAX) ++consecutive;
+                return false;
+            }
+            ++consecutive;
+            return true;
+        }
+        last_rip = rip;
+        last_addr = addr;
+        consecutive = 1u;
+        return true;
+    }
+
+    void reset() {
+        last_rip = 0;
+        last_addr = 0;
+        consecutive = 0;
+    }
+};

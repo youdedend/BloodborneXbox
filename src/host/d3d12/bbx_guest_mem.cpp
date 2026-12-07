@@ -833,7 +833,9 @@ Status GuestMemory::Flush() {
 }
 
 Status GuestMemory::WriteGuest(const GuestPageTable& table, std::uint64_t va, const void* data, std::size_t bytes) {
-    if (!Ready() || !data || !ValidGuestRange(va, bytes) || bytes % 4 != 0) return Status::kInvalidArgument;
+    if (!Ready() || va == 0 || !data || !ValidGuestRange(va, bytes) || bytes % 4 != 0) {
+        return Status::kInvalidArgument;
+    }
     if (const Status ring = EnsureUploadRing(); ring != Status::kOk) return ring;
 
     const auto* src = static_cast<const std::uint8_t*>(data);
@@ -871,7 +873,9 @@ Status GuestMemory::WriteGuest(const GuestPageTable& table, std::uint64_t va, co
 }
 
 Status GuestMemory::FillGuest(const GuestPageTable& table, std::uint64_t va, std::uint32_t value, std::size_t bytes) {
-    if (!Ready() || !ValidGuestRange(va, bytes) || bytes % 4 != 0) return Status::kInvalidArgument;
+    if (!Ready() || va == 0 || !ValidGuestRange(va, bytes) || bytes % 4 != 0) {
+        return Status::kInvalidArgument;
+    }
     if (const Status ring = EnsureUploadRing(); ring != Status::kOk) return ring;
 
     std::size_t done = 0;
@@ -910,7 +914,9 @@ Status GuestMemory::FillGuest(const GuestPageTable& table, std::uint64_t va, std
 }
 
 Status GuestMemory::ReadGuest(const GuestPageTable& table, std::uint64_t va, void* out, std::size_t bytes) {
-    if (!Ready() || !out || bytes == 0 || bytes > kUploadSliceBytes) return Status::kInvalidArgument;
+    if (!Ready() || va == 0 || !out || !ValidGuestRange(va, bytes) || bytes > kUploadSliceBytes) {
+        return Status::kInvalidArgument;
+    }
     if (!SlabRuns(table, va, bytes, &runs_scratch_)) return Status::kInvalidArgument;
     // Flush any queued async uploads/copies before reading back so readback observes them.
     if (batch_open_) {
@@ -978,7 +984,10 @@ Status GuestMemory::ReadGuest(const GuestPageTable& table, std::uint64_t va, voi
 }
 
 Status GuestMemory::CopyGuest(const GuestPageTable& table, std::uint64_t dst_va, std::uint64_t src_va, std::size_t bytes) {
-    if (!Ready() || bytes == 0 || bytes % 4 != 0) return Status::kInvalidArgument;
+    if (!Ready() || dst_va == 0 || src_va == 0 || !ValidGuestRange(dst_va, bytes) ||
+        !ValidGuestRange(src_va, bytes) || bytes % 4 != 0) {
+        return Status::kInvalidArgument;
+    }
     if (dst_va == src_va) return Status::kOk;
     if (!SlabRuns(table, src_va, bytes, &runs_scratch_)) return Status::kInvalidArgument;
     if (!SlabRuns(table, dst_va, bytes, &dst_runs_scratch_)) return Status::kInvalidArgument;
