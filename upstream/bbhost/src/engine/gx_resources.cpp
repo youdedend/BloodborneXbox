@@ -56,6 +56,14 @@
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #include <link.h>
+#elif defined(BBX_UWP)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 #include <algorithm>
@@ -659,6 +667,10 @@ std::deque<AheadJob>* const g_ahead_jobs = new std::deque<AheadJob>;  // under g
 
 void ahead_thread() {
     host_thread_set_name("bb-tex-ahead");
+#if defined(BBX_UWP)
+    // BBX_UWP (Playbook Rule #13): texture pre-decode helper stays BELOW_NORMAL.
+    (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     for (;;) {
         AheadJob job;
         {
@@ -1189,6 +1201,7 @@ GUEST_ABI std::int64_t scaleform_init_hook(std::uint64_t, const std::uint64_t* s
 // (BBHOST_RES_SCALEFORM): a 2D texture over [memory, +size) with its data in,
 // a new generation - unless a live GX resource holds that memory already.
 void register_scaleform_plane(std::uint64_t texture, unsigned plane, std::uint64_t memory, std::uint32_t size) {
+    if (!memory || memory == ~0ull || !size) return;  // BBX_UWP: never register null/zero-byte texture planes
     const std::uint64_t key = scaleform_key(texture, plane);
     {
         std::lock_guard<std::mutex> lk(g_mu);

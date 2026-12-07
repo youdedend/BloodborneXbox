@@ -21,6 +21,7 @@
 
 #include "pthread.h"
 #include "sched.h"
+#include "../../src/host/core/bbx_resource_caps.h"
 
 #include <atomic>
 #include <cerrno>
@@ -56,9 +57,20 @@ struct Rec {
     std::atomic<long> refs{0};
     std::atomic<bool> done{false};
     std::atomic<bool> detached{false};
+    bool counted = false;      // true when created via pthread_create_name_np
     char name[64] = {};
     std::size_t stack = 0;
 };
+
+// Configured Xbox guest CPU core mask (0 = no restriction yet).
+std::atomic<std::uint64_t> g_guest_core_mask{0};
+// Live count of shimmed pthreads created via pthread_create_name_np.
+std::atomic<std::uint32_t> g_active_guest_threads{0};
+
+int DesiredGuestPriority(const char* name) {
+    return bbx::core::IsHeavyGuestWorkerThreadName(name) ? THREAD_PRIORITY_LOWEST
+                                                         : THREAD_PRIORITY_BELOW_NORMAL;
+}
 
 // The current thread's record. Set by the trampoline for threads this shim
 // created, made lazily for everyone else.
@@ -91,6 +103,10 @@ void finish(Rec* r, void* retval) {
     if (r == nullptr) return;
     r->retval = retval;
     r->done.store(true);
+    if (r->counted) {
+        r->counted = false;
+        g_active_guest_threads.fetch_sub(1u, std::memory_order_relaxed);
+    }
     release(r);
     t_self = nullptr;
 }
@@ -251,7 +267,20 @@ int pthread_create_name_np(pthread_t* thread, const pthread_attr_t* attr, void* 
         return EAGAIN;
     }
     rec->handle = h;
+    rec->counted = true;
+    g_active_guest_threads.fetch_add(1u, std::memory_order_relaxed);
     *thread = reinterpret_cast<pthread_t>(rec);
+    // Pin EVERY newly created guest thread to `guest_core_mask` BEFORE resuming
+    // so it can NEVER execute on reserved Xbox OS / DWM / UI / watchdog cores.
+    const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+    if (gmask != 0) {
+        (void)SetThreadAffinityMask(h, static_cast<DWORD_PTR>(gmask));
+    }
+    // Playbook Rule #13 + Xbox resource partitioning: start heavy worker pools
+    // at LOWEST and all other shimmed guest pthreads at BELOW_NORMAL BEFORE
+    // resuming so thread bursts cannot starve the Xbox OS shell, compositor,
+    // UI present thread (ABOVE_NORMAL), or watchdog (TIME_CRITICAL).
+    (void)SetThreadPriority(h, DesiredGuestPriority(name));
     if (attr != nullptr && attr->detachstate == PTHREAD_CREATE_DETACHED) {
         rec->detached.store(true, std::memory_order_relaxed);
         release(rec);  // the creator is not going to join it
@@ -303,6 +332,17 @@ int pthread_setname_np(pthread_t thread, const char* name) {
     Rec* rec = reinterpret_cast<Rec*>(thread);
     if (rec == nullptr || name == nullptr) return EINVAL;
     std::snprintf(rec->name, sizeof(rec->name), "%s", name);
+    // Bloodborne's HLE calls pthread_create(nullptr) and names the thread inside
+    // its trampoline via pthread_setname_np(). Demote heavy worker pools to
+    // THREAD_PRIORITY_LOWEST as soon as their pool name is registered. Never
+    // alters host thread names (ui-main, watchdog, deadman, telemetry, etc.).
+    if (bbx::core::IsHeavyGuestWorkerThreadName(name)) {
+        if (rec->tid == GetCurrentThreadId()) {
+            (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        } else if (rec->handle != nullptr) {
+            (void)SetThreadPriority(rec->handle, THREAD_PRIORITY_LOWEST);
+        }
+    }
     return 0;
 }
 
@@ -592,14 +632,19 @@ int sched_getaffinity(pid_t pid, std::size_t cpusetsize, cpu_set_t* mask) {
     (void)pid;
     if (mask == nullptr || cpusetsize < sizeof(cpu_set_t)) return EINVAL;
     CPU_ZERO(mask);
-    // The console reports 8 cores to a title (Series X, 3.8 GHz, with SMT the
-    // guest sees 8 threads), and the count asked of the OS here is the
-    // process's allowed set: what the scheduler will actually run us on.
-    //
-    // `GetActiveProcessorCount` is not among the exports a packaged title may
-    // link against (the link audit caught it), and it is not needed: every
-    // console in this family has one processor group, and `GetSystemInfo`
-    // answers for that group.
+    // When Xbox CPU partitioning is active, report ONLY `guest_core_mask` so
+    // Bloodborne's own thread-pool sizing sees the capped guest core count
+    // (e.g. 4 cores) instead of all host cores, and spawns far fewer Havok /
+    // SpCloth / GXWorker threads.
+    const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+    if (gmask != 0) {
+        for (int i = 0; i < 64 && i < CPU_SETSIZE; ++i) {
+            if ((gmask & (static_cast<std::uint64_t>(1) << i)) != 0) {
+                CPU_SET(i, mask);
+            }
+        }
+        return 0;
+    }
     SYSTEM_INFO info{};
     GetSystemInfo(&info);
     const DWORD n = info.dwNumberOfProcessors;
@@ -616,12 +661,18 @@ int sched_getaffinity(pid_t pid, std::size_t cpusetsize, cpu_set_t* mask) {
 int sched_setaffinity(pid_t pid, std::size_t cpusetsize, const cpu_set_t* mask) {
     (void)pid;
     if (mask == nullptr || cpusetsize < sizeof(cpu_set_t)) return EINVAL;
-    DWORD_PTR bits = 0;
-    for (int i = 0; i < 64; ++i) {
-        if (CPU_ISSET(i, mask)) bits |= static_cast<DWORD_PTR>(1) << i;
+    std::uint64_t bits = 0;
+    for (int i = 0; i < 64 && i < CPU_SETSIZE; ++i) {
+        if (CPU_ISSET(i, mask)) bits |= static_cast<std::uint64_t>(1) << i;
     }
     if (bits == 0) return EINVAL;
-    return SetThreadAffinityMask(GetCurrentThread(), bits) != 0 ? 0 : EINVAL;
+    // Clamp every guest affinity request strictly inside `guest_core_mask`
+    // (falling back to `guest_core_mask` if the intersection is empty) so NO
+    // guest thread can ever escape onto reserved OS/UI/watchdog cores.
+    const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+    const DWORD_PTR clamped =
+        static_cast<DWORD_PTR>(bbx::core::ClampGuestAffinityMask(bits, gmask));
+    return SetThreadAffinityMask(GetCurrentThread(), clamped) != 0 ? 0 : EINVAL;
 }
 
 int pthread_setaffinity_np(pthread_t thread, std::size_t cpusetsize, const cpu_set_t* mask) {
@@ -784,13 +835,35 @@ int SelfTest(char* why, std::size_t len) {
     pthread_join(tt, nullptr);
     if (tw.stage != 3) return fail(why, len, "cond_timeout"), 17;
 
-    // sched_yield and the affinity pair.
+    // sched_yield and the affinity pair. Preserve the caller's (ui-main's)
+    // pinned OS/UI affinity mask across the test so SelfTest never moves
+    // ui-main into guest_core_mask.
     sched_yield();
     cpu_set_t set;
     CPU_ZERO(&set);
     if (sched_getaffinity(0, sizeof(set), &set) != 0) return fail(why, len, "getaffinity"), 18;
-    if (!CPU_ISSET(0, &set)) return fail(why, len, "affinity_bit"), 19;
-    if (sched_setaffinity(0, sizeof(set), &set) != 0) return fail(why, len, "setaffinity"), 20;
+    if (CPU_COUNT(&set) <= 0) return fail(why, len, "affinity_bit"), 19;
+    const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+    if (gmask != 0) {
+        std::uint64_t got = 0;
+        for (int i = 0; i < 64 && i < CPU_SETSIZE; ++i) {
+            if (CPU_ISSET(i, &set)) got |= static_cast<std::uint64_t>(1) << i;
+        }
+        if ((got & ~gmask) != 0 || got == 0) return fail(why, len, "affinity_partition"), 19;
+    }
+    DWORD_PTR prev_mask = 0;
+    {
+        DWORD_PTR probe = 0;
+        for (int i = 0; i < 64 && i < CPU_SETSIZE; ++i) {
+            if (CPU_ISSET(i, &set)) probe |= static_cast<DWORD_PTR>(1) << i;
+        }
+        prev_mask = SetThreadAffinityMask(GetCurrentThread(), probe);
+    }
+    const int set_rc = sched_setaffinity(0, sizeof(set), &set);
+    if (prev_mask != 0) {
+        (void)SetThreadAffinityMask(GetCurrentThread(), prev_mask);
+    }
+    if (set_rc != 0) return fail(why, len, "setaffinity"), 20;
 
     pthread_cond_destroy(&w.c);
     pthread_mutex_destroy(&w.m);
@@ -800,6 +873,18 @@ int SelfTest(char* why, std::size_t len) {
     pthread_mutex_destroy(&m);
     if (why != nullptr && len > 0) std::snprintf(why, len, "ok");
     return 0;
+}
+
+void ConfigureGuestAffinity(std::uint64_t guest_core_mask) {
+    g_guest_core_mask.store(guest_core_mask, std::memory_order_release);
+}
+
+std::uint64_t GuestCoreMask() {
+    return g_guest_core_mask.load(std::memory_order_acquire);
+}
+
+std::uint32_t ActiveGuestThreadCount() {
+    return g_active_guest_threads.load(std::memory_order_relaxed);
 }
 
 }  // namespace bbx::winpthreads

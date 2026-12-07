@@ -18,6 +18,7 @@
 //    the moment it is noticed, because DXGI forgets it after the next call.
 #include "src/host/d3d12/device.h"
 
+#include <chrono>
 #include <cstdio>
 
 #include "src/host/d3d12/bbx_caps.h"
@@ -25,6 +26,21 @@
 
 namespace bbx::d3d12 {
 namespace {
+std::atomic<bool> g_guest_retirement_quarantined{false};
+
+// The watch's clock: monotonic milliseconds, never the wall clock, so a console
+// whose time is adjusted mid-frame cannot reset a stall.
+std::uint64_t SteadyMs() {
+    using Clock = std::chrono::steady_clock;
+    static const Clock::time_point epoch = Clock::now();
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - epoch).count());
+}
+
+// DXGI's own code for "the GPU stopped responding", used as the removed reason
+// when the watch is the one that noticed the wedge (GetDeviceRemovedReason can
+// still say S_OK for as long as the driver has not finished its own recovery).
+constexpr HRESULT kDeviceHung = static_cast<HRESULT>(0x887A0006L);
 
 // The port's shader-model constants and the SDK's enumerators are the same
 // units (6.4 is 0x64, i.e. one hundred), and this is where that is proved rather
@@ -88,7 +104,16 @@ Device::~Device() { Destroy(); }
 
 Status Device::Create(const DeviceDesc& desc) {
     Destroy();
-    budget_ = Budget(desc.limit_bytes);
+    if (g_guest_retirement_quarantined.load(std::memory_order_acquire)) {
+        Log("guest memory: restart required after unconfirmed GPU retirement; refusing another device");
+        return Status::kDeviceLost;
+    }
+    budget_ = std::make_shared<Budget>(desc.limit_bytes);
+    // A new device gets a clean watch (thresholds, latch and progress history):
+    // the queue it owns has never wedged. Configure, not assignment - the watch
+    // holds a mutex and so is not assignable.
+    watch_.Configure(desc.health);
+    watch_hung_.store(false, std::memory_order_release);
 
     const Status adapter = PickAdapter(desc.enable_debug_layer);
     if (adapter != Status::kOk) { return adapter; }
@@ -137,7 +162,8 @@ Status Device::Create(const DeviceDesc& desc) {
     status = CreateDescriptorHeaps();
     if (status != Status::kOk) { return status; }
 
-    Log("device ready: %s, %s", uma_ ? "UMA" : "discrete", budget_.Describe().c_str());
+    Log("device ready: %s, %s; %s", uma_ ? "UMA" : "discrete", budget_->Describe().c_str(),
+        watch_.Describe().c_str());
     return Status::kOk;
 }
 
@@ -349,7 +375,7 @@ Status Device::CreateDescriptorHeaps() {
         static_cast<std::uint64_t>(kSamplerDescriptors) * sampler_stride_ +
         static_cast<std::uint64_t>(kRtvDescriptors) * rtv_stride_ +
         static_cast<std::uint64_t>(kDsvDescriptors) * dsv_stride_;
-    const AllocationResult result = budget_.Allocate(Owner::kHeaps, bytes);
+    const AllocationResult result = budget_->Allocate(Owner::kHeaps, bytes);
     if (!result.ok) {
         // Descriptor memory is already committed by the device; failing here would
         // leak it. Report it and let the first real allocation decide.
@@ -358,6 +384,23 @@ Status Device::CreateDescriptorHeaps() {
             result.reason.c_str());
     }
     return Status::kOk;
+}
+
+void Device::RetireGuestRegion(std::uint32_t base, std::uint32_t count, std::uint64_t fence, std::shared_ptr<void> payload) {
+    retired_regions_.Retire(fence, {base, count, budget_, std::move(payload)});
+    CollectGuestRegions();
+}
+void Device::CollectGuestRegions() {
+    if (DeviceLost() || !fence_) return;
+    const auto completed = fence_->GetCompletedValue();
+    if (completed == kFenceDeviceRemoved) return;
+    retired_regions_.Collect(completed, DeviceLost());
+}
+bool Device::GuestRegionAvailable(std::uint32_t base, std::uint32_t count) {
+    CollectGuestRegions();
+    return !DeviceLost() && !retired_regions_.Any([&](const auto& r) {
+        return DescriptorRegionsOverlap(base, count, r.base, r.count);
+    });
 }
 
 void Device::Destroy() {
@@ -378,6 +421,25 @@ void Device::Destroy() {
     // Everything the GPU was given must be finished before the device goes away,
     // or the next device is created on a driver that is still tearing down.
     (void)WaitIdle();
+    CollectGuestRegions();
+    if (!retired_regions_.empty()) {
+        // Fail-closed terminal quarantine, NOT fence completion. A removed/hung
+        // device may never signal again. Keep the resources, descriptor heap and
+        // accounting alive for process lifetime rather than return them to a pool.
+        // This deliberately has no reuse path; normal completed teardown is empty.
+        struct Quarantine {
+            FenceRetirement<RetiredRegion> regions;
+            ComPtr<ID3D12DescriptorHeap> heap, samplers, rtvs, dsvs;
+            ComPtr<ID3D12CommandQueue> queue;
+            ComPtr<ID3D12Fence> fence;
+            ComPtr<ID3D12Device> device;
+        };
+        static auto* quarantines = new std::vector<std::unique_ptr<Quarantine>>;
+        quarantines->push_back(std::unique_ptr<Quarantine>(new Quarantine{
+            std::move(retired_regions_), cbv_srv_uav_heap_, sampler_heap_, rtv_heap_, dsv_heap_, graphics_, fence_, device_}));
+        g_guest_retirement_quarantined.store(true, std::memory_order_release);
+        Log("guest memory: unconfirmed GPU retirement quarantined until process exit");
+    }
     for (auto& frame : frames_) { frame.Reset(); }
     sampler_heap_.Reset();
     rtv_heap_.Reset();
@@ -405,124 +467,358 @@ void Device::Destroy() {
     frame_ = 0;
     tearing_supported_ = false;
     device_lost_.store(false, std::memory_order_release);
+    watch_hung_.store(false, std::memory_order_release);
+    hang_cb_fired_.store(false, std::memory_order_release);
+    watch_.Reset();
+    submit_ring_.Clear();
+}
+
+void Device::SetHangCallback(HangCallback cb, void* user) {
+    std::lock_guard<std::mutex> lk(hang_cb_mutex_);
+    hang_cb_ = cb;
+    hang_cb_user_ = user;
+}
+
+void Device::FireHangCallback(const char* detail) {
+    if (hang_cb_fired_.exchange(true, std::memory_order_acq_rel)) { return; }
+    HangCallback cb = nullptr;
+    void* user = nullptr;
+    {
+        std::unique_lock<std::mutex> lk(hang_cb_mutex_, std::try_to_lock);
+        if (!lk.owns_lock()) { return; }
+        cb = hang_cb_;
+        user = hang_cb_user_;
+    }
+    if (cb != nullptr) { cb(user, detail); }
 }
 
 std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count) {
-    std::lock_guard<std::mutex> lk(signal_mutex_);
-    if (fence_ == nullptr || graphics_ == nullptr || device_lost_.load(std::memory_order_acquire)) {
+    GpuSubmitRecord meta{};
+    meta.kind = GpuSubmitKind::kUnknown;
+    meta.ops = count;
+    return ExecuteAndSignal(lists, count, meta);
+}
+
+std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count,
+                                       const GpuSubmitRecord& meta) {
+    // Check health *before* acquiring QueueMutex() so SampleHealth() / logging
+    // never stalls Swapchain::Present() behind signal_mutex_.
+    if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
-    if (lists != nullptr && count > 0) {
-        graphics_->ExecuteCommandLists(count, lists);
+    (void)SampleHealth();
+    if (Halted()) {
+        return submitted_.load(std::memory_order_acquire);
     }
-    const std::uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
-    submitted_.store(value, std::memory_order_release);
-    const HRESULT hr = graphics_->Signal(fence_.Get(), value);
+    std::uint64_t value = 0;
+    HRESULT hr = S_OK;
+    {
+        std::lock_guard<std::mutex> lk(signal_mutex_);
+        if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
+            return submitted_.load(std::memory_order_acquire);
+        }
+        value = submitted_.load(std::memory_order_relaxed) + 1;
+        const std::uint64_t t0 = SteadyMs();
+        const std::uint64_t seq = submit_ring_.Begin(meta, value, t0);
+        // Publish `submitted_` before entering ExecuteCommandLists so the watchdog
+        // thread sees an in-flight submit even if SraKmd_arden blocks inside KMD.
+        submitted_.store(value, std::memory_order_release);
+        if (lists != nullptr && count > 0) {
+            graphics_->ExecuteCommandLists(count, lists);
+        }
+        hr = graphics_->Signal(fence_.Get(), value);
+        const std::uint64_t t1 = SteadyMs();
+        const std::uint64_t elapsed = t1 >= t0 ? (t1 - t0) : 0;
+        submit_ring_.Complete(
+            seq, elapsed > 0xFFFFFFFEull ? 0xFFFFFFFEu : static_cast<std::uint32_t>(elapsed));
+    }
+    // Run NoteDeviceLost() (which queries GetDeviceRemovedReason and logs) and
+    // post-submit SampleHealth() strictly OUTSIDE QueueMutex().
     if (FAILED(hr)) { NoteDeviceLost(hr); }
+    (void)SampleHealth();
     return value;
 }
 
 std::uint64_t Device::Signal() {
-    std::lock_guard<std::mutex> lk(signal_mutex_);
-    if (fence_ == nullptr || graphics_ == nullptr || device_lost_.load(std::memory_order_acquire)) {
+    if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
-    const std::uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
-    submitted_.store(value, std::memory_order_release);
-    const HRESULT hr = graphics_->Signal(fence_.Get(), value);
-    if (FAILED(hr)) { NoteDeviceLost(hr); }
-    return value;
-}
-
-bool Device::UpdateTileMappings(ID3D12Resource* resource, UINT start_tile, UINT tile_count,
-                                ID3D12Heap* heap, UINT heap_tile_offset) {
-    std::lock_guard<std::mutex> lk(signal_mutex_);
-    if (graphics_ == nullptr || resource == nullptr || heap == nullptr || tile_count == 0 ||
-        device_lost_.load(std::memory_order_acquire)) {
-        return false;
+    (void)SampleHealth();
+    if (Halted()) {
+        return submitted_.load(std::memory_order_acquire);
     }
-    D3D12_TILED_RESOURCE_COORDINATE coord{};
-    coord.X = start_tile;
-    coord.Y = 0;
-    coord.Z = 0;
-    coord.Subresource = 0;
-    D3D12_TILE_REGION_SIZE region{};
-    region.NumTiles = tile_count;
-    region.UseBox = TRUE;
-    region.Width = tile_count;
-    region.Height = 1;
-    region.Depth = 1;
-    const D3D12_TILE_RANGE_FLAGS range_flag = D3D12_TILE_RANGE_FLAG_NONE;
-    graphics_->UpdateTileMappings(resource, 1, &coord, &region, heap, 1, &range_flag,
-                                  &heap_tile_offset, &tile_count, D3D12_TILE_MAPPING_FLAG_NONE);
-    return true;
+    std::uint64_t value = 0;
+    HRESULT hr = S_OK;
+    {
+        std::lock_guard<std::mutex> lk(signal_mutex_);
+        if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
+            return submitted_.load(std::memory_order_acquire);
+        }
+        GpuSubmitRecord meta{};
+        meta.kind = GpuSubmitKind::kSignal;
+        value = submitted_.load(std::memory_order_relaxed) + 1;
+        const std::uint64_t t0 = SteadyMs();
+        const std::uint64_t seq = submit_ring_.Begin(meta, value, t0);
+        submitted_.store(value, std::memory_order_release);
+        hr = graphics_->Signal(fence_.Get(), value);
+        const std::uint64_t t1 = SteadyMs();
+        const std::uint64_t elapsed = t1 >= t0 ? (t1 - t0) : 0;
+        submit_ring_.Complete(
+            seq, elapsed > 0xFFFFFFFEull ? 0xFFFFFFFEu : static_cast<std::uint32_t>(elapsed));
+    }
+    if (FAILED(hr)) { NoteDeviceLost(hr); }
+    (void)SampleHealth();
+    return value;
 }
 
 bool Device::WaitFor(std::uint64_t value, std::uint32_t timeout_ms) {
     if (fence_ == nullptr) { return true; }
-    if (device_lost_.load(std::memory_order_acquire)) { return false; }
-    if (fence_->GetCompletedValue() >= value) { return true; }
+    if (Halted()) { return false; }
+    const auto completed = fence_->GetCompletedValue();
+    if (completed == kFenceDeviceRemoved) {
+        NoteDeviceLost(DXGI_ERROR_DEVICE_REMOVED);
+        return false;
+    }
+    if (FenceReached(completed, value)) { return true; }
     if (timeout_ms == 0) { return false; }
 
-    // Acquire a dedicated auto-reset event from the pool so concurrent waiters
-    // (guest thread and UI thread) never collide on a single event handle.
-    HANDLE ev = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(wait_events_mutex_);
-        if (!wait_events_.empty()) {
-            ev = wait_events_.back();
-            wait_events_.pop_back();
-        }
-    }
-    if (ev == nullptr) {
-        ev = CreateEventExW(nullptr, nullptr, 0, 0x1F0003);
-        if (ev == nullptr) { return false; }
-    }
+    // The wait is cut into slices so a latched hang ends it at once instead of at
+    // the end of the budget: the point of the bound is that a wedged queue costs
+    // one slice of discovery, not 1.5 s per waiting thread. The sentinel checks
+    // are ce1b1f1's: a fence value that reads back as DXGI_DEVICE_REMOVED is not
+    // "retired", and `FenceReached` is the only comparison allowed to say so.
+    constexpr std::uint32_t kSliceMs = 50;
+    std::uint32_t remaining = timeout_ms;
+    DWORD last_wait = 0;
+    while (true) {
+        const std::uint32_t slice = remaining < kSliceMs ? remaining : kSliceMs;
 
-    // SetEventOnCompletion + a bounded wait: an unbounded wait on a hung GPU is how
-    // a console app stops responding to the shell.
-    if (FAILED(fence_->SetEventOnCompletion(value, ev))) {
-        CloseHandle(ev);
-        NoteDeviceLost(E_FAIL);
-        return false;
-    }
-    const DWORD waited = WaitForSingleObjectEx(ev, timeout_ms, FALSE);
-    if (waited != WAIT_OBJECT_0) {
+        // Acquire a dedicated auto-reset event from the pool so concurrent waiters
+        // (guest thread and UI thread) never collide on a single event handle.
+        HANDLE ev = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(wait_events_mutex_);
+            if (!wait_events_.empty()) {
+                ev = wait_events_.back();
+                wait_events_.pop_back();
+            }
+        }
+        if (ev == nullptr) {
+            ev = CreateEventExW(nullptr, nullptr, 0, 0x1F0003);
+            if (ev == nullptr) {
+                Log("cannot create fence wait event (win32 %lu)", static_cast<unsigned long>(GetLastError()));
+                NoteDeviceLost(E_OUTOFMEMORY);
+                return false;
+            }
+        }
+
+        // SetEventOnCompletion + a bounded wait: an unbounded wait on a hung GPU is
+        // how a console app stops responding to the shell.
+        if (FAILED(fence_->SetEventOnCompletion(value, ev))) {
+            CloseHandle(ev);
+            NoteDeviceLost(E_FAIL);
+            return false;
+        }
+        last_wait = WaitForSingleObjectEx(ev, slice, FALSE);
+        if (last_wait == WAIT_OBJECT_0) {
+            const auto after_wait = fence_->GetCompletedValue();
+            if (!FenceReached(after_wait, value)) {
+                CloseHandle(ev);
+                Log("fence %llu event signaled without retirement (completed %llu)",
+                    static_cast<unsigned long long>(value),
+                    static_cast<unsigned long long>(after_wait));
+                NoteDeviceLost(after_wait == kFenceDeviceRemoved ? DXGI_ERROR_DEVICE_REMOVED : E_FAIL);
+                return false;
+            }
+            std::lock_guard<std::mutex> lk(wait_events_mutex_);
+            if (wait_events_.size() < 8) {
+                wait_events_.push_back(ev);
+            } else {
+                CloseHandle(ev);
+            }
+            return true;
+        }
         // Do not recycle an event that still has a pending completion callback.
         CloseHandle(ev);
-        Log("fence %llu did not complete within %u ms (wait %lu)",
-            static_cast<unsigned long long>(value), timeout_ms, static_cast<unsigned long>(waited));
-        if (const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : S_OK; FAILED(reason)) {
-            NoteDeviceLost(reason);
-        } else if (timeout_ms >= 4000u) {
-            // Treat a >=4s GPU fence timeout as a hung GPU immediately so no
-            // thread keeps piling work onto a wedged SraKmd_arden queue.
-            NoteDeviceLost(static_cast<HRESULT>(0x887A0006L));  // DXGI_ERROR_DEVICE_HUNG
+        // The fence may have passed between the timeout and this read.
+        const auto after = fence_->GetCompletedValue();
+        if (after == kFenceDeviceRemoved) {
+            NoteDeviceLost(DXGI_ERROR_DEVICE_REMOVED);
+            return false;
         }
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> lk(wait_events_mutex_);
-        if (wait_events_.size() < 8) {
-            wait_events_.push_back(ev);
-        } else {
-            CloseHandle(ev);
+        if (FenceReached(after, value)) { return true; }
+        // Sample the watch between slices: this reports the stall and latches a
+        // hang, which makes the next iteration return immediately.
+        (void)SampleHealth();
+        if (Halted()) {
+            Log("fence %llu did not complete within %u ms (wait %lu): %s",
+                static_cast<unsigned long long>(value), timeout_ms,
+                static_cast<unsigned long>(last_wait), watch_.Describe().c_str());
+            return false;
         }
+        if (remaining <= slice) { break; }
+        remaining -= slice;
     }
-    return true;
+
+    Log("fence %llu did not complete within %u ms (wait %lu); %s",
+        static_cast<unsigned long long>(value), timeout_ms, static_cast<unsigned long>(last_wait),
+        watch_.Describe().c_str());
+    if (const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : S_OK; FAILED(reason)) {
+        NoteDeviceLost(reason);
+    }
+    return false;
 }
 
-bool Device::WaitIdle() { return WaitFor(submitted_.load(std::memory_order_acquire), 4000); }
+GpuHealthSample Device::SampleHealth() {
+    if (fence_ == nullptr) {
+        GpuHealthSample idle{};
+        idle.health = GpuHealth::kIdle;
+        idle.gate.present = true;
+        idle.gate.why = "no device";
+        return idle;
+    }
+    const std::uint64_t raw_completed = fence_->GetCompletedValue();
+    if (raw_completed == kFenceDeviceRemoved) {
+        watch_hung_.store(true, std::memory_order_release);
+        NoteDeviceLost(DXGI_ERROR_DEVICE_REMOVED);
+        GpuHealthSample lost = watch_.Last();
+        lost.health = GpuHealth::kHung;
+        lost.latched = true;
+        lost.gate.present = false;
+        lost.gate.do_not_wait = true;
+        lost.gate.why = "device removed fence";
+        return lost;
+    }
+    const std::uint64_t completed = FenceForReclamation(raw_completed);
+    const GpuHealthSample sample =
+        watch_.Sample(SteadyMs(), submitted_.load(std::memory_order_acquire), completed);
+    if (sample.health == GpuHealth::kHung && !watch_hung_.exchange(true, std::memory_order_acq_rel)) {
+        // Latch device_lost_ atomically *before* any logging or D3D12 call so
+        // every thread stops submitting immediately.
+        device_lost_.store(true, std::memory_order_release);
+        removed_reason_ = kDeviceHung;
+        char detail[3200];
+        char desc[256];
+        (void)watch_.FormatDescribeTo(desc, sizeof(desc), /*non_blocking=*/true);
+        const int head = std::snprintf(detail, sizeof(detail), "gpu hung: %s\n", desc);
+        const std::size_t off = (head > 0 && static_cast<std::size_t>(head) < sizeof(detail))
+                                    ? static_cast<std::size_t>(head)
+                                    : 0;
+        if (off + 1 < sizeof(detail)) {
+            (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, completed,
+                                        /*non_blocking=*/true);
+        }
+        // Fire the immediate hang callback first (when the guest is running,
+        // this flushes LocalState/USB once and calls TerminateProcess(1)
+        // without touching a wedged driver or waiting on guest threads).
+        FireHangCallback(detail);
+        // If the callback returned (e.g. launcher-only before guest launch),
+        // mirror the full hang description and 8-entry submit ring into errors.log.
+        bbx::platform::LogMirroredBlock(detail);
+    }
+    return sample;
+}
+
+GpuHealthSample Device::SampleHealthNonBlocking() {
+    if (fence_ == nullptr) {
+        GpuHealthSample idle{};
+        idle.health = GpuHealth::kIdle;
+        idle.gate.present = true;
+        idle.gate.why = "no device";
+        return idle;
+    }
+    const std::uint64_t submitted = submitted_.load(std::memory_order_acquire);
+    const std::uint64_t raw_completed = fence_->GetCompletedValue();
+    if (raw_completed == kFenceDeviceRemoved) {
+        device_lost_.store(true, std::memory_order_release);
+        removed_reason_ = DXGI_ERROR_DEVICE_REMOVED;
+        if (!watch_hung_.exchange(true, std::memory_order_acq_rel)) {
+            char detail[3200];
+            char desc[256];
+            (void)watch_.FormatDescribeTo(desc, sizeof(desc), /*non_blocking=*/true);
+            const int head = std::snprintf(
+                detail, sizeof(detail),
+                "gpu device removed (fence=~0, submitted=%llu): %s\n",
+                static_cast<unsigned long long>(submitted), desc);
+            const std::size_t off = (head > 0 && static_cast<std::size_t>(head) < sizeof(detail))
+                                        ? static_cast<std::size_t>(head)
+                                        : 0;
+            if (off + 1 < sizeof(detail)) {
+                (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, 0,
+                                            /*non_blocking=*/true);
+            }
+            FireHangCallback(detail);
+        }
+        GpuHealthSample lost{};
+        lost.health = GpuHealth::kHung;
+        lost.submitted = submitted;
+        lost.latched = true;
+        lost.gate.present = false;
+        lost.gate.do_not_wait = true;
+        lost.gate.why = "device removed fence";
+        return lost;
+    }
+    const std::uint64_t completed = FenceForReclamation(raw_completed);
+    const GpuHealthSample sample = watch_.SampleNonBlocking(SteadyMs(), submitted, completed);
+    if (sample.health == GpuHealth::kHung && !watch_hung_.exchange(true, std::memory_order_acq_rel)) {
+        device_lost_.store(true, std::memory_order_release);
+        removed_reason_ = kDeviceHung;
+        char detail[3200];
+        char desc[256];
+        (void)watch_.FormatDescribeTo(desc, sizeof(desc), /*non_blocking=*/true);
+        const int head = std::snprintf(detail, sizeof(detail), "gpu hung: %s\n", desc);
+        const std::size_t off = (head > 0 && static_cast<std::size_t>(head) < sizeof(detail))
+                                    ? static_cast<std::size_t>(head)
+                                    : 0;
+        if (off + 1 < sizeof(detail)) {
+            (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, completed,
+                                        /*non_blocking=*/true);
+        }
+        FireHangCallback(detail);
+    }
+    return sample;
+}
+
+PresentGate Device::PresentDecision(bool* skipped) {
+    const GpuHealthSample sample = SampleHealth();
+    if (skipped != nullptr) { *skipped = !sample.gate.present; }
+    return sample.gate;
+}
+
+bool Device::WaitIdle() {
+    // A latched hang has nothing to wait for: the fence will never pass, and a
+    // teardown path that blocks here is a console that will not return to the
+    // shell. Report it and let the caller release resources anyway.
+    if (Halted()) { return false; }
+    return WaitFor(submitted_.load(std::memory_order_acquire), kFenceTimeoutMs);
+}
 
 void Device::NoteDeviceLost(HRESULT hr) {
     if (device_lost_.exchange(true, std::memory_order_acq_rel)) { return; }
     removed_reason_ = hr;
+    const std::uint64_t completed = CompletedValue();
+    char detail[3200];
+    const int head = std::snprintf(
+        detail, sizeof(detail),
+        "device lost: 0x%08lX (%s)\n",
+        static_cast<unsigned long>(hr), watch_.Describe().c_str());
+    const std::size_t off = (head > 0 && static_cast<std::size_t>(head) < sizeof(detail))
+                                ? static_cast<std::size_t>(head)
+                                : 0;
+    if (off + 1 < sizeof(detail)) {
+        (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, completed,
+                                    /*non_blocking=*/true);
+    }
+    FireHangCallback(detail);
     HRESULT reason = S_OK;
     if (device_) { reason = device_->GetDeviceRemovedReason(); }
-    Log("device lost: 0x%08lX (removed reason 0x%08lX); the title must be restarted",
+    bbx::platform::LogMirroredMessage(
+        bbx::platform::Level::kError,
+        "device lost: 0x%08lX (removed reason 0x%08lX); the title must be restarted",
         static_cast<unsigned long>(hr), static_cast<unsigned long>(reason));
+    bbx::platform::LogMirroredBlock(detail);
 }
 
-std::string Device::DescribeMemory() const { return budget_.Describe(); }
+std::string Device::DescribeMemory() const { return budget_->Describe(); }
 
 }  // namespace bbx::d3d12

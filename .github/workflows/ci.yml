@@ -36,6 +36,12 @@ jobs:
           path: ~/.cache/ccache
           key: ccache-host-${{ runner.os }}-${{ github.sha }}
 
+      - name: compact memory ASan and UBSan regressions
+        run: ./tools/test_compact_memory.sh --sanitize
+
+      - name: shader bake blocked-I/O and lock-free telemetry ASan and UBSan
+        run: ./tools/test_shader_bake.sh --sanitize
+
       # The prebaked cache is worth an hour of a machine's time only if the blobs
       # in it are signed, and signing is a property of one build of the compiler:
       # libdxil.so must sit beside libdxcompiler.so, or DXC returns DXBC
@@ -55,15 +61,27 @@ jobs:
         # are there before the bake is asked to use them.
         run: python3 tools/ci_fetch_dxc110.py --dir "${{ runner.tool_cache }}/dxc110"
       - name: prebake self-test on a signed compiler
+        env:
+          BBX_SELFTEST_EXPORT_DIR: build/shader-fixtures
         run: |
           set -euo pipefail
           ./tools/build_bake_cache.sh
           dxc="${{ runner.tool_cache }}/dxc110/lib/libdxcompiler.so"
           dxil="${{ runner.tool_cache }}/dxc110/lib/libdxil.so"
           ./build/bbx_bake_cache --check-compiler --dxc "$dxc" --dxil "$dxil"
-          ./build/bbx_bake_cache --self-test --dxc "$dxc" --dxil "$dxil"
+          # Includes a 49-KiB, 96-branch cloth-like .vpo through the real emitter.
+          # A compiler regression must fail the gate rather than run indefinitely.
+          timeout 120s ./build/bbx_bake_cache --self-test --dxc "$dxc" --dxil "$dxil"
+      - name: synthetic cloth HLSL for packaged-DXC regression
+        uses: actions/upload-artifact@v4
+        with:
+          name: shader-stall-fixture
+          path: build/shader-fixtures/vs_cloth_cfg.hlsl
+          if-no-files-found: error
+
 
   console:
+    needs: host
     name: UWP build + import audit
     runs-on: windows-2025
     # The rolling release step creates a tag and a prerelease; nothing else in
@@ -108,6 +126,50 @@ jobs:
         env:
           GITHUB_ACTIONS: "true"
         run: ./xbox/scripts/build-deps.ps1
+      - name: emitted synthetic cloth vertex shader
+        uses: actions/download-artifact@v4
+        with:
+          name: shader-stall-fixture
+          path: build/shader-fixtures
+      - name: packaged DXC 1.9 complex vertex regression (signed, bounded)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dxc = (Resolve-Path build-deps/prefix/dxc/dxc.exe).Path
+          $source = (Resolve-Path build/shader-fixtures/vs_cloth_cfg.hlsl).Path
+          $output = Join-Path (Split-Path $source) 'vs_cloth_cfg.dxil'
+          $stdout = Join-Path (Split-Path $source) 'dxc-stdout.log'
+          $stderr = Join-Path (Split-Path $source) 'dxc-stderr.log'
+          # A separate CLI process CAN be killed safely. In-process UWP workers cannot.
+          $args = "-T vs_6_4 -E main -HV 2021 -Od -WX -Fo `"$output`" `"$source`""
+          $process = Start-Process -FilePath $dxc -ArgumentList $args -PassThru -NoNewWindow `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          if (-not $process.WaitForExit(120000)) {
+              $process.Kill(); $process.WaitForExit()
+              throw 'Packaged DXC timed out on emitted cloth CFG after 120s'
+          }
+          Get-Content $stdout, $stderr
+          if ($process.ExitCode -ne 0) { throw "Packaged DXC failed: $($process.ExitCode)" }
+          $blob = [IO.File]::ReadAllBytes($output)
+          if ($blob.Length -lt 32 -or [Text.Encoding]::ASCII.GetString($blob, 0, 4) -ne 'DXBC') {
+              throw 'Not a DXBC container'
+          }
+          $digest = [Convert]::ToHexString($blob[4..19]).ToLowerInvariant()
+          if ($digest -eq ('0' * 32)) { throw 'Unsigned packaged-DXC output' }
+          $sfi = $false
+          $count = [BitConverter]::ToUInt32($blob, 28)
+          for ($i = 0; $i -lt $count; ++$i) {
+              $offset = [BitConverter]::ToUInt32($blob, 32 + 4 * $i)
+              if ([Text.Encoding]::ASCII.GetString($blob, $offset, 4) -eq 'SFI0') {
+                  if ([BitConverter]::ToUInt32($blob, $offset + 4) -lt 8 -or
+                      [BitConverter]::ToUInt64($blob, $offset + 8) -ne 0) {
+                      throw 'Unexpected feature flags in synthetic cloth VS'
+                  }
+                  $sfi = $true
+              }
+          }
+          if (-not $sfi) { throw 'Missing SFI0 in packaged-DXC output' }
+          Write-Output "::notice title=packaged DXC cloth::vs_6_4 -Od -WX, $($blob.Length) bytes signed, digest $digest, SFI0=0"
       - name: ensure clang-cl (LLVM component)
         shell: pwsh
         run: |
@@ -238,11 +300,20 @@ jobs:
           exit 0
       - name: package + check imports
         shell: pwsh
+        # The package's version is the run number, so every build is an *upgrade*
+        # of the previous one: Add-AppxPackage replaces the app in place and keeps
+        # LocalState - the baked shader cache and the saves - instead of refusing
+        # the package as already installed. The signing key is repository-wide and
+        # committed (xbox/dev-signing.pfx, password "devmode"), so the certificate
+        # the console was told to trust does not change per run; XBOX_CERT_PFX_BASE64
+        # + XBOX_CERT_PFX_PASSWORD override it if a fork wants its own identity.
         env:
           GITHUB_ACTIONS: "true"
+          XBOX_CERT_PFX_BASE64: ${{ secrets.XBOX_CERT_PFX_BASE64 }}
+          XBOX_CERT_PFX_PASSWORD: ${{ secrets.XBOX_CERT_PFX_PASSWORD }}
         run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
-          & ./xbox/scripts/package.ps1 2>&1 | Tee-Object -FilePath build/package-step.log
+          & ./xbox/scripts/package.ps1 -Version "0.1.${{ github.run_number }}.0" 2>&1 | Tee-Object -FilePath build/package-step.log
           if ($LASTEXITCODE -ne 0) {
             # A parse error in the script itself never reaches its own annotation.
             $tail = (Get-Content build/package-step.log -Tail 150 -ErrorAction SilentlyContinue) -join "`n"
@@ -250,6 +321,57 @@ jobs:
             Write-Output "::error title=package step failed::$enc"
             exit 1
           }
+      - name: pre-flight audit of the packaged manifest
+        shell: pwsh
+        # scripts/xbox_preflight_audit.py is the playbook's guardrail, and the
+        # manifest half of it is checked here against the copy that was actually
+        # packed (build/package/AppxManifest.xml), not the source: an element order
+        # that makeappx tolerates and the console does not is caught at packaging
+        # time instead of at install time. The source scan and the scorecard run in
+        # the host job through tools/local_precheck.sh.
+        run: |
+          $py = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $py) { $py = Get-Command py -ErrorAction SilentlyContinue }
+          if (-not $py) {
+            Write-Output "::warning title=pre-flight audit::no python on this runner; the audit ran in the host job"
+            exit 0
+          }
+          & $py.Source scripts/xbox_preflight_audit.py --root . --manifest build/package/AppxManifest.xml --scorecard
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: package is an in-place upgrade of the last one
+        shell: pwsh
+        # The upgrade path is a promise CI has to keep, not a comment: the packed
+        # manifest must carry this run's version (higher than the installed one),
+        # the .cer beside the package must be the certificate that signed it, and
+        # the artifact name must say which version it is. A package signed by a
+        # per-run certificate, or stamped with a frozen version, installs only
+        # after an uninstall - and the uninstall takes LocalState with it.
+        run: |
+          $expected = "0.1.${{ github.run_number }}.0"
+          $packed = "build/package/AppxManifest.xml"
+          if (-not (Test-Path $packed)) { Write-Output "::error title=package version::no $packed"; exit 1 }
+          $text = Get-Content -Raw -Path $packed
+          $version = [regex]::Match($text, 'Identity[^>]*Version="([^"]+)"').Groups[1].Value
+          if ($version -ne $expected) {
+            Write-Output "::error title=package version::packed manifest says '$version', expected '$expected'"
+            exit 1
+          }
+          $appx = Get-ChildItem build/appx -Filter "bbxbox_$($expected)_x64.appx" | Select-Object -First 1
+          if (-not $appx) {
+            Write-Output ("::error title=package version::no bbxbox_$($expected)_x64.appx in build/appx: " + ((Get-ChildItem build/appx | ForEach-Object Name) -join ", "))
+            exit 1
+          }
+          $cer = "build/appx/bbxbox.cer"
+          if (-not (Test-Path $cer)) { Write-Output "::error title=package cert::bbxbox.cer was not exported"; exit 1 }
+          # sha1 of the certificate the package was signed with, so two runs can
+          # be compared in the log without downloading either artifact.
+          $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($cer)
+          $signature = Get-AuthenticodeSignature $appx.FullName
+          if ($signature.SignerCertificate -and $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+            Write-Output "::error title=package cert::bbxbox.cer is not the certificate that signed the package"
+            exit 1
+          }
+          Write-Output ("::notice title=package identity::version $expected, appx $($appx.Name) $([math]::Round($appx.Length/1MB,1)) MiB, signing cert CN=$($cert.Subject) thumbprint $($cert.Thumbprint)")
       - name: compiler cache -- save
         if: always()
         uses: actions/cache/save@v4
@@ -270,6 +392,7 @@ jobs:
           name: bbxbox-appx
           path: |
             build/appx/*.appx
+            build/appx/*.msix
             build/appx/*.cer
             build/appx/Dependencies/*.appx
           if-no-files-found: error
@@ -293,24 +416,66 @@ jobs:
           $sha = "${{ github.sha }}".Substring(0, 7)
           $tag = "Xbox-Pre-release-$(Get-Date -Format yyyyMMdd)-$sha"
           $zip = "build/bbxbox-XboxSeriesXS-UWP.zip"
+          $zipStage = "build/release-zip"
           if (Test-Path $zip) { Remove-Item $zip -Force }
-          Compress-Archive -Path build/appx/* -DestinationPath $zip -CompressionLevel Optimal
+          if (Test-Path $zipStage) { Remove-Item $zipStage -Recurse -Force }
+          New-Item -ItemType Directory -Path $zipStage -Force | Out-Null
+
+          # Minimal release ZIP (xbox-uwp-playbook rule 20): ONLY the signed
+          # installer (.appx or .msix), required Dependencies/*.appx, and the
+          # matching .cer certificate. Never include .pdb/.map/logs/reports or
+          # duplicate installer copies (symbols live in the bbxbox-symbols artifact).
+          $installer = Get-ChildItem -Path "build/appx" -Filter "*.appx" -File | Select-Object -First 1
+          if (-not $installer) {
+            $installer = Get-ChildItem -Path "build/appx" -Filter "*.msix" -File | Select-Object -First 1
+          }
+          if (-not $installer) { throw "no signed .appx/.msix installer found in build/appx" }
+          Copy-Item $installer.FullName $zipStage -Force
+
+          $cer = Get-ChildItem -Path "build/appx" -Filter "*.cer" -File
+          foreach ($c in $cer) { Copy-Item $c.FullName $zipStage -Force }
+
+          $depsSrc = "build/appx/Dependencies"
+          if (Test-Path $depsSrc) {
+            $depFiles = Get-ChildItem -Path $depsSrc -Filter "*.appx" -File
+            if ($depFiles.Count -gt 0) {
+              $depsDst = Join-Path $zipStage "Dependencies"
+              New-Item -ItemType Directory -Path $depsDst -Force | Out-Null
+              foreach ($d in $depFiles) { Copy-Item $d.FullName $depsDst -Force }
+            }
+          }
+
+          $unexpected = Get-ChildItem -Path $zipStage -Recurse -File |
+            Where-Object { $_.Extension -notin @('.appx', '.msix', '.cer') }
+          if ($unexpected) {
+            throw ("release zip contains non-minimal files: " + (($unexpected.Name) -join ', '))
+          }
+          Write-Output "release zip contents:"
+          Get-ChildItem -Path $zipStage -Recurse -File |
+            ForEach-Object { Write-Output ("  {0} ({1:N0} B)" -f $_.FullName.Substring((Resolve-Path $zipStage).Path.Length + 1), $_.Length) }
+
+          $installerName = $installer.Name
+          Compress-Archive -Path (Join-Path $zipStage '*') -DestinationPath $zip -CompressionLevel Optimal
           $body = @"
           Unsigned-trust UWP build of bbxbox for Xbox Series X|S, made from ${{ github.sha }} (${{ github.ref_name }}).
 
           **Install the Microsoft.VCLibs.140.00.UWPDesktop framework package first**
-          (it is in `Dependencies/` inside the zip, and the app will not launch without
-          it). Then install `bbxbox.appx` after trusting `bbxbox.cer` in the console's
+          (it is in Dependencies/ inside the zip, and the app will not launch without
+          it). Then install $installerName after trusting bbxbox.cer in the console's
           Device Portal, as the README's sideloading section describes.
 
-          This is a prerelease: it packages the port, and it does not claim the game
-          boots. The build's own gates are in the run that produced it.
+          This archive is intentionally minimal (signed installer, required Dependencies/,
+          and bbxbox.cer only). .pdb/.map debug symbols are published separately in
+          the workflow's bbxbox-symbols artifact.
           "@
           $same = gh release list --limit 100 --json tagName |
             ConvertFrom-Json |
             Where-Object { $_.tagName -eq $tag }
-          foreach ($s in $same) {
-            gh release delete $s.tagName --yes --cleanup-tag
+          if ($same) {
+            foreach ($s in $same) {
+              gh release delete $s.tagName --yes --cleanup-tag
+            }
+            Start-Sleep -Seconds 10
           }
           gh release create $tag $zip --target "${{ github.sha }}" --prerelease --title $tag --notes $body
           # Rolling: the previous builds go, so the tag list is one link and not a

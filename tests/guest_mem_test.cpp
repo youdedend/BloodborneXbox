@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -135,7 +136,7 @@ TEST(GuestMem_PlanFiBvGiB) {
     const GuestPlan plan = PlanGuestMemory();
     CHECK(plan.ok());
     CHECK_MSG(plan.refused.empty(), plan.refused);
-    CHECK_EQ(plan.slabs_resident, 21u);
+    CHECK_EQ(plan.slabs_resident, 161u);
     CHECK_EQ(plan.windows.size(), 3u);  // RAM below 4 GiB, RAM above, the alias
     CHECK_EQ(plan.table.MappedBytes(), 5ull * (1ull << 30) + 4ull * (1ull << 30));
 
@@ -144,9 +145,9 @@ TEST(GuestMem_PlanFiBvGiB) {
     // the page at 4 GiB is the second region's first; 5 GiB - 64 KiB is the last
     // page of the 20th slab.
     CHECK(ShaderWalk(bytes, 0) == (GuestSlot{1, 0}));
-    CHECK(ShaderWalk(bytes, 256ull << 20) == (GuestSlot{2, 0}));
-    CHECK(ShaderWalk(bytes, kL1RegionBytes) == (GuestSlot{17, 0}));  // page 65536: 1 + 65536/4096
-    CHECK(ShaderWalk(bytes, (5ull << 30) - kPageBytes) == (GuestSlot{20, kGuestSlabBytes - kPageBytes}));
+    CHECK(ShaderWalk(bytes, kGuestSlabBytes) == (GuestSlot{2, 0}));
+    CHECK(ShaderWalk(bytes, kL1RegionBytes) == (GuestSlot{129, 0}));  // page 65536: 1 + 65536/4096
+    CHECK(ShaderWalk(bytes, (5ull << 30) - kPageBytes) == (GuestSlot{160, kGuestSlabBytes - kPageBytes}));
     // The alias reads the very same slots as RAM below 4 GiB.
     for (std::uint64_t at = 0; at < 4ull << 30; at += (64ull << 20)) {
         CHECK(ShaderWalk(bytes, kGuestGpuAliasBase + at) == ShaderWalk(bytes, at));
@@ -177,10 +178,10 @@ TEST(GuestMem_PlanConsoleDmemAndAliasShareSlabs) {
     // alias at 0xff00000000..0x1000000000 mirrors the first 4 GiB (slabs 1..16).
     CHECK(ShaderWalk(bytes, 0x100000000ull) == (GuestSlot{1, 0}));
     CHECK(ShaderWalk(bytes, 0x142c00000ull) == ShaderWalk(bytes, kGuestGpuAliasBase + 0x42c00000ull));
-    CHECK(ShaderWalk(bytes, 0x200000000ull) == (GuestSlot{17, 0}));
-    CHECK(ShaderWalk(bytes, 0x23fff0000ull) == (GuestSlot{20, kGuestSlabBytes - kPageBytes}));
+    CHECK(ShaderWalk(bytes, 0x200000000ull) == (GuestSlot{129, 0}));
+    CHECK(ShaderWalk(bytes, 0x23fff0000ull) == (GuestSlot{160, kGuestSlabBytes - kPageBytes}));
     // Low window [0, 2.75 GiB) maps to slabs 21..31.
-    CHECK(ShaderWalk(bytes, 0x0ull) == (GuestSlot{21, 0}));
+    CHECK(ShaderWalk(bytes, 0x0ull) == (GuestSlot{161, 0}));
 }
 
 // host_gpu_mem_write's input: the range cut where it moves to another slab, with
@@ -333,7 +334,7 @@ TEST(GuestRoot_GivesEachGraphicsStageItsOwnTables) {
 // two bindings can never share one and the regions never overlap.
 TEST(GuestRoot_HeapLayoutDoesNotOverlap) {
     using H = GuestHeapLayout;
-    CHECK_EQ(H::kSpace3Count, 1u + kGuestSlabCount);
+    CHECK_EQ(H::kSpace3Count, (1u + kGuestSlabCount) * GuestTableVersions::kCount);
     CHECK_EQ(H::kSrvOffset, H::kCbvOffset + kGuestCbvCount);
     CHECK_EQ(H::kUavOffset, H::kSrvOffset + kGuestSrvCount);
     CHECK_EQ(H::kSpace1Count, H::kUavOffset + kGuestUavCount);
@@ -460,4 +461,212 @@ TEST(GuestMem_ARangeThatRunsPastTheSlabIsRefused) {
     std::uint64_t offset = 0;
     CHECK(table.ContiguousSlab(kWindowBase, 16, &slab, &offset));  // fits
     CHECK(!table.ContiguousSlab(kWindowBase, kPageBytes + 16, &slab, &offset));
+}
+
+TEST(GuestMem_MapRefusesWrappedSlabOffsetsWithoutChangingTable) {
+    GuestPageTable table;
+    const auto before = table.Bytes();
+    CHECK(!table.MapRange(0, 2 * kPageBytes, 1, 0xffffffffffff0000ull));
+    CHECK(!table.MapRange(0, kPageBytes, 1, kGuestSlabBytes));
+    CHECK(!table.MapLinear(0, 2 * kPageBytes, ~0ull));
+    CHECK(!table.MapLinear(0, kPageBytes, kGuestAddressableBytes / kPageBytes));
+    CHECK(table.Bytes() == before);
+    CHECK_EQ(table.MappedBytes(), 0ull);
+}
+
+TEST(GuestMem_OutOfCoverageAddressesNeverAliasLastRegion) {
+    GuestPageTable table;
+    const std::uint64_t last_region = kGuestTableVaBytes - kL1RegionBytes;
+    CHECK(table.MapRange(last_region, kPageBytes, 1, 0));
+    CHECK(table.SlotAt(kGuestTableVaBytes).guard());
+    CHECK(table.SlotAt(kGuestTableVaBytes + last_region).guard());
+    const auto before = table.Bytes();
+    CHECK(!table.MapRange(kGuestTableVaBytes, kPageBytes, 2, 0));
+    CHECK(!table.MapLinear(kGuestTableVaBytes, kPageBytes, 0));
+    CHECK(!table.MapAlias(kGuestTableVaBytes, last_region, kPageBytes));
+    CHECK(!table.MapAlias(0, kGuestTableVaBytes, kPageBytes));
+    CHECK(table.Bytes() == before);
+}
+
+TEST(GuestMem_WrappedVirtualRangesAreRejectedAtomically) {
+    GuestPageTable table;
+    const auto before = table.Bytes();
+    CHECK(!table.MapRange(0xffffffffffff0000ull, 2 * kPageBytes, 1, 0));
+    CHECK(!table.MapLinear(0xffffffffffff0000ull, 2 * kPageBytes, 0));
+    CHECK(!table.MapAlias(0, 0xffffffffffff0000ull, 2 * kPageBytes));
+    CHECK(!table.MapAlias(0xffffffffffff0000ull, 0, 2 * kPageBytes));
+    CHECK(table.Bytes() == before);
+    std::vector<GuestRun> runs{{1, 0, 4}};
+    CHECK(!SlabRuns(table, 0xfffffffffffffffcul, 8, &runs));
+    CHECK(runs.empty());
+    CHECK(!SlabRuns(table, 0, 4, nullptr));
+}
+
+TEST(GuestMem_LastCoveredPageStillMapsAndMirrors) {
+    GuestPageTable table;
+    const std::uint64_t last_page = kGuestTableVaBytes - kPageBytes;
+    CHECK(table.MapRange(last_page, kPageBytes, kGuestSlabCount - 1, kGuestSlabBytes - kPageBytes));
+    CHECK(table.MapAlias(0, last_page, kPageBytes));
+    CHECK(table.SlotAt(0) == table.SlotAt(last_page));
+    CHECK(ShaderWalk(table.Bytes(), last_page) == table.SlotAt(last_page));
+    std::vector<GuestRun> runs;
+    CHECK(SlabRuns(table, last_page, kPageBytes, &runs));
+    CHECK_EQ(runs.size(), 1u);
+    CHECK(!SlabRuns(table, last_page, kPageBytes + 1, &runs));
+    std::uint32_t slab = 0;
+    std::uint64_t offset = 0;
+    CHECK(table.ContiguousSlab(last_page, kPageBytes, &slab, &offset));
+    CHECK(!table.ContiguousSlab(last_page, kPageBytes + 1, &slab, &offset));
+}
+
+// The allocation callback is also the production CreateCommittedResource seam:
+// it receives 32 MiB, not a 256 MiB logical resource with smaller bookkeeping.
+TEST(GuestMem_CompactSparseFourGiBActualRequests) {
+    Budget budget;
+    BudgetAccount account(budget, Owner::kGuest);
+    const auto plan = PlanConsoleGuestMemory();
+    std::array<bool, kGuestSlabCount> resident{};
+    std::uint64_t allocated = 0;
+    std::uint32_t allocations = 0;
+    for (std::uint64_t region = 0; region < 16; ++region) {
+        // Both ends and interior offsets of the old 256 MiB windows.
+        const auto physical = (region << 28) + ((region * 7919 % 4096) << 16);
+        const auto slot = plan.table.SlotAt(0x100000000ull + physical);
+        CHECK(slot == plan.table.SlotAt(kGuestGpuAliasBase + physical));
+        for (auto alias : std::array<std::uint64_t, 2>{0x100000000ull + physical, kGuestGpuAliasBase + physical}) {
+            const auto slab = plan.table.SlotAt(alias).slab;
+            if (resident[slab]) continue;
+            CHECK(CommitGuestSlab(slab, kGuestSlabBytes, account, [&](std::uint64_t bytes) {
+                CHECK_EQ(bytes, 32ull << 20); allocated += bytes; ++allocations; return true;
+            }));
+            resident[slab] = true;
+        }
+    }
+    CHECK_EQ(allocations, 16u); // aliases never duplicate the resource
+    CHECK_EQ(allocated, 512ull << 20);
+    CHECK_EQ(account.bytes(), allocated);
+    const auto old = 16ull * (256ull << 20);
+    CHECK_EQ(old / allocated, 8u);
+    // Retain all other planned owners and the OS reserve: sparse backing fits
+    // where the old 4 GiB commitment plus those owners exceeded Series S mode.
+    const auto other = kGameModeLimit - budget.cap(Owner::kGuest);
+    CHECK(allocated + other <= 5120ull << 20);
+    CHECK(old + other > 5120ull << 20);
+}
+
+TEST(GuestMem_CompactBudgetRefusesBeforeDriverAndRollsBack) {
+    Budget budget;
+    BudgetAccount account(budget, Owner::kGuest);
+    std::uint32_t calls = 0;
+    auto allocate = [&](std::uint64_t bytes) { ++calls; return bytes == (32ull << 20); };
+    const auto max = budget.cap(Owner::kGuest) / kGuestSlabBytes;
+    for (std::uint32_t i = 1; i <= max; ++i) CHECK(CommitGuestSlab(i, kGuestSlabBytes, account, allocate));
+    CHECK(!CommitGuestSlab(static_cast<std::uint32_t>(max + 1), kGuestSlabBytes, account, allocate));
+    CHECK_EQ(calls, max);
+    CHECK_EQ(account.bytes(), budget.cap(Owner::kGuest));
+    account.Reset();
+    account.Bind(budget, Owner::kGuest);
+    CHECK(!CommitGuestSlab(1, kGuestSlabBytes, account, [](auto) { return false; }));
+    CHECK_EQ(account.bytes(), 0u);
+    CHECK_EQ(budget.used_by(Owner::kGuest), 0u);
+    CHECK(!CommitGuestSlab(0, kGuestSlabBytes, account, allocate));
+    CHECK(!CommitGuestSlab(kGuestSlabCount, kGuestSlabBytes, account, allocate));
+    CHECK(!CommitGuestSlab(1, kFenceDeviceRemoved, account, allocate));
+    CHECK(!CommitGuestSlab(1, kPageBytes, account, allocate));
+    CHECK_EQ(calls, max);
+    // Driver allocation footprint, not payload width, is what the cap sees.
+    CHECK(CommitGuestSlab(1, kGuestSlabBytes + kPageBytes, account, allocate));
+    CHECK_EQ(account.bytes(), kGuestSlabBytes + kPageBytes);
+}
+
+TEST(GuestMem_VersionedTablePinsRecordedAndSubmittedReaders) {
+    GuestTableVersions versions;
+    versions.Reference();
+    CHECK_EQ(versions.Writable(0, false), 1u);
+    // Old table cannot be overwritten while a command list is only recorded.
+    versions.Publish(1);
+    versions.Reference();
+    versions.Submitted(7);
+    CHECK_EQ(versions.Writable(6, false), 2u);
+    CHECK_EQ(versions.Writable(7, false), 1u);
+    CHECK_EQ(versions.Writable(kFenceDeviceRemoved, false), GuestTableVersions::kUnavailable);
+    CHECK_EQ(versions.Writable(99, true), GuestTableVersions::kUnavailable);
+    CHECK_EQ(versions.LastFence(), 7u);
+}
+
+TEST(GuestMem_VersionExhaustionRequiresProvenFenceCompletion) {
+    GuestTableVersions versions;
+    for (std::uint32_t i = 0; i < GuestTableVersions::kCount; ++i) {
+        CHECK_EQ(versions.Writable(0, false), i);
+        versions.Publish(i);
+        versions.Reference();
+        versions.Submitted(i + 1);
+    }
+    CHECK_EQ(versions.Writable(0, false), GuestTableVersions::kUnavailable);
+    CHECK_EQ(versions.Writable(1, false), 0u);
+    versions.Publish(0);
+    versions.Reference();
+    CHECK_EQ(versions.Writable(1, false), GuestTableVersions::kUnavailable);
+    versions.Submitted(9);
+    CHECK_EQ(versions.Writable(2, false), 1u);
+}
+
+TEST(GuestMem_DeferredSlabTableDescriptorAndChargeRetirement) {
+    Budget budget;
+    struct Lifetime {
+        BudgetAccount charge;
+        std::shared_ptr<int> slab, page_table, descriptor;
+    };
+    auto slab = std::make_shared<int>(1), table = std::make_shared<int>(2), descriptor = std::make_shared<int>(3);
+    std::weak_ptr<int> ws = slab, wt = table, wd = descriptor;
+    BudgetAccount account(budget, Owner::kGuest);
+    CHECK(account.Acquire(kGuestSlabBytes));
+    FenceRetirement<Lifetime> retired;
+    retired.Retire(12, Lifetime{std::move(account), std::move(slab), std::move(table), std::move(descriptor)});
+    CHECK_EQ(retired.Collect(11), 0u);
+    CHECK(!ws.expired() && !wt.expired() && !wd.expired());
+    CHECK_EQ(budget.used_by(Owner::kGuest), kGuestSlabBytes);
+    CHECK_EQ(retired.Collect(kFenceDeviceRemoved), 0u);
+    CHECK_EQ(retired.Collect(999, true), 0u);
+    CHECK_EQ(budget.used_by(Owner::kGuest), kGuestSlabBytes);
+    CHECK_EQ(retired.Collect(12), 1u);
+    CHECK(ws.expired() && wt.expired() && wd.expired());
+    CHECK_EQ(budget.used_by(Owner::kGuest), 0u);
+    CHECK(retired.empty());
+}
+
+TEST(GuestMem_DeferredRetirementHandlesOutOfOrderFences) {
+    FenceRetirement<std::shared_ptr<int>> retired;
+    auto late = std::make_shared<int>(1), early = std::make_shared<int>(2);
+    std::weak_ptr<int> wl = late, we = early;
+    retired.Retire(20, std::move(late));
+    retired.Retire(3, std::move(early));
+    CHECK_EQ(retired.Collect(3), 1u);
+    CHECK(we.expired() && !wl.expired());
+    CHECK_EQ(retired.Collect(19), 0u);
+    CHECK_EQ(retired.Collect(20), 1u);
+    CHECK(wl.expired());
+}
+
+TEST(GuestMem_DescriptorRegionCannotRecreateBeforeRetirement) {
+    struct Region { std::uint32_t base, count; std::shared_ptr<int> heap; };
+    FenceRetirement<Region> retired;
+    retired.Retire(17, Region{4, 2000, std::make_shared<int>(7)});
+    const auto conflicts = [&](std::uint32_t base, std::uint32_t count) {
+        return retired.Any([&](const auto& r) { return DescriptorRegionsOverlap(base, count, r.base, r.count); });
+    };
+    CHECK(conflicts(4, 2000));
+    CHECK(conflicts(2003, 1));
+    CHECK(!conflicts(2004, 191));
+    CHECK(!conflicts(4, 0));
+    CHECK_EQ(retired.Collect(kFenceDeviceRemoved), 0u);
+    CHECK(conflicts(4, 2000));
+    CHECK_EQ(retired.Collect(16), 0u);
+    CHECK(conflicts(4, 2000));
+    CHECK_EQ(retired.Collect(17), 1u);
+    CHECK(!conflicts(4, 2000));
+    CHECK(DescriptorRegionsOverlap(~0u - 8, 16, ~0u, 1));
+    CHECK_EQ(kGuestBufferHeaderOffset, 512u);
+    CHECK_EQ(kStageParamsBytes, 768u);
+    CHECK_EQ(kGuestBufferHeaderOffset % kGuestBufferHeaderBytes, 0u);
 }

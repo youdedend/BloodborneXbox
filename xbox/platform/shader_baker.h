@@ -5,8 +5,8 @@
 // SM 6.4 (`bbx_shaders.cache`, `bbx_shaders.cache.stamp.txt`, `bbx_shaders.paths`)
 // using the packaged x64 `dxil.dll` + `dxcompiler.dll` loaded via
 // `LoadPackagedLibrary`, then unloads both DLLs via `FreeLibrary` before the
-// guest allocates its ~3.8 GiB arena. Result: zero PC bake step, full DXC -O3
-// shader optimization, and 0 MiB compiler RAM overhead during gameplay.
+// guest allocates its ~3.8 GiB arena. Result: zero PC bake step, conservative DXC -Od/-O1
+// optimization, and 0 MiB compiler RAM overhead during gameplay.
 #pragma once
 
 #include <atomic>
@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "src/host/d3d12/bbx_shader_bake.h"
+#include "src/host/d3d12/bbx_bake_runtime.h"
 
 namespace bbx::platform {
 
@@ -24,8 +25,9 @@ struct BakeRequest {
     std::string update_dir;  // optional v1.09 update overlay root (scanned first)
     std::string eboot;       // full path to eboot.bin (fake SELF or flat ELF)
     std::string out_dir;     // writable output dir (LocalState\data)
-    std::uint32_t max_workers = 0;  // 0 = auto (up to 4 DXC worker threads)
+    std::uint32_t max_workers = 0;  // 0 = auto (up to 2 translation workers; 1 after interruption)
     bool force_rebuild = false;     // true = discard prior checkpoint and rebuild fresh
+    std::uint64_t worker_affinity_mask = 0;  // 0 = unrestricted; non-zero pins pool threads off OS cores
 };
 
 struct BakeResult {
@@ -43,13 +45,18 @@ struct BakeResult {
 // baker runs on a background thread.
 class BakeProgressState {
 public:
+    bbx::d3d12::BakeTelemetry telemetry;
     void Reset() {
         std::lock_guard<std::mutex> lock(mu_);
         snap_ = bbx::d3d12::BakeProgressSnapshot{};
         cancel_.store(false, std::memory_order_relaxed);
+        telemetry.Reset();
     }
 
-    void RequestCancel() noexcept { cancel_.store(true, std::memory_order_relaxed); }
+    void RequestCancel() noexcept {
+        cancel_.store(true, std::memory_order_relaxed);
+        telemetry.cancel_requested.store(true, std::memory_order_relaxed);
+    }
     [[nodiscard]] bool CancelRequested() const noexcept {
         return cancel_.load(std::memory_order_relaxed);
     }
@@ -91,6 +98,15 @@ private:
 [[nodiscard]] bool SyncShaderCacheFiles(const std::string& src_dir,
                                         const std::string& dst_dir,
                                         std::string* detail = nullptr);
+
+// Probes every root in `src_roots` (in priority order, deduplicating candidate
+// subdirectories case-insensitively) and copies the validated shader cache with
+// the most stages atomically into `dst_dir`. Used by `sync-cache-from-usb` so
+// the selected dump dir, its parent/grandparent (e.g. E:\XStation\CUSA00900),
+// patch dir, and removable roots are all searched, not just one root.
+[[nodiscard]] bool SyncShaderCacheFilesFromRoots(const std::vector<std::string>& src_roots,
+                                                 const std::string& dst_dir,
+                                                 std::string* detail = nullptr);
 
 // Backs up Bloodborne save data (`LocalState\data\savedata` + `bbxbox.ini`) and
 // console logs (`loader.log`, `errors.log`, `crash.log`) into

@@ -184,6 +184,9 @@ set(BBX_D3D12_SOURCES
     ../src/host/d3d12/bbx_guest_draw.cpp
     ../src/host/d3d12/bbx_guest_root.cpp
     ../src/host/d3d12/bbx_shader_bake.cpp
+    # The GPU progress watch: the state machine that decides whether a console
+    # may present (device.cpp, swapchain.cpp and replay.cpp all read it).
+    ../src/host/d3d12/bbx_gpu_watch.cpp
     platform/guest_compute.cpp
     platform/guest_graphics.cpp
 )
@@ -204,6 +207,9 @@ set(BBX_APP_SOURCES
     platform/display_winrt.cpp
     platform/protocol_uri.cpp
     platform/hud.cpp
+    platform/boot_guard.cpp
+    platform/wifi_log_page.cpp
+    platform/wifi_log_server.cpp
     platform/d3d12_session.cpp
     platform/shaders.cpp
     platform/shader_baker.cpp
@@ -361,10 +367,10 @@ if(BBX_BBHOST)
     endif()
     if(BBX_GUEST_LINK)
         target_link_libraries(bbxbox PRIVATE bbhost_gcn bbhost_guest bbhost_host bbhost_engine
-            bbx_atrac9 bbx_monocypher)
+            bbx_atrac9 bbx_monocypher ws2_32)
         target_compile_definitions(bbxbox PRIVATE BBX_GUEST_BOOT=1)
     else()
-        target_link_libraries(bbxbox PRIVATE bbhost_gcn bbx_atrac9 bbx_monocypher)
+        target_link_libraries(bbxbox PRIVATE bbhost_gcn bbx_atrac9 bbx_monocypher ws2_32)
         # With the archives out of the link, the three TUs the app shares with
         # them are the app's own: the host-fs seam's shared half (the wrappers,
         # the path helpers and the boot self test), bbhost's virtual-memory layer

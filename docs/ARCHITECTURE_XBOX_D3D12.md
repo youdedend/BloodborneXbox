@@ -139,7 +139,7 @@ and every load, store and atomic to a call into a prelude that `gcn/hlsl.cpp` pr
 |---|---|
 | `t0, space3` — `ByteAddressBuffer g_page_table` | L1: one dword per 4 GiB region, `4096` entries, `min(va_hi, 4095) * 4 -> l2_base` |
 | | L2: one 8-byte entry per 64 KiB page, `65536` per table, `(l2_base + ((va_lo >> 16) & 0xffff)) * 8 -> uint2(slab, byte offset of the page)` |
-| `u0..u31, space3` — `RWByteAddressBuffer g_guest_slabs[32]` | 32 slabs of 256 MiB (8 GiB), each under 4 GiB, indexed with `NonUniformResourceIndex(slab)` |
+| `u0..u248, space3` — `RWByteAddressBuffer g_guest_slabs[249]` | 248 on-demand 32 MiB data buffers (7.75 GiB coverage) and a 64 KiB guard, binding tier 3, indexed with `NonUniformResourceIndex(slab)` |
 
 A shader's address is the page's slab and offset plus `va_lo & 0xffff`, and the access is `.Load`,
 `.Store`, `InterlockedAdd`, `InterlockedAnd` or `InterlockedOr` on that slab. The constants live in
@@ -147,11 +147,22 @@ A shader's address is the page's slab and offset plus `va_lo & 0xffff`, and the 
 `kGuestSlabCount`, `kGuestSlabBytes`, `kPageL1Entries`, `kPageL2Entries`) so the launcher and the bake
 cannot disagree about them.
 
+The 2026-12-06 compact ABI preserves the same guest windows and aliases. Bound
+space1 buffer resources now carry 16-byte pointer/bound headers in operation-local,
+fence-protected upload slots; console loads/stores/atomic adds use those pointers
+to reach the shared space3 data, including cross-slab V# ranges. The unchanged
+512-byte StageParams prefix plus sixteen headers makes a 768-byte ring slot.
+Eight copy-on-write space3 versions protect recorded and submitted lists. The
+boot page table is immutable; table, descriptor and slab teardown is deferred
+until the referencing queue fence actually completes. Failed waits/removal are
+not completion; terminal unconfirmed lifetimes prohibit device recreation until
+process restart. See `memory-budget.md` §10 for the complete lifetime contract.
+
 ### 3.4 The root signature those shaders need, and the four rules it obeys
 
 `src/host/d3d12/bbx_guest_root.*` describes it as data and `pipeline.cpp` turns that into D3D12:
 `b0, space1` is the `StageParams` root CBV, `space1` carries the stage's own Vulkan bindings flattened
-into registers (`b1..b63` constant buffers, `t0..t63` SRVs, `u0..u63` UAVs, `s0..s63` samplers), and
+into registers (`b1..b63` constant buffers, `t0..t127` SRVs, `u0..u127` UAVs, `s0..s79` samplers), and
 `space3` carries the guest memory above. Four facts about D3D12 decide its shape:
 
 1. **A descriptor table is all samplers or no samplers.** `D3D12SerializeRootSignature` rejects a table
@@ -169,7 +180,7 @@ into registers (`b1..b63` constant buffers, `t0..t63` SRVs, `u0..u63` UAVs, `s0.
 4. **One shader-visible CBV/SRV/UAV heap, and no copying from it.** `SetDescriptorHeaps` takes one such
    heap per command list, and `CopyDescriptorsSimple` refuses a `SHADER_VISIBLE` *source*. The guest
    arena is therefore an index space (`GuestHeapLayout`): views are made once in a `FLAG_NONE` heap
-   (`bbx_guest_mem.cpp`), copied into the device's single shader-visible heap at fixed offsets - space 3
+   (`bbx_guest_mem.cpp`), copied into the device's single shader-visible heap at fixed offsets - eight space-3 versions
    first, then one region per stage - and the dispatcher's tables are GPU handles into that region.
 
 No static samplers and no `ID3D12PipelineLibrary`, for the reasons in `bbx_cache.h`
@@ -260,3 +271,32 @@ Nothing here is free, so the budget says where it goes: no compile on the render
 writes per draw (bindless table indices), no pipeline library load, no tessellation hang, and a
 swapchain at the TV's size instead of a 1080p one upscaled twice. The frame accounting is in
 `docs/memory-budget.md` §6 and `docs/porting-plan.md` §5.
+
+## 10. A stopped GPU is diagnosed, not waited on
+
+The freeze that ended the first real guest draw was not a slow frame. `IDXGISwapChain3::Present` on a
+flip-model swapchain waits for a back buffer to come free, and on a console that wait is inside the
+kernel-mode driver: presents 58473 → 58478 → 58479, then the presenting thread sat in
+`EndFrame_Present` for five seconds until the watchdog exited the process. Nothing in the port could
+see the wait, because there was nothing to see — no fence, no HRESULT, no line of log.
+
+Two rules follow, and both are enforced in code:
+
+1. **No unbounded wait on a submission path.** Every fence wait takes `Device::kFenceTimeoutMs`
+   (1.5 s), is cut into 50 ms slices, and samples the watch between them, so a wedge is discovered in
+   one slice rather than at the end of the budget. There is no `INFINITE` in
+   `device.cpp`/`replay.cpp`/`swapchain.cpp` and `tools/local_precheck.sh` refuses one that returns.
+2. **No present while the GPU has stopped retiring work.** `src/host/d3d12/bbx_gpu_watch.{h,cpp}`
+   decides from the timeline fence alone: ≤ 250 ms of silence with work outstanding is an ordinary
+   frame (presented with `DXGI_PRESENT_DO_NOT_WAIT`), ≥ 250 ms is a stall that is logged and still
+   presented, ≥ 1500 ms latches a hang, which marks the device lost once
+   (`DXGI_ERROR_DEVICE_HUNG`), refuses new submissions and returns `Status::kDeviceLost` to the
+   presenting thread so the process can exit to the dashboard instead of holding the shell's
+   compositor hostage. An empty queue is never silence: a title between two batches is not a hang.
+
+The cost is one fence read and one present flag per frame, plus the first twenty frames' diagnostic
+lines — `FormatGpuFrameDiag` names the flip, its fence, its draws and dispatches, the PSO build that
+cost the milliseconds, and `GetDeviceRemovedReason()`, flushed and mirrored to `errors.log`. That is
+the difference between a five-second watchdog window and a line that says which flip began the hang.
+The swapchain and barrier details are in `docs/d3d12-backend.md` §5–6; the state machine's transitions
+are pinned on the build machine by `tests/gpu_watch_test.cpp`.

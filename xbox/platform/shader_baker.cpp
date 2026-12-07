@@ -4,7 +4,7 @@
 //   USB/LocalState dump (via bbx::hostfs)
 //     -> .shaderbnd.dcx (DCX + BND4) + unwrapped eboot.bin (fSELF -> ELF)
 //     -> gcn::decode -> translate -> lift -> dxil_sm64 HLSL
-//     -> packaged dxcompiler.dll (-T *_6_4 -HV 2021 -O3) + dxil.dll signer
+//     -> packaged dxcompiler.dll (-T *_6_4 -HV 2021 -Od/-O1) + dxil.dll signer
 //     -> SFI0 console feature gate -> zlib -> atomic write to LocalState\data
 //     -> FreeLibrary(dxcompiler.dll) + FreeLibrary(dxil.dll)
 //
@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -151,9 +153,7 @@ using bbx::d3d12::PathTable;
 using bbx::d3d12::PathTableStatus;
 using bbx::d3d12::Quarantine;
 using bbx::d3d12::ShaderCache;
-using bbx::d3d12::ShaderKind;
 using bbx::d3d12::Stage;
-using bbx::d3d12::Unit;
 
 template <typename T>
 struct ComRef {
@@ -172,11 +172,6 @@ std::string ReadTextFile(const std::string& path) {
     std::vector<std::uint8_t> bytes;
     if (!bbx::hostfs::ReadFileAll(path, &bytes)) return {};
     return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-}
-
-bool WriteTextFile(const std::string& path, const std::string& text) {
-    std::vector<std::uint8_t> bytes(text.begin(), text.end());
-    return bbx::hostfs::WriteFileAll(path, bytes);
 }
 
 bool WriteBytesAtomic(const std::string& path, const std::vector<std::uint8_t>& bytes) {
@@ -278,13 +273,18 @@ public:
     [[nodiscard]] const std::string& version() const noexcept { return version_; }
 
     bool Compile(Stage stage, const std::string& source, std::vector<std::uint8_t>& object,
-                 std::string& error) const {
-        // dxcompiler.dll v1.9 has internal LLVM global lock contention that can
-        // deadlock when 2+ threads call IDxcCompiler3::Compile concurrently on
-        // Xbox. Serializing only the DXC/DXIL COM call keeps GCN decode, lift,
-        // HLSL emission, and zlib compression parallel while guaranteeing zero
-        // DXC deadlocks.
-        std::lock_guard<std::mutex> dxc_lock(dxc_mu_);
+                 std::string& error, bool recovery_mode,
+                 const std::string& shader_name,
+                 const std::function<bool(const char*, std::size_t)>& report) const {
+        // Keep compiler + validator calls serialized. This limits shared LLVM
+        // state contention; it cannot guarantee that a native call returns.
+        if (!report("waiting for DXC", source.size())) return false;
+        std::unique_lock<std::mutex> dxc_lock(dxc_mu_, std::defer_lock);
+        while (!dxc_lock.try_lock()) {
+            if (!report(nullptr, source.size())) return false;  // cancellation, without resetting stage age
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (!report("DXC compile", source.size())) return false;
         object.clear();
         error.clear();
         if (dxc_create_ == nullptr) {
@@ -300,11 +300,11 @@ public:
                 error = "unsupported console shader stage";
                 return false;
         }
-        // Cap console DXC optimization at -O1 (falling back to -O0 for large/branchy
-        // shaders). DXC v1.9 -O3 triggers multi-minute hangs / deadlocks in LLVM
-        // SROA/GVN passes on complex Bloodborne GXFlver_* vertex shaders on Xbox.
-        const std::uint32_t opt_level = bbx::d3d12::ChooseDxcOptimizationLevel(source);
-        const wchar_t* opt_flag = (opt_level == 0u) ? L"-O0" : L"-O1";
+        // Avoid optional LLVM optimization on known expensive families and
+        // complex generated CFGs; -O1 is the ceiling for the rest. Even -Od
+        // still runs mandatory lowering/validation, so retain the watchdog.
+        const std::uint32_t opt_level = bbx::d3d12::ChooseDxcOptimizationLevel(source, recovery_mode, shader_name);
+        const wchar_t* opt_flag = (opt_level == 0u) ? L"-Od" : L"-O1";
         const dxc_com::WChar* args[] = {L"-T", profile, L"-E", L"main", L"-HV", L"2021", opt_flag};
         ComRef<dxc_com::Compiler3> compiler;
         if (dxc_create_(dxc_com::kClsidCompiler, dxc_com::kIidCompiler3, compiler.out()) != 0 ||
@@ -352,6 +352,7 @@ public:
         std::string sign_why;
         if (!bbx::d3d12::IsSignedDxbc(std::span<const std::uint8_t>(bytes, size), sign_why) &&
             dxil_create_ != nullptr) {
+            if (!report("DXIL signing", source.size())) return false;
             ComRef<dxc_com::Validator> validator;
             if (dxil_create_(dxc_com::kClsidValidator, dxc_com::kIidValidator, validator.out()) ==
                     0 &&
@@ -422,15 +423,6 @@ Stage StageOfType(std::uint8_t type) {
         case 2: return Stage::kPixel;
         case 4: return Stage::kCompute;
         default: return Stage::kVertex;
-    }
-}
-
-ShaderKind ShaderKindOfStage(Stage stage) {
-    switch (stage) {
-        case Stage::kVertex: return ShaderKind::kVertex;
-        case Stage::kPixel: return ShaderKind::kPixel;
-        case Stage::kCompute: return ShaderKind::kCompute;
-        default: return ShaderKind::kVertex;
     }
 }
 
@@ -679,29 +671,57 @@ std::string FormatStampHex(const bbx::d3d12::StampDigest& digest) {
 
 bool ValidateCacheDir(const std::string& dir, std::string* report,
                       std::size_t* out_stages = nullptr,
-                      std::string* out_stamp = nullptr) {
-    if (dir.empty()) return false;
+                      std::string* out_stamp = nullptr,
+                      std::string* why = nullptr) {
+    // Every refusal names itself. "no valid shader cache found" is what made a
+    // USB import report nothing useful about a folder that was one `data\`
+    // level too deep, and the user had no way to tell which of the three files
+    // was missing.
+    auto refuse = [&](const char* reason) {
+        if (why != nullptr) *why = reason;
+        return false;
+    };
+    if (dir.empty()) return refuse("empty directory name");
+    if (!bbx::hostfs::Exists(dir)) return refuse("folder does not exist");
     const std::string cache_path = bbx::hostfs::JoinPath(dir, "bbx_shaders.cache");
-    if (!bbx::hostfs::Exists(cache_path)) return false;
+    if (!bbx::hostfs::Exists(cache_path)) return refuse("no bbx_shaders.cache");
 
     std::string stamp_path = cache_path + ".stamp.txt";
     if (!bbx::hostfs::Exists(stamp_path)) {
         stamp_path = bbx::hostfs::JoinPath(dir, "bbx_shaders.stamp");
-        if (!bbx::hostfs::Exists(stamp_path)) return false;
+        if (!bbx::hostfs::Exists(stamp_path)) {
+            return refuse("no stamp beside the cache (bbx_shaders.cache.stamp.txt)");
+        }
     }
     const std::string paths_path = bbx::hostfs::JoinPath(dir, "bbx_shaders.paths");
-    if (!bbx::hostfs::Exists(paths_path)) return false;
+    if (!bbx::hostfs::Exists(paths_path)) return refuse("no bbx_shaders.paths");
 
     std::vector<std::uint8_t> cache_bytes;
-    if (!bbx::hostfs::ReadFileAll(cache_path, &cache_bytes) || cache_bytes.empty()) return false;
+    if (!bbx::hostfs::ReadFileAll(cache_path, &cache_bytes) || cache_bytes.empty()) {
+        return refuse("bbx_shaders.cache is empty or unreadable");
+    }
     const std::string stamp_text = ReadTextFile(stamp_path);
     const std::string paths_text = ReadTextFile(paths_path);
-    if (stamp_text.empty() || paths_text.empty()) return false;
+    if (stamp_text.empty()) return refuse("the stamp file is empty");
+    if (paths_text.empty()) return refuse("bbx_shaders.paths is empty");
 
     ShaderCache cache;
-    if (cache.Load(cache_bytes, stamp_text) != CacheStatus::kOk) return false;
+    if (const CacheStatus status = cache.Load(cache_bytes, stamp_text); status != CacheStatus::kOk) {
+        if (why != nullptr) {
+            *why = std::string("cache rejected: ") + CacheStatusName(status) + " (" + cache.detail() +
+                   ")";
+        }
+        return false;
+    }
     PathTable table;
-    if (table.Load(paths_text, cache.stamp_digest()) != PathTableStatus::kOk) return false;
+    if (const PathTableStatus status = table.Load(paths_text, cache.stamp_digest());
+        status != PathTableStatus::kOk) {
+        if (why != nullptr) {
+            *why = std::string("binding table rejected: ") + PathTableStatusName(status) + " (" +
+                   table.detail() + ")";
+        }
+        return false;
+    }
     if (report != nullptr) {
         *report = cache.Report() + "; " + table.Report();
     }
@@ -722,14 +742,17 @@ struct CompiledProgramOutput {
 };
 
 CompiledProgramOutput CompileOneProgram(const PackagedDxcCompiler& compiler,
-                                        const AnalysedProgram& program) {
+                                        const AnalysedProgram& program, bool recovery_mode,
+                                        const std::function<bool(const char*, std::size_t)>& stage) {
     CompiledProgramOutput out;
+    if (!stage("GCN decode", 0)) return out;
     const gcn::Program decoded = gcn::decode(program.words.data(), program.words.size());
     if (!decoded.errors.empty()) {
         out.reason = "decode: " + decoded.errors.front().what;
         return out;
     }
 
+    if (!stage("GCN translate", 0)) return out;
     const gcn::TranslateOptions tr_opts = MakeTranslateOptions(program);
     const gcn::TranslateResult translated = gcn::translate(decoded, tr_opts);
     if (!translated.errors.empty()) {
@@ -757,6 +780,7 @@ CompiledProgramOutput CompileOneProgram(const PackagedDxcCompiler& compiler,
         bindings.push_back(std::move(plan));
     }
 
+    if (!stage("GCN lift", 0)) return out;
     gcn::LiftResult lifted;
     switch (program.stage) {
         case Stage::kVertex:
@@ -777,6 +801,7 @@ CompiledProgramOutput CompileOneProgram(const PackagedDxcCompiler& compiler,
         return out;
     }
 
+    if (!stage("HLSL emission", 0)) return out;
     gcn::HlslOptions hlsl_opts;
     hlsl_opts.title = program.name;
     hlsl_opts.dxil_sm64 = true;
@@ -797,10 +822,11 @@ CompiledProgramOutput CompileOneProgram(const PackagedDxcCompiler& compiler,
     }
 
     std::vector<std::uint8_t> dxil_obj;
-    if (!compiler.Compile(program.stage, hlsl.source, dxil_obj, why)) {
+    if (!compiler.Compile(program.stage, hlsl.source, dxil_obj, why, recovery_mode, program.entry, stage)) {
         out.reason = "dxc: " + FirstLineTrimmed(why);
         return out;
     }
+    if (!stage("DXIL feature validation", 0)) return out;
     if (!bbx::d3d12::IsSignedDxbc(dxil_obj, why)) {
         out.reason = "signature: " + FirstLineTrimmed(why);
         return out;
@@ -814,6 +840,7 @@ CompiledProgramOutput CompileOneProgram(const PackagedDxcCompiler& compiler,
         return out;
     }
 
+    if (!stage("DXIL compression", 0)) return out;
     std::vector<std::uint8_t> packed;
     if (!DeflateBlob(dxil_obj, packed)) {
         out.reason = "zlib: deflate failed";
@@ -913,6 +940,15 @@ bool HasValidConsoleCache(const std::vector<std::string>& search_dirs, std::stri
 
 BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progress) {
     BakeResult result;
+    progress.telemetry.active.store(true);
+    progress.telemetry.coordinator.Set(bbx::d3d12::BakeThreadPhase::setup);
+    struct TraceLifetime {
+        bbx::d3d12::BakeTelemetry& telemetry;
+        ~TraceLifetime() {
+            telemetry.coordinator.Set(bbx::d3d12::BakeThreadPhase::done);
+            telemetry.active.store(false);
+        }
+    } trace_lifetime{progress.telemetry};
     const auto started = std::chrono::steady_clock::now();
     const auto elapsed_sec = [&started]() -> std::uint32_t {
         const auto sec = std::chrono::duration_cast<std::chrono::seconds>(
@@ -942,37 +978,26 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     const std::string checkpoint_path =
         bbx::hostfs::JoinPath(req.out_dir, "bbx_shaders.checkpoint");
     Quarantine quarantine = Quarantine::Parse(ReadTextFile(quarantine_path));
-    bool recovered_crash = false;
-    if (bbx::hostfs::Exists(inflight_path)) {
-        const std::string inflight_text = ReadTextFile(inflight_path);
-        const bbx::d3d12::CrashRecovery recovery =
-            bbx::d3d12::RecoverFromInflight(inflight_text, quarantine);
-        if (recovery.found) {
-            LogMessage(Level::kWarn, "shader_baker: %s", recovery.message.c_str());
-            if (recovery.promoted) {
-                (void)WriteTextAtomic(quarantine_path, quarantine.Serialize());
-            }
-        } else {
-            const std::vector<bbx::d3d12::WorkerInflightSlot> multi_slots =
-                bbx::d3d12::ParseMultiWorkerInflight(inflight_text);
-            if (!multi_slots.empty()) {
-                for (const bbx::d3d12::WorkerInflightSlot& slot : multi_slots) {
-                    if (slot.active && slot.hash != 0) {
-                        quarantine.Add(slot.hash);
-                        LogMessage(Level::kWarn,
-                                   "shader_baker: quarantined %016llx (%s/%s, item %u/%u) from interrupted worker %u",
-                                   static_cast<unsigned long long>(slot.hash),
-                                   slot.bundle.c_str(), slot.entry.c_str(),
-                                   slot.index, slot.total, slot.worker_id);
-                    }
-                }
-                (void)WriteTextAtomic(quarantine_path, quarantine.Serialize());
-            } else {
-                recovered_crash = true;
-                LogMessage(Level::kWarn,
-                           "shader_baker: previous multi-threaded bake did not finish cleanly; "
-                           "retrying in single-thread isolation mode");
-            }
+    const bool had_inflight = bbx::hostfs::Exists(inflight_path);
+    const auto recovery = bbx::d3d12::RecoverBakeInflight(
+        had_inflight, had_inflight ? ReadTextFile(inflight_path) : std::string{}, quarantine);
+    const bool recovered_crash = recovery.isolate;
+    if (recovered_crash) {
+        for (const auto& slot : recovery.quarantined) {
+            LogMessage(Level::kWarn,
+                "shader_baker: quarantined %016llx (%s/%s, item %u/%u) from interrupted worker %u",
+                static_cast<unsigned long long>(slot.hash), slot.bundle.c_str(), slot.entry.c_str(),
+                slot.index, slot.total, slot.worker_id);
+        }
+        // Never discard the sole crash record if the quarantine cannot be saved.
+        if (!recovery.quarantined.empty() &&
+            !WriteTextAtomic(quarantine_path, quarantine.Serialize())) {
+            result.summary = "shader_baker: cannot persist interrupted-shader quarantine";
+            snap.phase = BakePhase::kFailed;
+            snap.detail = result.summary;
+            progress.Update(snap);
+            LogMessage(Level::kError, "%s", result.summary.c_str());
+            return result;
         }
         (void)bbx::hostfs::Unlink(inflight_path);
     }
@@ -999,9 +1024,8 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     }
     const std::string dxc_version = compiler.version();
     const CacheStamp bake_stamp = MakeConsoleBakeStamp(dxc_version);
-    // Cap console DXC workers to 2: dxcompiler.dll v1.9 has internal LLVM
-    // PassRegistry/ManagedStatic contention that can deadlock under 4 threads
-    // on Xbox Series S, while 2 workers at -O1 stay fast and rock-solid.
+    // Translation can use two workers, but an interrupted pass is isolated.
+    // Recovery also bypasses optional optimizer passes (-Od) on this attempt.
     const std::uint32_t raw_workers = bbx::d3d12::ChooseBakeWorkerCount(
         std::thread::hardware_concurrency(), req.max_workers, recovered_crash);
     const std::uint32_t workers = std::min<std::uint32_t>(raw_workers, 2u);
@@ -1009,7 +1033,7 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     LogMessage(Level::kInfo,
                "shader_baker: loaded packaged dxil.dll + dxcompiler.dll (v%s, %u worker%s%s)",
                dxc_version.c_str(), workers, workers == 1u ? "" : "s",
-               recovered_crash ? ", single-thread isolation after crash" : "");
+               recovered_crash ? ", single-thread -Od isolation after interruption" : "");
 
     // --- 3. Discover shader bundles + eboot containers via hostfs ------------
     std::vector<std::string> bundle_paths;
@@ -1076,6 +1100,10 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     std::mutex analyse_progress_mu;
 
     auto analyse_worker = [&]() {
+#if defined(_WIN32)
+        // Playbook Rule #13: keep background shader analysis below normal priority.
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
         for (;;) {
             if (progress.CancelRequested()) break;
             const std::size_t i = next_analyse.fetch_add(1, std::memory_order_relaxed);
@@ -1108,7 +1136,16 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
         std::vector<std::thread> pool;
         pool.reserve(workers);
         for (std::uint32_t t = 0; t < workers; ++t) {
-            pool.emplace_back(analyse_worker);
+            pool.emplace_back([&] {
+#if defined(_WIN32)
+                if (req.worker_affinity_mask != 0) {
+                    (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                                  static_cast<DWORD_PTR>(req.worker_affinity_mask));
+                }
+                (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#endif
+                analyse_worker();
+            });
         }
         for (std::thread& th : pool) {
             if (th.joinable()) th.join();
@@ -1215,108 +1252,253 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
         pending_indices.push_back(i);
     }
 
-    // --- 5. Compile to signed DXIL SM 6.4 (multi-threaded with checkpoints) --
-    constexpr std::uint32_t kCheckpointInterval = 250u;
-    std::mutex merge_mu;
+    // --- 5. Bounded result handoff; coordinator alone owns cache aggregates --
+    // state_mu protects only small worker metadata. No disk, serialization,
+    // logs, progress publication, or compiler call is permitted under it.
+    using Phase = bbx::d3d12::BakeThreadPhase;
+    auto& trace = progress.telemetry;
+    auto& coord = trace.coordinator;
+    std::mutex state_mu, breadcrumb_mu, wake_mu;
+    std::condition_variable worker_changed;
+    std::atomic<std::uint32_t> finished_workers{0};
+    std::atomic<bool> worker_failed{false};
+    std::atomic<std::uint64_t> wake_generation{0};
+    struct WorkerActivity {
+        std::string stage;
+        std::size_t hlsl_bytes = 0;
+        std::uint64_t since_ms = 0, last_warning_ms = 0;
+        bool quarantined = false;
+    };
+    std::vector<WorkerActivity> activity(workers);
+    std::vector<bbx::d3d12::WorkerInflightSlot> worker_slots(workers);
+    for (std::uint32_t w = 0; w < workers; ++w) worker_slots[w].worker_id = w;
+    struct Completion {
+        std::size_t program_index = 0;
+        long long shader_ms = 0;
+        CompiledProgramOutput compiled;
+    };
+    bbx::d3d12::BakeMailbox<Completion> completed;
     std::atomic<std::size_t> next_work{0};
-    std::uint32_t newly_signed_since_checkpoint = 0;
-    std::uint32_t newly_processed_since_checkpoint = 0;
-    std::vector<bbx::d3d12::WorkerInflightSlot> worker_slots(std::max<std::uint32_t>(1u, workers));
-    for (std::uint32_t w = 0; w < worker_slots.size(); ++w) {
-        worker_slots[w].worker_id = w;
-    }
 
-    const auto save_checkpoint_locked = [&]() {
-        if (entries.empty()) return;
-        const std::vector<std::uint8_t> cp_bytes = bbx::d3d12::SerializeBakeCheckpoint(
-            bake_stamp, entries, blobs, bindings_text);
-        if (WriteBytesAtomic(checkpoint_path, cp_bytes)) {
-            LogMessage(Level::kInfo,
-                       "shader_baker: checkpoint saved (%zu shaders, %u/%zu done, %.1f MiB)",
-                       entries.size(), completed_total, unique_programs.size(),
-                       static_cast<double>(cp_bytes.size()) / 1048576.0);
-        }
+    const auto persist_inflight = [&](std::uint32_t worker_id) {
+        auto& wt = trace.worker[worker_id];
+        wt.Set(Phase::breadcrumb_lock);
+        // Serialize disk versions, not cache merging. Take a fresh metadata
+        // snapshot AFTER acquiring this lock to prevent stale file overwrite.
+        std::lock_guard<std::mutex> io_order(breadcrumb_mu);
+        wt.Set(Phase::breadcrumb_snapshot);
+        std::vector<bbx::d3d12::WorkerInflightSlot> slots;
+        { std::lock_guard<std::mutex> lock(state_mu); slots = worker_slots; }
+        wt.Set(Phase::breadcrumb_serialize);
+        const auto text = bbx::d3d12::SerializeMultiWorkerInflight(slots);
+        wt.Set(Phase::breadcrumb_io);
+        return WriteTextAtomic(inflight_path, text);
     };
 
-    const auto publish_progress_locked = [&](const std::string& current_name) {
-        snap.phase = BakePhase::kCompiling;
-        snap.done = completed_total;
-        snap.total = static_cast<std::uint32_t>(unique_programs.size());
-        snap.signed_count = signed_count;
-        snap.refused_count = compile_refused;
-        snap.quarantined_count = quarantined_count;
-        snap.resumed_count = resumed_count;
-        snap.workers = workers;
-        snap.elapsed_seconds = elapsed_sec();
-        snap.current_name = current_name;
-        progress.Update(snap);
-    };
+    // A synchronous flush/ReplaceFile call can itself stall. Run checkpoint
+    // serialization and ALL checkpoint I/O on a separate bounded writer, not
+    // on the coordinator, and never hold any shared-state mutex across it.
+    bbx::d3d12::BakeCheckpointWriter checkpoint_writer(
+        [&](const bbx::d3d12::BakeCheckpointJob& job,
+            bbx::d3d12::BakeCheckpointCompletion& result) {
+            auto& io = trace.io;
+            io.ticks.fetch_add(1);
+            io.bytes.store(0);
+            if (!job.quarantine_text.empty()) {
+                io.Set(Phase::quarantine);
+                if (!WriteTextAtomic(quarantine_path, job.quarantine_text)) {
+                    result.error = bbx::hostfs::LastError();
+                    io.Set(Phase::cleanup);
+                    return;
+                }
+            }
+            if (job.data.entries.empty()) { result.ok = true; io.Set(Phase::cleanup); return; }
+            io.Set(Phase::serialize);
+            const auto bytes = bbx::d3d12::SerializeBakeCheckpoint(
+                bake_stamp, job.data.entries, job.data.blobs, job.data.bindings_text);
+            const auto tmp = checkpoint_path + ".tmp";
+            io.Set(Phase::open);
+            const int file = bbx::hostfs::Open(tmp,
+                bbx::hostfs::kWrite | bbx::hostfs::kCreate | bbx::hostfs::kTruncate);
+            if (file < 0) { result.error = bbx::hostfs::LastError(); io.Set(Phase::cleanup); return; }
+            bool ok = true;
+            std::size_t offset = 0;
+            io.Set(Phase::write);
+            while (offset < bytes.size()) {
+                const auto put = bbx::hostfs::Write(file, bytes.data() + offset,
+                    std::min<std::size_t>(bytes.size() - offset, 1u << 20));
+                if (put <= 0) { result.error = bbx::hostfs::LastError(); ok = false; break; }
+                offset += static_cast<std::size_t>(put);
+                io.bytes.store(offset);
+            }
+            if (ok) {
+                io.Set(Phase::flush);
+                ok = bbx::hostfs::Flush(file);
+                if (!ok) result.error = bbx::hostfs::LastError();
+            }
+            io.Set(Phase::close);
+            if (!bbx::hostfs::Close(file)) {
+                if (ok) result.error = bbx::hostfs::LastError();
+                ok = false;
+            }
+            if (ok) {
+                io.Set(Phase::rename);
+                ok = bbx::hostfs::Rename(tmp, checkpoint_path, true);
+                if (!ok) result.error = bbx::hostfs::LastError();
+            }
+            // Never unlink the last good checkpoint on failure. A partial tmp
+            // is ignored at resume and truncated by the next attempt.
+            result.ok = ok;
+            io.Set(Phase::cleanup);
+        }, &trace.io);
+    std::uint32_t checkpoint_signed_count = resumed_count;
+    std::uint32_t checkpoint_processed = completed_total;
+    auto last_checkpoint_ms = bbx::d3d12::BakeNowMs();
+    std::uint64_t retry_checkpoint_ms = 0;
+    std::uint32_t quarantine_generation = 0, saved_quarantine_generation = 0;
+    bool final_save_failed = false;
 
-    {
-        std::lock_guard<std::mutex> lock(merge_mu);
-        publish_progress_locked(pending_indices.empty()
-                                    ? std::string("RESUMED")
-                                    : unique_programs[pending_indices.front()].name);
-    }
-
-    auto worker_fn = [&](std::uint32_t worker_id) {
+    const auto worker_fn = [&](std::uint32_t worker_id) {
+        auto& wt = trace.worker[worker_id];
         for (;;) {
             if (progress.CancelRequested()) break;
-            const std::size_t slot = next_work.fetch_add(1, std::memory_order_relaxed);
+            const auto slot = next_work.fetch_add(1);
             if (slot >= pending_indices.size()) break;
-            const std::size_t prog_idx = pending_indices[slot];
-            const AnalysedProgram& program = unique_programs[prog_idx];
-
+            const auto index = pending_indices[slot];
+            const auto& program = unique_programs[index];
+            wt.shader_key.store(program.key);
+            wt.item_index.store(static_cast<std::uint32_t>(index + 1));
+            wt.ticks.fetch_add(1);
+            wt.Set(Phase::setup);
             {
-                std::lock_guard<std::mutex> lock(merge_mu);
-                if (worker_id < worker_slots.size()) {
-                    bbx::d3d12::WorkerInflightSlot& ws = worker_slots[worker_id];
-                    ws.active = true;
-                    ws.hash = program.key;
-                    ws.stage = program.stage;
-                    ws.index = static_cast<std::uint32_t>(prog_idx + 1);
-                    ws.total = static_cast<std::uint32_t>(unique_programs.size());
-                    ws.name = program.name;
-                    ws.bundle = program.bundle;
-                    ws.entry = program.entry;
-                }
-                if (workers == 1u) {
-                    Unit unit;
-                    unit.hash = program.key;
-                    unit.kind = ShaderKindOfStage(program.stage);
-                    unit.bundle = program.bundle;
-                    unit.entry = program.entry;
-                    (void)WriteTextFile(
-                        inflight_path,
-                        bbx::d3d12::SerializeInflight(
-                            unit, static_cast<std::uint32_t>(prog_idx + 1),
-                            static_cast<std::uint32_t>(unique_programs.size())));
-                } else {
-                    (void)WriteTextFile(inflight_path,
-                                        bbx::d3d12::SerializeMultiWorkerInflight(worker_slots));
-                }
+                std::lock_guard<std::mutex> lock(state_mu);
+                activity[worker_id] = WorkerActivity{};
+                activity[worker_id].stage = "starting";
+                activity[worker_id].since_ms = activity[worker_id].last_warning_ms = bbx::d3d12::BakeNowMs();
+                auto& ws = worker_slots[worker_id];
+                ws.active = true;
+                ws.waiting_for_dxc = false;
+                ws.hash = program.key;
+                ws.stage = program.stage;
+                ws.index = static_cast<std::uint32_t>(index + 1);
+                ws.total = static_cast<std::uint32_t>(unique_programs.size());
+                ws.name = program.name;
+                ws.bundle = program.bundle;
+                ws.entry = program.entry;
             }
-
-            const auto t_shader_start = std::chrono::steady_clock::now();
-            CompiledProgramOutput compiled = CompileOneProgram(compiler, program);
-            const auto shader_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::steady_clock::now() - t_shader_start)
-                                       .count();
-
-            std::lock_guard<std::mutex> lock(merge_mu);
-            if (worker_id < worker_slots.size()) {
+            if (!persist_inflight(worker_id)) {
+                worker_failed.store(true);
+                progress.RequestCancel();
+                break;
+            }
+            const auto begin = bbx::d3d12::BakeNowMs();
+            const auto report_stage = [&](const char* name, std::size_t hlsl_bytes) {
+                if (name == nullptr) return !progress.CancelRequested();
+                Phase phase = Phase::setup;
+                if (std::strcmp(name, "GCN decode") == 0) phase = Phase::decode;
+                else if (std::strcmp(name, "GCN translate") == 0) phase = Phase::translate;
+                else if (std::strcmp(name, "GCN lift") == 0) phase = Phase::lift;
+                else if (std::strcmp(name, "HLSL emission") == 0) phase = Phase::hlsl;
+                else if (std::strcmp(name, "waiting for DXC") == 0) phase = Phase::dxc_wait;
+                else if (std::strcmp(name, "DXC compile") == 0) phase = Phase::dxc_compile;
+                else if (std::strcmp(name, "DXIL signing") == 0) phase = Phase::signing;
+                else if (std::strcmp(name, "DXIL feature validation") == 0) phase = Phase::validate;
+                else if (std::strcmp(name, "DXIL compression") == 0) phase = Phase::compress;
+                {
+                    std::lock_guard<std::mutex> lock(state_mu);
+                    auto& a = activity[worker_id];
+                    if (hlsl_bytes != 0) a.hlsl_bytes = hlsl_bytes;
+                    a.stage = name;
+                    a.since_ms = a.last_warning_ms = bbx::d3d12::BakeNowMs();
+                    worker_slots[worker_id].waiting_for_dxc = phase == Phase::dxc_wait;
+                }
+                if (phase == Phase::dxc_wait || phase == Phase::dxc_compile || phase == Phase::signing) {
+                    if (!persist_inflight(worker_id)) {
+                        worker_failed.store(true);
+                        progress.RequestCancel();
+                        return false;
+                    }
+                }
+                wt.Set(phase);
+                return !progress.CancelRequested();
+            };
+            auto result = std::make_unique<Completion>();
+            result->program_index = index;
+            result->compiled = CompileOneProgram(compiler, program, recovered_crash, report_stage);
+            result->shader_ms = static_cast<long long>(bbx::d3d12::BakeNowMs() - begin);
+            {
+                std::lock_guard<std::mutex> lock(state_mu);
                 worker_slots[worker_id].active = false;
             }
-            if (shader_ms >= 1500) {
-                LogMessage(Level::kInfo,
-                           "shader_baker: slow shader %s (%s/%s, key %016llx, %zu words) took %lld ms (%s)",
-                           program.name.c_str(), program.bundle.c_str(), program.entry.c_str(),
-                           static_cast<unsigned long long>(program.key), program.words.size(),
-                           static_cast<long long>(shader_ms),
-                           compiled.ok ? "signed" : compiled.reason.c_str());
+            // Publish completed output BEFORE clearing the durable breadcrumb:
+            // even blocked breadcrumb I/O cannot hide an already-signed blob.
+            wt.Set(Phase::completion_wait);
+            while (!completed.TryPut(worker_id, result))
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            wake_generation.fetch_add(1, std::memory_order_release);
+            worker_changed.notify_one();
+            if (!persist_inflight(worker_id)) {
+                worker_failed.store(true);
+                progress.RequestCancel();
+                break;
             }
+        }
+        wt.Set(Phase::done);
+    };
+
+    const auto launched = pending_indices.empty() ? 0u : workers;
+    std::vector<std::thread> pool;
+    pool.reserve(launched);
+    for (std::uint32_t w = 0; w < launched; ++w) {
+        pool.emplace_back([&, w] {
+#if defined(_WIN32)
+            // Keep background DXC bake workers strictly inside guest_core_mask
+            // at THREAD_PRIORITY_LOWEST so they never touch OS/UI/watchdog cores.
+            if (req.worker_affinity_mask != 0) {
+                (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                              static_cast<DWORD_PTR>(req.worker_affinity_mask));
+            }
+            (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#endif
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+            try { worker_fn(w); }
+            catch (...) {
+                trace.worker[w].Set(Phase::exception);
+                worker_failed.store(true);
+                progress.RequestCancel();
+            }
+#else
+            worker_fn(w);
+#endif
+            // Every normal/cancel/exception exit notifies the coordinator.
+            finished_workers.fetch_add(1, std::memory_order_release);
+            wake_generation.fetch_add(1, std::memory_order_release);
+            worker_changed.notify_one();
+        });
+    }
+    std::uint64_t last_io_warning = 0;
+    bool cancel_observed = false;
+    for (;;) {
+        const auto observed_generation = wake_generation.load(std::memory_order_acquire);
+        coord.ticks.fetch_add(1);
+        coord.Set(Phase::drain);
+        for (std::uint32_t w = 0; w < launched; ++w) {
+            auto result = completed.Take(w);
+            if (!result) continue;
+            coord.Set(Phase::merge);
+            auto& compiled = result->compiled;
+            const auto& program = unique_programs[result->program_index];
+            if (result->shader_ms >= 1500) {
+                coord.Set(Phase::logging);
+                LogMessage(Level::kInfo,
+                    "shader_baker: slow shader %s (%s/%s, key %016llx, %zu words) took %lld ms (%s)",
+                    program.name.c_str(), program.bundle.c_str(), program.entry.c_str(),
+                    static_cast<unsigned long long>(program.key), program.words.size(),
+                    result->shader_ms, compiled.ok ? "signed" : compiled.reason.c_str());
+                coord.Set(Phase::merge);
+            }
+            if (!compiled.ok && progress.CancelRequested()) continue;
             ++completed_total;
-            ++newly_processed_since_checkpoint;
             const int st = StageSlot(program.stage);
             if (compiled.lifted) ++stage_stats[st].lifted;
             if (compiled.ok) {
@@ -1328,61 +1510,164 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
                 planned_bindings += compiled.binding_count;
                 ++signed_count;
                 ++stage_stats[st].signed_ok;
-                ++newly_signed_since_checkpoint;
             } else {
                 ++compile_refused;
                 ++stage_stats[st].refused;
-                const std::string key = std::string(StageShortName(st)) + " | " +
-                                        (compiled.reason.empty()
-                                             ? std::string("compile failed")
-                                             : FirstLineTrimmed(compiled.reason));
-                ++refusal_reasons[key];
-            }
-            if (newly_signed_since_checkpoint >= kCheckpointInterval ||
-                (newly_processed_since_checkpoint >= kCheckpointInterval &&
-                 newly_signed_since_checkpoint > 0u)) {
-                newly_signed_since_checkpoint = 0;
-                newly_processed_since_checkpoint = 0;
-                save_checkpoint_locked();
-            }
-            if ((completed_total & 3u) == 0u || completed_total == unique_programs.size()) {
-                publish_progress_locked(program.name);
+                ++refusal_reasons[std::string(StageShortName(st)) + " | " +
+                    (compiled.reason.empty() ? "compile failed" : FirstLineTrimmed(compiled.reason))];
             }
         }
-    };
-
-    if (workers <= 1u || pending_indices.size() < 4u) {
-        worker_fn(0u);
-    } else {
-        std::vector<std::thread> pool;
-        pool.reserve(workers);
-        for (std::uint32_t t = 0; t < workers; ++t) {
-            pool.emplace_back(worker_fn, t);
+        bbx::d3d12::BakeCheckpointCompletion saved;
+        if (checkpoint_writer.Poll(saved)) {
+            last_checkpoint_ms = bbx::d3d12::BakeNowMs();
+            final_save_failed = !saved.ok;
+            if (saved.ok) {
+                checkpoint_signed_count = saved.signed_count;
+                checkpoint_processed = saved.processed;
+                saved_quarantine_generation = saved.quarantine_generation;
+            } else {
+                retry_checkpoint_ms = last_checkpoint_ms + 30000u;
+            }
+            coord.Set(Phase::logging);
+            LogMessage(saved.ok ? Level::kInfo : Level::kError,
+                "shader_baker: checkpoint %s (%u shaders, %u/%zu done, errno=%d)",
+                saved.ok ? "saved" : "FAILED; previous file retained", saved.signed_count,
+                saved.processed, unique_programs.size(), saved.error);
         }
-        for (std::thread& th : pool) {
-            if (th.joinable()) th.join();
+        const auto now = bbx::d3d12::BakeNowMs();
+        std::vector<bbx::d3d12::WorkerInflightSlot> slots;
+        std::vector<WorkerActivity> active;
+        coord.Set(Phase::snapshot);
+        { std::lock_guard<std::mutex> lock(state_mu); slots = worker_slots; active = activity; }
+        std::string current, detail;
+        for (std::uint32_t w = 0; w < workers; ++w) {
+            if (!slots[w].active) continue;
+            const auto& ws = slots[w];
+            const auto& a = active[w];
+            const auto sampled_phase_since = trace.worker[w].since_ms.load();
+            const auto seconds = now >= sampled_phase_since ? (now - sampled_phase_since) / 1000u : 0u;
+            current = ws.name;
+            if (!detail.empty()) detail += " | ";
+            detail += "W" + std::to_string(w) + " " +
+                bbx::d3d12::BakeThreadPhaseName(trace.worker[w].phase.load()) + " " + std::to_string(seconds) + "s";
+            if (a.since_ms && now - a.last_warning_ms >= 10000u) {
+                { std::lock_guard<std::mutex> lock(state_mu);
+                  if (activity[w].since_ms == a.since_ms) activity[w].last_warning_ms = now; }
+                coord.Set(Phase::logging);
+                LogMessage(Level::kWarn,
+                    "shader_baker: worker %u still in %s for %llu s (%s/%s, key %016llx, %zu words, %zu HLSL bytes)",
+                    w, bbx::d3d12::BakeThreadPhaseName(trace.worker[w].phase.load()),
+                    static_cast<unsigned long long>(seconds), ws.bundle.c_str(), ws.entry.c_str(),
+                    static_cast<unsigned long long>(ws.hash), unique_programs[ws.index - 1u].words.size(), a.hlsl_bytes);
+            }
+            // The phase in RAM may say DXC while its write-ahead breadcrumb is
+            // still flushing. Only quarantine if the atomic execution phase
+            // confirms it actually entered the native call, not breadcrumb I/O.
+            const auto wp = trace.worker[w].phase.load();
+            const auto execution_since = trace.worker[w].since_ms.load();
+            const auto execution_seconds = now >= execution_since ? (now - execution_since) / 1000u : 0u;
+            if (!a.quarantined && bbx::d3d12::BakeStageTimedOut(a.stage, execution_seconds) &&
+                trace.worker[w].shader_key.load() == ws.hash &&
+                (wp == Phase::dxc_compile || wp == Phase::signing)) {
+                progress.RequestCancel();
+                snap.restart_required = true;
+                if (!quarantine.Contains(ws.hash)) ++quarantined_count;
+                quarantine.Add(ws.hash);
+                coord.Set(Phase::quarantine);
+                ++quarantine_generation;
+                { std::lock_guard<std::mutex> lock(state_mu);
+                  if (activity[w].since_ms == a.since_ms) activity[w].quarantined = true; }
+                coord.Set(Phase::logging);
+                LogMessage(Level::kError, "shader_baker: watchdog: key %016llx native timeout; quarantine queued for writer; restart if native call does not return",
+                    static_cast<unsigned long long>(ws.hash));
+            }
         }
+        if (checkpoint_writer.Busy() && now - trace.io.since_ms.load() >= 10000u && now - last_io_warning >= 10000u) {
+            last_io_warning = now;
+            coord.Set(Phase::logging);
+            LogMessage(Level::kWarn, "shader_baker: checkpoint writer still in %s, %llu bytes; coordinator alive (ticks=%llu)",
+                bbx::d3d12::BakeThreadPhaseName(trace.io.phase.load()),
+                static_cast<unsigned long long>(trace.io.bytes.load()),
+                static_cast<unsigned long long>(coord.ticks.load()));
+        }
+        const bool cancelling = progress.CancelRequested();
+        if (cancelling && !cancel_observed) {
+            cancel_observed = true;
+            retry_checkpoint_ms = 0;  // B gets one immediate attempt, even after an earlier failure
+            final_save_failed = false;
+        }
+        if (checkpoint_writer.Ready() && now >= retry_checkpoint_ms &&
+            (quarantine_generation != saved_quarantine_generation ||
+             bbx::d3d12::BakeCheckpointDue(signed_count - checkpoint_signed_count,
+                completed_total - checkpoint_processed, (now - last_checkpoint_ms) / 1000u, cancelling))) {
+            coord.Set(Phase::snapshot);
+            auto job = std::make_unique<bbx::d3d12::BakeCheckpointJob>();
+            // Cache aggregates are coordinator-owned. No shared mutex is needed
+            // even for this copy; workers only move bounded completion records.
+            job->data.entries = entries;
+            job->data.blobs = blobs;
+            job->data.bindings_text = bindings_text;
+            job->signed_count = signed_count;
+            job->processed = completed_total;
+            job->quarantine_generation = quarantine_generation;
+            if (quarantine_generation != saved_quarantine_generation)
+                job->quarantine_text = quarantine.Serialize();
+            coord.Set(Phase::submit);
+            (void)checkpoint_writer.TrySubmit(job);
+        }
+        snap.phase = BakePhase::kCompiling;
+        snap.done = completed_total;
+        snap.total = static_cast<std::uint32_t>(unique_programs.size());
+        snap.signed_count = signed_count;
+        snap.refused_count = compile_refused;
+        snap.quarantined_count = quarantined_count;
+        snap.resumed_count = resumed_count;
+        snap.workers = workers;
+        snap.elapsed_seconds = elapsed_sec();
+        snap.current_name = current;
+        snap.detail = detail;
+        snap.pause_checkpoint_saved = cancelling && checkpoint_signed_count == signed_count &&
+            saved_quarantine_generation == quarantine_generation && !final_save_failed;
+        coord.Set(Phase::progress);
+        progress.Update(snap);  // coordinator only; no state/queue/I/O lock held
+        if (finished_workers.load(std::memory_order_acquire) == launched && !checkpoint_writer.Busy()) {
+            // Drain once more: a worker can publish between this iteration's
+            // Take() and its finished notification. Do not lose signed output.
+            bool remaining = false;
+            for (std::uint32_t w = 0; w < launched; ++w) {
+                auto pending = completed.Take(w);
+                if (pending) { completed.TryPut(w, pending); remaining = true; }
+            }
+            if (!remaining && (!cancelling ||
+                (signed_count == checkpoint_signed_count && saved_quarantine_generation == quarantine_generation) ||
+                final_save_failed)) break;
+        }
+        coord.Set(Phase::wait);
+        std::unique_lock<std::mutex> lock(wake_mu);
+        worker_changed.wait_for(lock, std::chrono::milliseconds(250), [&] {
+            return wake_generation.load(std::memory_order_acquire) != observed_generation;
+        });
     }
-
+    coord.Set(Phase::join);
+    for (auto& th : pool) th.join();
+    coord.Set(Phase::cleanup);
     (void)bbx::hostfs::Unlink(inflight_path);
-
     if (progress.CancelRequested()) {
-        if (!entries.empty()) {
-            std::lock_guard<std::mutex> lock(merge_mu);
-            save_checkpoint_locked();
-        }
         compiler.Unload();
         result.cancelled = true;
-        result.entries_written = signed_count;
+        result.entries_written = checkpoint_signed_count;
         result.resumed_count = resumed_count;
         result.refused_count = compile_refused;
         result.quarantined_count = quarantined_count;
         result.elapsed_seconds = elapsed_sec();
-        result.summary = "shader_baker: cancelled (" + std::to_string(signed_count) +
-                         " shaders saved in checkpoint for resume)";
+        result.summary = "shader_baker: cancelled (" + std::to_string(checkpoint_signed_count) + " shaders in checkpoint for resume)";
+        if (final_save_failed) result.summary += "; latest checkpoint WRITE FAILED";
+        if (worker_failed.load()) result.summary += "; worker exception or breadcrumb failure";
+        coord.Set(Phase::logging);
         LogMessage(Level::kInfo, "%s", result.summary.c_str());
         return result;
     }
+    coord.Set(Phase::final_write);
 
     // --- 6. Unload dxcompiler.dll + dxil.dll BEFORE writing & booting game ---
     compiler.Unload();
@@ -1506,25 +1791,172 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     return result;
 }
 
+namespace {
+
+// One probed folder: where it was, what the validator said, and how much the
+// cache in it holds when it said yes.
+struct CacheProbe {
+    std::string dir;
+    bool valid = false;
+    std::size_t stages = 0;
+    std::string why;
+};
+
+std::string JoinComponents(const std::string& root, const std::vector<std::string>& parts) {
+    std::string out = root;
+    for (const std::string& part : parts) out = bbx::hostfs::JoinPath(out, part);
+    return out;
+}
+
+// Every folder under `root` a baked triple may be in, in probe order: the fixed
+// layouts bbx::d3d12::CacheImportSubdirs names, then one level under each
+// parent (`bbxbox\cache\<serial>`, `cache\<serial>`), so a serial-named
+// subfolder from an older build is found without the user renaming anything.
+std::vector<std::string> CacheImportCandidates(const std::string& root) {
+    std::vector<std::string> candidates;
+    auto push_unique = [&candidates](const std::string& dir) {
+        for (const std::string& known : candidates) {
+            if (known == dir) return;
+        }
+        candidates.push_back(dir);
+    };
+    for (const std::vector<std::string>& parts : bbx::d3d12::CacheImportSubdirs()) {
+        push_unique(JoinComponents(root, parts));
+    }
+    for (const std::vector<std::string>& parent : bbx::d3d12::CacheImportParentDirs()) {
+        const std::string parent_dir = JoinComponents(root, parent);
+        std::vector<bbx::hostfs::DirEntry> children;
+        if (!bbx::hostfs::ListDir(parent_dir, &children)) continue;
+        for (const bbx::hostfs::DirEntry& child : children) {
+            if (child.is_dir) push_unique(bbx::hostfs::JoinPath(parent_dir, child.name));
+        }
+    }
+    return candidates;
+}
+
+}  // namespace
+
 bool SyncShaderCacheFiles(const std::string& src_dir, const std::string& dst_dir,
                           std::string* detail) {
     if (src_dir.empty() || dst_dir.empty()) {
         if (detail) *detail = "missing source or destination directory";
         return false;
     }
-    std::string report;
-    if (!ValidateCacheDir(src_dir, &report)) {
-        if (detail) *detail = "no valid shader cache found in " + src_dir;
+    return SyncShaderCacheFilesFromRoots({src_dir}, dst_dir, detail);
+}
+
+bool SyncShaderCacheFilesFromRoots(const std::vector<std::string>& src_roots,
+                                   const std::string& dst_dir, std::string* detail) {
+    if (src_roots.empty() || dst_dir.empty()) {
+        if (detail) *detail = "missing source or destination directory";
         return false;
     }
+    auto canon_key = [](const std::string& path) {
+        std::string key;
+        key.reserve(path.size());
+        for (char ch : path) {
+            if (ch == '/') ch = '\\';
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            key.push_back(ch);
+        }
+        while (key.size() > 1 && key.back() == '\\' && !(key.size() == 3 && key[1] == ':')) {
+            key.pop_back();
+        }
+        return key;
+    };
+    const std::string dst_key = canon_key(dst_dir);
+    std::vector<std::string> unique_candidates;
+    std::vector<std::string> seen_keys;
+    std::vector<std::string> active_roots;
+    for (const std::string& root : src_roots) {
+        if (root.empty()) continue;
+        active_roots.push_back(root);
+        for (const std::string& cand : CacheImportCandidates(root)) {
+            const std::string key = canon_key(cand);
+            if (key.empty() || key == dst_key) continue;
+            bool dup = false;
+            for (const std::string& known : seen_keys) {
+                if (known == key) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                seen_keys.push_back(key);
+                unique_candidates.push_back(cand);
+            }
+        }
+    }
+    if (active_roots.empty() || unique_candidates.empty()) {
+        if (detail) *detail = "no readable source root to search for shader cache";
+        return false;
+    }
+    {
+        std::string roots_log;
+        for (const std::string& r : active_roots) {
+            if (!roots_log.empty()) roots_log += ", ";
+            roots_log += r;
+        }
+        LogMessage(Level::kInfo, "usb: sync-cache probing %zu candidate dir(s) across %zu root(s): %s",
+                   unique_candidates.size(), active_roots.size(), roots_log.c_str());
+    }
+    // A backup arrives in whatever shape the person who made it chose: the
+    // launcher's own export puts the triple in the root, a manual copy of
+    // `LocalState\data` puts it one level down, and an older build wrote
+    // `bbxbox\cache\<serial>`. Probe them all across every root, say which one
+    // won and why each other one lost.
+    std::vector<CacheProbe> probes;
+    std::string report;
+    std::size_t stages = 0;
+    for (const std::string& candidate : unique_candidates) {
+        CacheProbe probe;
+        probe.dir = candidate;
+        probe.valid = ValidateCacheDir(candidate, &report, &stages, nullptr, &probe.why);
+        probe.stages = stages;
+        if (probe.valid) { probe.why = "ok"; }
+        probes.push_back(probe);
+        if (probes.back().valid) {
+            LogMessage(Level::kInfo, "usb: shader cache candidate %s: %s (%zu stage(s))",
+                       candidate.c_str(), probes.back().why.c_str(), probes.back().stages);
+        } else {
+            LogMessage(Level::kInfo, "usb: shader cache candidate %s: skipped (%s)",
+                       candidate.c_str(), probes.back().why.c_str());
+        }
+    }
+    // The largest cache wins when more than one folder validates: a partially
+    // written `data` copy must not shadow a complete backup one level over.
+    const CacheProbe* best_probe = nullptr;
+    for (const CacheProbe& probe : probes) {
+        if (!probe.valid) continue;
+        if (best_probe == nullptr || probe.stages > best_probe->stages) best_probe = &probe;
+    }
+    if (best_probe == nullptr) {
+        std::string roots_summary;
+        const std::size_t shown_roots = std::min<std::size_t>(active_roots.size(), 6);
+        for (std::size_t i = 0; i < shown_roots; ++i) {
+            if (!roots_summary.empty()) roots_summary += ", ";
+            roots_summary += active_roots[i];
+        }
+        if (active_roots.size() > shown_roots) {
+            roots_summary += " (+" + std::to_string(active_roots.size() - shown_roots) + " more)";
+        }
+        if (detail) {
+            *detail = "no valid shader cache found across " + roots_summary + " (" +
+                      std::to_string(probes.size()) + " folder(s) checked; see loader.log)";
+        }
+        return false;
+    }
+    LogMessage(Level::kInfo, "usb: importing the shader cache from %s (%zu stage(s))",
+               best_probe->dir.c_str(), best_probe->stages);
+    const std::string& from = best_probe->dir;
     (void)bbx::hostfs::MkDir(dst_dir, true);
 
-    const std::string src_cache = bbx::hostfs::JoinPath(src_dir, "bbx_shaders.cache");
+    const std::string src_cache = bbx::hostfs::JoinPath(from, "bbx_shaders.cache");
     std::string src_stamp = src_cache + ".stamp.txt";
     if (!bbx::hostfs::Exists(src_stamp)) {
-        src_stamp = bbx::hostfs::JoinPath(src_dir, "bbx_shaders.stamp");
+        src_stamp = bbx::hostfs::JoinPath(from, "bbx_shaders.stamp");
     }
-    const std::string src_paths = bbx::hostfs::JoinPath(src_dir, "bbx_shaders.paths");
+    const std::string src_paths = bbx::hostfs::JoinPath(from, "bbx_shaders.paths");
 
     const std::string dst_cache = bbx::hostfs::JoinPath(dst_dir, "bbx_shaders.cache");
     const std::string dst_stamp = dst_cache + ".stamp.txt";

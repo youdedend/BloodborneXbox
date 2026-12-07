@@ -39,6 +39,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
 #include <deque>
 #include <memory>
@@ -48,6 +49,11 @@
 #include <utility>
 #include <vector>
 
+#include "src/host/core/bbx_resource_caps.h"
+#include "src/host/d3d12/bbx_cache.h"
+#include "src/host/d3d12/bbx_gpu_watch.h"
+#include "src/host/d3d12/bbx_present.h"
+#include "xbox/platform/boot_guard.h"
 #include "xbox/platform/boot_steps.h"
 #include "xbox/platform/d3d12_session.h"
 #include "xbox/platform/display.h"
@@ -65,6 +71,7 @@
 #include "xbox/platform/shader_baker.h"
 #include "xbox/platform/storage.h"
 #include "xbox/platform/ux.h"
+#include "xbox/platform/wifi_log_server.h"
 
 namespace {
 
@@ -117,6 +124,7 @@ struct Session {
 
     std::string usb_token;
     std::string patch_token;
+    std::vector<std::string> discovered_dumps;
     // The only renderer: device, 4K swapchain, pipelines, replay and the HUD. A
     // failed creation leaves it null, which the launcher survives (the window stays
     // up and the gate line keeps printing); there is no SDL renderer to fall to.
@@ -146,6 +154,163 @@ std::atomic<const char*> g_ui_blocker{"none"};
 // std::string that ui-main is assigning.
 std::atomic<const char*> g_display_fault{""};
 std::atomic<std::uint64_t> g_present_count{0};
+std::atomic<bool> g_guest_launching{false};
+std::atomic<std::uint64_t> g_hang_exit_started_ms{0};
+// Lock-free monotonic GetTickCount64() stamps (low bit set when initialized)
+// read exclusively by the dedicated HIGHEST-priority lock-free watchdog thread.
+std::atomic<std::uint64_t> g_last_present_tick_ms{0};
+std::atomic<std::uint64_t> g_last_ui_heartbeat_ms{0};
+
+// Strict Xbox CPU affinity partitioning (Core 0 = watchdog + dead-man switch,
+// Core 1 = UI/Present + telemetry, remaining capped cores = guest + background
+// host workers). Updated atomically on startup and again after LoadSettings().
+std::atomic<std::uint64_t> g_process_core_mask{0};
+std::atomic<std::uint64_t> g_os_ui_core_mask{0};
+std::atomic<std::uint64_t> g_watchdog_core_mask{0};
+std::atomic<std::uint64_t> g_ui_core_mask{0};
+std::atomic<std::uint64_t> g_guest_core_mask{0};
+std::atomic<std::uint32_t> g_cpu_partition_gen{0};
+
+// [xbox] resource caps loaded from bbxbox.ini (safe Series S defaults).
+std::uint32_t g_xbox_reserve_os_cores = bbx::core::kDefaultReserveOsCores;
+std::uint32_t g_xbox_guest_max_cores = bbx::core::kDefaultGuestMaxCores;
+std::uint32_t g_xbox_max_cp_backlog = bbx::core::kDefaultMaxCpBacklog;
+std::uint64_t g_xbox_max_present_ms_abort = bbx::core::kDefaultMaxPresentMsAbort;
+bbx::core::PresentLatencyTripwire g_present_tripwire{bbx::core::kDefaultMaxPresentMsAbort};
+
+void SetWatchdogPriorityCurrentThread() {
+    if (!::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)) {
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+void ApplyCpuPartition(std::uint32_t reserve_os_cores, std::uint32_t guest_max_cores,
+                       bool pin_caller_as_ui, bool log_result) {
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    std::uint64_t raw_mask = 0;
+    if (::GetProcessAffinityMask(::GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0) {
+        raw_mask = static_cast<std::uint64_t>(proc_mask);
+    } else {
+        SYSTEM_INFO info{};
+        ::GetSystemInfo(&info);
+        const DWORD n = info.dwNumberOfProcessors > 64u ? 64u : info.dwNumberOfProcessors;
+        raw_mask = (n == 64u) ? ~0ull : ((n > 0u) ? ((1ull << n) - 1ull) : 1ull);
+    }
+    const bbx::core::CpuAffinityPartition part =
+        bbx::core::ComputeCpuAffinityPartition(raw_mask, reserve_os_cores, guest_max_cores);
+    g_process_core_mask.store(part.process_mask, std::memory_order_relaxed);
+    g_os_ui_core_mask.store(part.os_ui_mask, std::memory_order_relaxed);
+    g_watchdog_core_mask.store(part.watchdog_mask, std::memory_order_relaxed);
+    g_ui_core_mask.store(part.ui_mask, std::memory_order_relaxed);
+    g_guest_core_mask.store(part.guest_core_mask, std::memory_order_release);
+    bbx::winpthreads::ConfigureGuestAffinity(part.guest_core_mask);
+    g_cpu_partition_gen.fetch_add(1u, std::memory_order_release);
+
+    if (pin_caller_as_ui && part.ui_mask != 0) {
+        (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                      static_cast<DWORD_PTR>(part.ui_mask));
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    if (log_result) {
+        bbx::platform::LogMirroredMessage(
+            bbx::platform::Level::kInfo,
+            "xbox cpu partition: total=%u process_mask=0x%llx os_ui_mask=0x%llx "
+            "(reserved=%u, watchdog_mask=0x%llx, ui_mask=0x%llx) "
+            "guest_core_mask=0x%llx (guest_cores=%u, cap=%u, reserve_req=%u)",
+            static_cast<unsigned>(part.total_cores),
+            static_cast<unsigned long long>(part.process_mask),
+            static_cast<unsigned long long>(part.os_ui_mask),
+            static_cast<unsigned>(part.reserved_cores),
+            static_cast<unsigned long long>(part.watchdog_mask),
+            static_cast<unsigned long long>(part.ui_mask),
+            static_cast<unsigned long long>(part.guest_core_mask),
+            static_cast<unsigned>(part.guest_cores),
+            static_cast<unsigned>(guest_max_cores),
+            static_cast<unsigned>(reserve_os_cores));
+    }
+}
+
+[[nodiscard]] bool GuestActiveForWatchdog() {
+    return bbx::bridge::Running() || g_guest_launching.load(std::memory_order_acquire);
+}
+
+// Immediately halt non-emergency log writes, flush LocalState loader.log and
+// errors.log ONCE via FlushFileBuffers, attempt a single non-blocking-lock USB
+// mirror flush, and terminate with exit code 1 without waiting on guest threads
+// or destroying D3D12 objects. If a first thread stalls >= 350 ms in USB flush,
+// a second caller (e.g. telemetry thread) skips USB and terminates directly.
+void EmergencyExitOnGpuHang(const char* reason, const char* detail) {
+    const std::uint64_t now_ms = static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
+    std::uint64_t expected = 0;
+    if (!g_hang_exit_started_ms.compare_exchange_strong(expected, now_ms,
+                                                        std::memory_order_acq_rel)) {
+        if (now_ms >= expected && (now_ms - expected) >= 350ull) {
+            ::TerminateProcess(::GetCurrentProcess(), 1u);
+            std::_Exit(1);
+        }
+        return;
+    }
+    bbx::platform::LogEmergencyHalt();
+
+    char block[4096];
+    const unsigned long long ms = static_cast<unsigned long long>(bbx::platform::LogElapsedMs());
+    const char* ui_phase = g_session.gpu ? g_session.gpu->PresentPhase() : "no-gpu";
+    const char* gpu_owner = g_session.gpu ? g_session.gpu->GpuMutexOwner() : "no-gpu";
+    const int n = std::snprintf(
+        block, sizeof(block),
+        "[%7llu.%03llu E] %s (ui_phase=%s, gpu_mutex=%s); flushing logs and terminating immediately (code 1) to protect Xbox console\n",
+        ms / 1000ull, ms % 1000ull,
+        reason != nullptr ? reason : "watchdog: D3D12 GPU hung/lost", ui_phase, gpu_owner);
+    std::size_t off = (n > 0 && static_cast<std::size_t>(n) < sizeof(block))
+                          ? static_cast<std::size_t>(n)
+                          : 0;
+    if (detail != nullptr && detail[0] != '\0' && off + 1 < sizeof(block)) {
+        const std::size_t dlen = std::strlen(detail);
+        const int d = std::snprintf(block + off, sizeof(block) - off, "%s%s", detail,
+                                    (dlen > 0 && detail[dlen - 1] == '\n') ? "" : "\n");
+        if (d > 0) {
+            const std::size_t avail = sizeof(block) - off - 1;
+            off += static_cast<std::size_t>(d) < avail ? static_cast<std::size_t>(d) : avail;
+        }
+    } else if (g_session.gpu != nullptr && off + 1 < sizeof(block)) {
+        char health_desc[256];
+        (void)g_session.gpu->FormatHealthTo(health_desc, sizeof(health_desc),
+                                            /*non_blocking=*/true);
+        const int h = std::snprintf(block + off, sizeof(block) - off, "%s\n", health_desc);
+        if (h > 0) {
+            const std::size_t avail = sizeof(block) - off - 1;
+            off += static_cast<std::size_t>(h) < avail ? static_cast<std::size_t>(h) : avail;
+        }
+        if (off + 1 < sizeof(block)) {
+            off += g_session.gpu->FormatSubmitRingTo(block + off, sizeof(block) - off,
+                                                     /*non_blocking=*/true);
+        }
+    }
+    (void)off;
+    // Write LocalState ONLY (skip USB E: mirror in emergency exit so a stalled
+    // removable drive can never block termination). Even if LocalState flush
+    // stalls under kernel pressure, the separate Core-0 TIME_CRITICAL
+    // ScopedDeadManThread terminates unconditionally after 350 ms.
+    bbx::platform::LogEmergencyWriteLocal(block);
+    ::TerminateProcess(::GetCurrentProcess(), 1u);
+    std::_Exit(1);
+}
+
+void OnGpuHangCallback(void* /*user*/, const char* detail) {
+    if (GuestActiveForWatchdog()) {
+        EmergencyExitOnGpuHang("watchdog: D3D12 GPU hung/lost (gpu_watch latched)", detail);
+    }
+}
+
+// The zero-PC log page. Process lifetime, started once the first frame is up and
+// stopped on the way out; the ini's `[debug] wifi_log` decides whether it runs.
+bbx::platform::WifiLogServer g_wifi_log;
+
+// No pad in the room while the guest is running. The game keeps its own threads,
+// so this cannot pause it the way the title's own menu would; what it can do is
+// stop feeding it input (a disconnected pad reads as a stuck stick otherwise) and
+// put the reason on the TV. Cleared the moment a pad comes back.
+std::atomic<bool> g_controller_lost{false};
 
 // Physical USB keyboard queue populated by CoreWindow::CharacterReceived / KeyDown
 // and drained on ui-main for Hunter Name IME and menu navigation.
@@ -216,7 +381,12 @@ bbx::platform::BootStepTracker& Steps() {
 
 void OnBootAtExit() noexcept {
     try {
+        g_wifi_log.Stop();
         Steps().Shutdown("atexit");
+        // Reaching a clean exit is proof enough that this launch did not crash, so
+        // the crash-loop guard forgets it. A launch that dies does not get here:
+        // that asymmetry is the whole mechanism (boot_guard.h).
+        bbx::platform::Guard().Clear();
         bbx::platform::LogFlush();
         bbx::platform::LogClose();
     } catch (...) {
@@ -368,60 +538,93 @@ public:
               } catch (const winrt::hresult_error&) {
               }
               const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
-              (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+              // Pin periodic WinRT/USB/toolhelp telemetry to the dedicated UI
+              // core (Core 1) at ABOVE_NORMAL; ScopedWatchdogThread and
+              // ScopedDeadManThread own Core 0 at TIME_CRITICAL so WinRT IPC or
+              // USB log writes can never stall GPU-hang or UI-freeze detection.
+              std::uint32_t seen_part_gen = 0;
+              auto sync_affinity = [&]() {
+                  const std::uint32_t gen = g_cpu_partition_gen.load(std::memory_order_acquire);
+                  if (gen != seen_part_gen) {
+                      seen_part_gen = gen;
+                      const std::uint64_t mask = g_ui_core_mask.load(std::memory_order_relaxed);
+                      if (mask != 0) {
+                          (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                                        static_cast<DWORD_PTR>(mask));
+                      }
+                  }
+              };
+              sync_affinity();
+              (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
               (void)pthread_setname_np(pthread_self(), "telemetry");
               Steps().RegisterThread(tid, "telemetry");
 
               bbx::platform::StallWatchdog watchdog(
                   Steps(),
                   [](bbx::platform::Level level, const std::string& line) {
-                      bbx::platform::LogMirroredMessage(level, "%s", line.c_str());
+                      if (g_session.bake_progress.telemetry.active.load() && line.starts_with("telemetry:"))
+                          bbx::platform::LogIndependentTelemetry(line.c_str());
+                      else
+                          bbx::platform::LogMirroredMessage(level, "%s", line.c_str());
                   },
                   []() { return bbx::platform::LogRecentLines(); },
                   []() { return SnapshotProcessThreads(); },
                   g_present_count.load(std::memory_order_relaxed),
                   /*threshold_samples=*/2);
 
-              std::uint64_t seconds_elapsed = 0;
+              std::int64_t telemetry_accum_ms = 0;
+              const std::int64_t telemetry_period_ms =
+                  static_cast<std::int64_t>(bbx::platform::kTelemetryPeriodSeconds) * 1000;
               std::uint64_t last_sample_presents = g_present_count.load(std::memory_order_relaxed);
               unsigned slow_fps_samples = 0;
               auto last_tick = std::chrono::steady_clock::now();
               std::unique_lock<std::mutex> lock(mu_);
               while (!cv_.wait_for(
-                  lock, std::chrono::seconds(1),
+                  lock, std::chrono::milliseconds(250),
                   [this]() { return stop_; })) {
                   lock.unlock();
+                  sync_affinity();
                   const auto now = std::chrono::steady_clock::now();
                   const auto tick_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                            now - last_tick)
                                            .count();
                   last_tick = now;
-                  ++seconds_elapsed;
-                  // If a 1-second sleep on a THREAD_PRIORITY_HIGHEST thread was
-                  // delayed by >=6 seconds while Bloodborne is running, the Xbox
-                  // kernel is thrashing physical memory/pagefile; exit immediately
-                  // before the OS shell locks up.
-                  if (bbx::bridge::Running() && tick_ms >= 6000) {
-                      bbx::platform::LogMirroredMessage(
-                          bbx::platform::Level::kError,
-                          "watchdog: OS thrashing detected (1s HIGHEST tick took %lld ms); exiting cleanly to protect Xbox console",
-                          static_cast<long long>(tick_ms));
-                      bbx::platform::LogFlush();
-                      ::TerminateProcess(::GetCurrentProcess(), 4u);
+                  if (tick_ms > 0) telemetry_accum_ms += tick_ms;
+                  // Backup hard exit: if another thread latched a GPU hang or
+                  // crash fault report and stalled inside USB FlushFileBuffers,
+                  // terminate right away (LocalState logs are already flushed).
+                  const std::uint64_t now_tick =
+                      static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
+                  const std::uint64_t hang_started =
+                      g_hang_exit_started_ms.load(std::memory_order_acquire);
+                  if (hang_started != 0 && now_tick >= hang_started &&
+                      (now_tick - hang_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
                   }
-                  // If the D3D12 device has been marked hung/lost while the
-                  // guest is running (even if ui-main is blocked inside DXGI
-                  // Present), exit immediately so the Xbox shell never freezes.
-                  if (bbx::bridge::Running() && g_session.gpu != nullptr &&
-                      g_session.gpu->DeviceLost()) {
-                      bbx::platform::LogMirroredMessage(
-                          bbx::platform::Level::kError,
-                          "watchdog: D3D12 GPU hung/lost while guest is running; exiting cleanly to protect Xbox console");
-                      bbx::platform::LogFlush();
-                      ::TerminateProcess(::GetCurrentProcess(), 3u);
+                  const std::uint64_t log_halt_started = bbx::platform::LogEmergencyStartedMs();
+                  if (log_halt_started != 0 && now_tick >= log_halt_started &&
+                      (now_tick - log_halt_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
                   }
-                  if (seconds_elapsed % bbx::platform::kTelemetryPeriodSeconds == 0) {
-                      const bbx::platform::TelemetrySample sample = QueryTelemetrySample();
+                  // Non-blocking fallback poll (primary polling lives in
+                  // ScopedWatchdogThread with zero mutex/WinRT/log calls).
+                  if (GuestActiveForWatchdog() && g_session.gpu != nullptr) {
+                      g_session.gpu->PollHealthLockFree();
+                      if (g_session.gpu->DeviceLost()) {
+                          EmergencyExitOnGpuHang(
+                              "watchdog: D3D12 GPU hung/lost while guest is running", nullptr);
+                      }
+                  }
+                  if (telemetry_accum_ms >= telemetry_period_ms) {
+                      telemetry_accum_ms = 0;
+                      bbx::platform::TelemetrySample sample = QueryTelemetrySample();
+                      if (g_session.bake_progress.telemetry.active.load()) {
+                          char bake[900];
+                          g_session.bake_progress.telemetry.Format(bake, sizeof(bake));
+                          sample.bake_detail = bake;
+                      }
                       const bool stalled = watchdog.OnSample(sample);
                       const std::uint64_t delta_presents =
                           sample.presents >= last_sample_presents
@@ -434,17 +637,14 @@ public:
                           slow_fps_samples = 0;
                       }
                       if (bbx::bridge::Running() && (stalled || slow_fps_samples >= 2u)) {
-                          const char* ui_phase = g_session.gpu ? g_session.gpu->PresentPhase() : "no-gpu";
-                          const char* gpu_owner = g_session.gpu ? g_session.gpu->GpuMutexOwner() : "no-gpu";
-                          bbx::platform::LogMirroredMessage(
-                              bbx::platform::Level::kError,
-                              "watchdog: presents stalled/crawling (delta=%llu in 5s, ram=%llu/%llu MiB, ui_phase=%s, gpu_mutex=%s); exiting cleanly to protect Xbox console",
+                          char stall_msg[256];
+                          std::snprintf(
+                              stall_msg, sizeof(stall_msg),
+                              "watchdog: presents stalled/crawling (delta=%llu in 5s, ram=%llu/%llu MiB)",
                               static_cast<unsigned long long>(delta_presents),
                               static_cast<unsigned long long>(sample.used_mib),
-                              static_cast<unsigned long long>(sample.limit_mib),
-                              ui_phase, gpu_owner);
-                          bbx::platform::LogFlush();
-                          ::TerminateProcess(::GetCurrentProcess(), 2u);
+                              static_cast<unsigned long long>(sample.limit_mib));
+                          EmergencyExitOnGpuHang(stall_msg, nullptr);
                       }
                   }
                   lock.lock();
@@ -471,6 +671,203 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     bool stop_ = false;
+    std::thread thread_;
+};
+
+// Dedicated 2nd-stage dead-man's-switch thread pinned to Core 0 at
+// THREAD_PRIORITY_TIME_CRITICAL (fallback HIGHEST). Performs ZERO I/O, ZERO
+// locks, ZERO WinRT, ZERO logging, and ZERO heap allocation — its sole job is
+// to terminate the process within 350 ms if ScopedWatchdogThread, ui-main, or
+// FatalFlushAndTerminate() ever blocks inside disk/USB FlushFileBuffers during
+// an emergency shutdown.
+class ScopedDeadManThread {
+public:
+    ScopedDeadManThread()
+        : thread_([this]() {
+              std::uint32_t seen_part_gen = 0;
+              auto sync_affinity = [&]() {
+                  const std::uint32_t gen = g_cpu_partition_gen.load(std::memory_order_acquire);
+                  if (gen != seen_part_gen) {
+                      seen_part_gen = gen;
+                      const std::uint64_t mask =
+                          g_watchdog_core_mask.load(std::memory_order_relaxed);
+                      if (mask != 0) {
+                          (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                                        static_cast<DWORD_PTR>(mask));
+                      }
+                  }
+              };
+              sync_affinity();
+              SetWatchdogPriorityCurrentThread();
+              (void)pthread_setname_np(pthread_self(), "deadman");
+
+              while (!stop_.load(std::memory_order_acquire)) {
+                  ::Sleep(100);
+                  if (stop_.load(std::memory_order_acquire)) break;
+                  sync_affinity();
+                  const std::uint64_t now_ms =
+                      static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
+                  const std::uint64_t hang_started =
+                      g_hang_exit_started_ms.load(std::memory_order_acquire);
+                  if (hang_started != 0 && now_ms >= hang_started &&
+                      (now_ms - hang_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
+                  }
+                  const std::uint64_t log_halt_started =
+                      bbx::platform::LogEmergencyStartedMs();
+                  if (log_halt_started != 0 && now_ms >= log_halt_started &&
+                      (now_ms - log_halt_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
+                  }
+              }
+          }) {}
+
+    ~ScopedDeadManThread() { Stop(); }
+    ScopedDeadManThread(const ScopedDeadManThread&) = delete;
+    ScopedDeadManThread& operator=(const ScopedDeadManThread&) = delete;
+
+    void Stop() {
+        stop_.store(true, std::memory_order_release);
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+// Dedicated 100% lock-free, allocation-free, WinRT-free hardware freeze
+// watchdog pinned to Core 0 at THREAD_PRIORITY_TIME_CRITICAL (fallback HIGHEST).
+// Unlike ScopedTelemetryThread, this loop NEVER touches log_mutex, SRWLock,
+// std::mutex, condition_variable, WinRT MemoryManager IPC,
+// CreateToolhelp32Snapshot, Steps(), or the C++ heap. If emergency log flushing
+// inside EmergencyExitOnGpuHang ever stalls, ScopedDeadManThread (separate
+// Core-0 thread with zero I/O) kills the process after 350 ms.
+class ScopedWatchdogThread {
+public:
+    ScopedWatchdogThread()
+        : thread_([this]() {
+              std::uint32_t seen_part_gen = 0;
+              auto sync_affinity = [&]() {
+                  const std::uint32_t gen = g_cpu_partition_gen.load(std::memory_order_acquire);
+                  if (gen != seen_part_gen) {
+                      seen_part_gen = gen;
+                      const std::uint64_t mask =
+                          g_watchdog_core_mask.load(std::memory_order_relaxed);
+                      if (mask != 0) {
+                          (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                                        static_cast<DWORD_PTR>(mask));
+                      }
+                  }
+              };
+              sync_affinity();
+              SetWatchdogPriorityCurrentThread();
+              (void)pthread_setname_np(pthread_self(), "watchdog");
+              std::uint64_t last_tick_ms =
+                  static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
+              bool ui_armed = false;
+              std::uint64_t armed_since_ms = 0;
+
+              while (!stop_.load(std::memory_order_acquire)) {
+                  ::Sleep(250);
+                  if (stop_.load(std::memory_order_acquire)) break;
+                  sync_affinity();
+
+                  const std::uint64_t now_ms =
+                      static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
+                  const std::uint64_t tick_ms =
+                      now_ms >= last_tick_ms ? (now_ms - last_tick_ms) : 0;
+                  last_tick_ms = now_ms;
+
+                  // 1. 350 ms backup kill if EmergencyExitOnGpuHang or
+                  //    FatalFlushAndTerminate stalls inside USB FlushFileBuffers.
+                  const std::uint64_t hang_started =
+                      g_hang_exit_started_ms.load(std::memory_order_acquire);
+                  if (hang_started != 0 && now_ms >= hang_started &&
+                      (now_ms - hang_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
+                  }
+                  const std::uint64_t log_halt_started =
+                      bbx::platform::LogEmergencyStartedMs();
+                  if (log_halt_started != 0 && now_ms >= log_halt_started &&
+                      (now_ms - log_halt_started) >= 350ull) {
+                      ::TerminateProcess(::GetCurrentProcess(), 1u);
+                      std::_Exit(1);
+                  }
+
+                  const bool guest_active = GuestActiveForWatchdog();
+                  // 2. OS memory/pagefile thrash detector (250 ms sleep delayed >= 6 s).
+                  if (guest_active && tick_ms >= 6000ull) {
+                      char thrash_msg[192];
+                      std::snprintf(
+                          thrash_msg, sizeof(thrash_msg),
+                          "watchdog: OS thrashing detected (HIGHEST tick took %llu ms)",
+                          static_cast<unsigned long long>(tick_ms));
+                      EmergencyExitOnGpuHang(thrash_msg, nullptr);
+                  }
+
+                  // 3. 100% lock-free gpu_watch fence progress poll (1,500 ms hang cap).
+                  if (guest_active && g_display_ready.load(std::memory_order_acquire) &&
+                      g_session.gpu != nullptr) {
+                      g_session.gpu->PollHealthLockFree();
+                      if (g_session.gpu->DeviceLost()) {
+                          EmergencyExitOnGpuHang(
+                              "watchdog: D3D12 GPU hung/lost while guest is running", nullptr);
+                      }
+                  }
+
+                  // 4. 100% lock-free UI heartbeat & present stall check (>3,000 ms
+                  //    while guest is running and app is visible). Floor both
+                  //    timestamps on arming so guest start or Guide resume never
+                  //    triggers a false positive.
+                  const bool visible = g_app_visible.load(std::memory_order_acquire);
+                  if (guest_active && visible) {
+                      if (!ui_armed) {
+                          ui_armed = true;
+                          armed_since_ms = now_ms;
+                      }
+                      const std::uint64_t last_hb =
+                          g_last_ui_heartbeat_ms.load(std::memory_order_acquire);
+                      const std::uint64_t last_pres =
+                          g_last_present_tick_ms.load(std::memory_order_acquire);
+                      const bbx::d3d12::UiPresentWatchdogVerdict v =
+                          bbx::d3d12::EvaluateUiPresentWatchdog(now_ms, last_hb, last_pres,
+                                                                armed_since_ms);
+                      if (v.stalled) {
+                          char stall_msg[256];
+                          std::snprintf(
+                              stall_msg, sizeof(stall_msg),
+                              "watchdog: UI/present stalled >%llu ms (ui_silent=%llu ms, "
+                              "present_silent=%llu ms, presents=%llu)",
+                              static_cast<unsigned long long>(
+                                  bbx::d3d12::kUiPresentWatchdogMs),
+                              static_cast<unsigned long long>(v.ui_silent_ms),
+                              static_cast<unsigned long long>(v.present_silent_ms),
+                              static_cast<unsigned long long>(
+                                  g_present_count.load(std::memory_order_relaxed)));
+                          EmergencyExitOnGpuHang(stall_msg, nullptr);
+                      }
+                  } else {
+                      ui_armed = false;
+                      armed_since_ms = 0;
+                  }
+              }
+          }) {}
+
+    ~ScopedWatchdogThread() { Stop(); }
+    ScopedWatchdogThread(const ScopedWatchdogThread&) = delete;
+    ScopedWatchdogThread& operator=(const ScopedWatchdogThread&) = delete;
+
+    void Stop() {
+        stop_.store(true, std::memory_order_release);
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    std::atomic<bool> stop_{false};
     std::thread thread_;
 };
 
@@ -741,6 +1138,9 @@ void SaveLayoutSettings() {
     (void)bbx::platform::IniSet(g_session.ini_text, "video", "render_res_mode",
                                 std::to_string(std::clamp(g_session.model.render_res_mode, 0, 3)));
     (void)bbx::platform::IniSet(g_session.ini_text, "video", "vsync", g_session.model.vsync ? "1" : "0");
+    (void)bbx::platform::IniSet(g_session.ini_text, "video", "allow_tearing",
+                                g_session.model.allow_tearing ? "1" : "0");
+    (void)bbx::platform::IniSet(g_session.ini_text, "video", "pacing_v2", "1");
     (void)bbx::platform::IniSet(g_session.ini_text, "video", "sharp_upscale",
                                 g_session.model.sharp_upscale ? "1" : "0");
     (void)bbx::platform::IniSet(g_session.ini_text, "video", "perf_hud",
@@ -845,6 +1245,43 @@ void RefreshLauncher(bool probe_storage = false) {
     g_session.model.Rebuild();
 }
 
+// Zero-PC diagnostics: the log page on the LAN. Called once, after the first
+// frame has been presented and after bbxbox.ini has been read, so `[debug]
+// wifi_log` is honoured and nothing here can delay frame 1. A bind failure is one
+// logged line, never a launcher that does not come up.
+void StartWifiLogOnce() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        if (!bbx::platform::IniFlag(g_session.ini, "debug.wifi_log", true)) {
+            bbx::platform::LogMessage(bbx::platform::Level::kInfo,
+                                      "wifi log: disabled in bbxbox.ini ([debug] wifi_log=0)");
+            return;
+        }
+        const int port = ParseIntClamped(
+            bbx::platform::IniGet(g_session.ini, "debug.wifi_log_port", "8080"), 8080, 1024, 65535);
+        std::string why;
+        if (!g_wifi_log.Start(bbx::platform::Paths().local_state,
+                              static_cast<std::uint16_t>(port), &why)) {
+            // The reason names the capability when that is what is missing: this is
+            // the one place where "the manifest is wrong" is a run-time answer.
+            bbx::platform::LogMirroredMessage(bbx::platform::Level::kWarn,
+                                              "wifi log: not started (%s)", why.c_str());
+            return;
+        }
+        bbx::platform::LogMirroredMessage(bbx::platform::Level::kInfo,
+                                          "wifi log: serving on %s (addresses: %s)",
+                                          g_wifi_log.LogsUrl().c_str(),
+                                          g_wifi_log.Addresses().c_str());
+        // On the TV too: the page is only useful if the player knows it exists. A
+        // banner that is already saying something more urgent (safe mode) keeps it.
+        if (g_session.model.status_banner.empty()) {
+            g_session.model.status_banner =
+                "Log page: " + g_wifi_log.LogsUrl() + " (open it on a phone on this Wi-Fi)";
+            g_session.model.Rebuild();
+        }
+    });
+}
+
 void StartShaderBake(bool start_after, bool force_rebuild) {
     if (g_session.baking || g_session.usb_sync_running) return;
     if (!g_session.layout.layout_ok() || g_session.layout.base_path.empty()) {
@@ -865,8 +1302,9 @@ void StartShaderBake(bool start_after, bool force_rebuild) {
     }
     bake_req.eboot = eboot_dir + "\\eboot.bin";
     bake_req.out_dir = data_dir;
-    bake_req.max_workers = 0;  // auto (up to 4 DXC worker threads)
+    bake_req.max_workers = 0;  // auto (up to 2 translation workers; serialized DXC)
     bake_req.force_rebuild = force_rebuild;
+    bake_req.worker_affinity_mask = g_guest_core_mask.load(std::memory_order_acquire);
 
     bbx::platform::LogMirroredMessage(
         bbx::platform::Level::kInfo,
@@ -882,6 +1320,12 @@ void StartShaderBake(bool start_after, bool force_rebuild) {
     RefreshLauncher();
 
     g_session.bake_thread = std::thread([bake_req]() {
+        // Pin background shader-baker off OS/UI/watchdog cores at LOWEST priority.
+        const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+        if (gmask != 0) {
+            (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+        }
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
         (void)pthread_setname_np(pthread_self(), "shader-baker");
         Steps().RegisterThread(tid, "shader-baker");
@@ -900,8 +1344,50 @@ enum class UsbTaskKind {
 
 void StartUsbTask(UsbTaskKind kind) {
     if (g_session.usb_sync_running || g_session.baking) return;
-    if (g_session.layout.base_path.empty()) {
+
+    std::vector<std::string> import_roots;
+    if (kind == UsbTaskKind::kSyncCacheFromUsb) {
+        std::vector<std::string> extra;
+        const std::string ini_dump = bbx::platform::IniGet(g_session.ini, "dump.path", "");
+        if (!ini_dump.empty()) extra.push_back(ini_dump);
+        const std::string ini_patch = bbx::platform::IniGet(g_session.ini, "dump.patch_path", "");
+        if (!ini_patch.empty()) extra.push_back(ini_patch);
+        if (!g_session.usb_token.empty()) {
+            std::string granted;
+            if (bbx::platform::ResolveGrant(g_session.usb_token, granted) && !granted.empty()) {
+                extra.push_back(std::move(granted));
+            }
+        }
+        if (!g_session.patch_token.empty()) {
+            std::string granted_patch;
+            if (bbx::platform::ResolveGrant(g_session.patch_token, granted_patch) &&
+                !granted_patch.empty()) {
+                extra.push_back(std::move(granted_patch));
+            }
+        }
+        for (const std::string& disc : g_session.discovered_dumps) {
+            if (!disc.empty()) extra.push_back(disc);
+        }
+        for (const std::string& cand : bbx::platform::CandidateDumpRoots()) {
+            if (!cand.empty()) extra.push_back(cand);
+        }
+        const std::string primary_dump = g_session.layout.CanRunPatched()
+                                             ? g_session.layout.patch_path
+                                             : g_session.layout.base_path;
+        const std::string secondary_dump = (primary_dump == g_session.layout.base_path)
+                                               ? g_session.layout.patch_path
+                                               : g_session.layout.base_path;
+        import_roots =
+            bbx::d3d12::BuildCacheImportRoots(primary_dump, secondary_dump, extra);
+    }
+
+    if (kind != UsbTaskKind::kSyncCacheFromUsb && g_session.layout.base_path.empty()) {
         g_session.model.status_banner = "Pick a USB dump folder first to enable USB sync/backup.";
+        RefreshLauncher();
+        return;
+    }
+    if (kind == UsbTaskKind::kSyncCacheFromUsb && import_roots.empty()) {
+        g_session.model.status_banner = "Pick a USB dump folder first to import shader cache.";
         RefreshLauncher();
         return;
     }
@@ -925,31 +1411,38 @@ void StartUsbTask(UsbTaskKind kind) {
     g_session.model.status_banner = label;
     RefreshLauncher();
 
-    g_session.usb_sync_thread = std::thread([kind, local_state, data_dir, usb_root]() {
-        const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
-        (void)pthread_setname_np(pthread_self(), "usb-sync");
-        Steps().RegisterThread(tid, "usb-sync");
-        std::string detail;
-        bool ok = false;
-        switch (kind) {
-        case UsbTaskKind::kSyncCacheToUsb:
-            ok = bbx::platform::SyncShaderCacheFiles(data_dir, usb_root, &detail);
-            break;
-        case UsbTaskKind::kSyncCacheFromUsb:
-            ok = bbx::platform::SyncShaderCacheFiles(usb_root, data_dir, &detail);
-            break;
-        case UsbTaskKind::kBackupSavesToUsb:
-            ok = bbx::platform::BackupSavesAndLogsToUsb(local_state, data_dir, usb_root, &detail);
-            break;
-        case UsbTaskKind::kRestoreSavesFromUsb:
-            ok = bbx::platform::RestoreSavesFromUsb(usb_root, data_dir, &detail);
-            break;
-        }
-        g_session.usb_sync_ok = ok;
-        g_session.usb_sync_message = detail;
-        Steps().UnregisterThread(tid);
-        g_session.usb_sync_finished.store(true, std::memory_order_release);
-    });
+    g_session.usb_sync_thread = std::thread(
+        [kind, local_state, data_dir, usb_root, import_roots = std::move(import_roots)]() {
+            const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+            if (gmask != 0) {
+                (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                              static_cast<DWORD_PTR>(gmask));
+            }
+            (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
+            (void)pthread_setname_np(pthread_self(), "usb-sync");
+            Steps().RegisterThread(tid, "usb-sync");
+            std::string detail;
+            bool ok = false;
+            switch (kind) {
+            case UsbTaskKind::kSyncCacheToUsb:
+                ok = bbx::platform::SyncShaderCacheFiles(data_dir, usb_root, &detail);
+                break;
+            case UsbTaskKind::kSyncCacheFromUsb:
+                ok = bbx::platform::SyncShaderCacheFilesFromRoots(import_roots, data_dir, &detail);
+                break;
+            case UsbTaskKind::kBackupSavesToUsb:
+                ok = bbx::platform::BackupSavesAndLogsToUsb(local_state, data_dir, usb_root, &detail);
+                break;
+            case UsbTaskKind::kRestoreSavesFromUsb:
+                ok = bbx::platform::RestoreSavesFromUsb(usb_root, data_dir, &detail);
+                break;
+            }
+            g_session.usb_sync_ok = ok;
+            g_session.usb_sync_message = detail;
+            Steps().UnregisterThread(tid);
+            g_session.usb_sync_finished.store(true, std::memory_order_release);
+        });
 }
 
 void PollUsbSync() {
@@ -969,15 +1462,32 @@ void LaunchGuestAsync(bbx::bridge::GuestRequest req, bool clear_banner_on_ok) {
     if (g_session.launching || bbx::bridge::Running()) return;
     if (g_session.launch_thread.joinable()) g_session.launch_thread.join();
     g_session.launching = true;
+    g_guest_launching.store(true, std::memory_order_release);
     g_session.launch_finished.store(false, std::memory_order_relaxed);
     g_session.launch_ok = false;
     g_session.launch_clear_banner = clear_banner_on_ok;
     g_session.launch_thread = std::thread([req = std::move(req)]() {
+        const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+        if (gmask != 0) {
+            (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+        }
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         const std::uint32_t tid = ::GetCurrentThreadId();
         Steps().RegisterThread(tid, "guest-launch");
+        bbx::platform::BootGuardStage(bbx::platform::boot_stage::kGuest);
         g_session.launch_ok = bbx::bridge::StartGuest(req);
         if (g_session.launch_ok && g_session.gpu) {
-            g_session.gpu->PrewarmShaders();
+            // Safe mode refuses the warm start. Loading the bake file is the one
+            // thing in this path that can fail on a *stale* file the launcher had
+            // nothing to do with, so a console in a crash loop starts the guest
+            // cold instead: slower first minutes, nothing to corrupt.
+            if (bbx::platform::InSafeMode()) {
+                bbx::platform::LogMirroredMessage(
+                    bbx::platform::Level::kWarn,
+                    "boot guard: safe mode, skipping shader cache warm start");
+            } else {
+                g_session.gpu->PrewarmShaders();
+            }
         }
         Steps().UnregisterThread(tid);
         g_session.launch_finished.store(true, std::memory_order_release);
@@ -989,6 +1499,7 @@ void PollGuestLaunch(bool& guest_ever_started) {
     if (!g_session.launch_finished.load(std::memory_order_acquire)) return;
     if (g_session.launch_thread.joinable()) g_session.launch_thread.join();
     g_session.launching = false;
+    g_guest_launching.store(false, std::memory_order_release);
     g_session.launch_finished.store(false, std::memory_order_relaxed);
     if (g_session.launch_ok) {
         guest_ever_started = true;
@@ -1612,6 +2123,7 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         y += Hud::UiTextHeight(sub_s) + u * 12.0f;
 
         const std::string cur_shader =
+            !snap.detail.empty() ? snap.detail :
             !snap.current_name.empty() ? ("Shader: " + TruncateLabel(snap.current_name, 56))
                                        : std::string("Translating PS4 GCN shaders to native Xbox DXIL...");
         hud.UiText(x, y, sub_s, cur_shader, HudColor::AppleTertiary());
@@ -1621,7 +2133,12 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         y += u * 14.0f;
         const bool cancelling = g_session.bake_progress.CancelRequested();
         hud.UiText(x, y, sub_s,
-                   cancelling ? "Saving checkpoint..." : "Press B to pause (checkpoint is saved automatically)",
+                   cancelling ? (snap.restart_required
+                       ? (snap.pause_checkpoint_saved ? "DXC stalled. Work saved; restart title to resume."
+                                                      : "DXC stalled; checkpoint save pending or failed.")
+                       : (snap.pause_checkpoint_saved ? "Work saved. Waiting for current stage to return..."
+                                                      : "Pause requested; saving completed work..."))
+                       : "Press B to pause (checkpoint is saved automatically)",
                    cancelling ? HudColor::AppleOrange() : HudColor::AppleSecondary());
         return;
     }
@@ -2026,11 +2543,57 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
 // up - or a present fails because it went away - the loop keeps running and the
 // 1 Hz gate line keeps printing why; there is no second renderer to fall back to
 // and no reason to exit.
+// The card that says the pad is gone. Drawn on top of everything, inside the TV
+// safe area, in the theme's warning colour: a player who just unplugged a
+// controller needs one sentence, not a log line.
+void AppendControllerLostCard(bbx::platform::Hud& hud) {
+    if (!g_controller_lost.load(std::memory_order_relaxed)) return;
+    using bbx::platform::Hud;
+    using bbx::platform::HudColor;
+    const float u = std::clamp(hud.Height() / bbx::platform::kReferenceHeightPx, 0.65f, 2.2f);
+    const bbx::platform::SafeInsets safe = hud.SafeArea();
+    const float title_s = 3.0f * u;
+    const float body_s = 2.3f * u;
+    const std::string title = "Controller disconnected";
+    const std::string body =
+        "Press the Xbox button to reconnect. Input is paused so nothing runs blind.";
+    const float card_w = std::min(safe.Width(hud.Width()) * 0.8f, u * 720.0f);
+    const float pad = u * 22.0f;
+    const float card_h = pad * 2.0f + Hud::UiTextHeight(title_s) + u * 10.0f +
+                         Hud::UiTextHeight(body_s);
+    const float cx = (hud.Width() - card_w) * 0.5f;
+    const float cy = (hud.Height() - card_h) * 0.5f;
+    hud.RoundedPanel(cx, cy, card_w, card_h, u * 18.0f, HudColor::AppleSurfaceElevated());
+    hud.Hairline(cx + u * 18.0f, cy, card_w - u * 36.0f, HudColor::AppleHairline());
+    float y = cy + pad;
+    const float title_w = Hud::UiTextWidth(title, title_s);
+    hud.UiText(cx + (card_w - title_w) * 0.5f, y, title_s, title, HudColor::AppleOrange());
+    y += Hud::UiTextHeight(title_s) + u * 10.0f;
+    // The body is truncated to the card, not squeezed: at 720p the sentence is
+    // longer than the card is wide.
+    std::string fitted = body;
+    while (!fitted.empty() && Hud::UiTextWidth(fitted, body_s) > card_w - pad * 2.0f) {
+        fitted.pop_back();
+    }
+    const float body_w = Hud::UiTextWidth(fitted, body_s);
+    hud.UiText(cx + (card_w - body_w) * 0.5f, y, body_s, fitted, HudColor::AppleSecondary());
+}
+
 void DrawFrame() {
     if (g_session.gpu) {
         bbx::platform::Hud hud = g_session.gpu->BuildReportHud();
         AppendLauncherToHud(hud);
         AppendInGameOverlays(hud);
+        // The launcher is a 10-foot menu, so it carries the 10-foot hint bar: the
+        // buttons are the only manual there is, and they are at the bottom edge
+        // inside the 5% safe area. The in-game overlays do not get it - a hint bar
+        // over Bloodborne's HUD is furniture, not help.
+        if (bbx::bridge::Flips() == 0 && !bbx::bridge::Running()) {
+            const float u = std::clamp(hud.Height() / bbx::platform::kReferenceHeightPx, 0.65f, 2.2f);
+            hud.HintBar("A  Select     B  Back     Menu  Tabs     View  Detail     L3+R3  Quick Menu",
+                        2.15f * u);
+        }
+        AppendControllerLostCard(hud);
         // Only unlock VSync / VRR tearing while Bloodborne is actually running;
         // keeping the launcher and shader baker synced to display refresh avoids
         // spinning at 110+ FPS in a static menu and frees CPU/GPU for DXC baking.
@@ -2038,24 +2601,100 @@ void DrawFrame() {
         const bbx::d3d12::Status status =
             g_session.gpu->Present(hud, vsync, g_session.model.sharp_upscale);
         if (status == bbx::d3d12::Status::kOk) {
-            g_present_count.fetch_add(1, std::memory_order_relaxed);
-            (void)Steps().FirstFramePresented();
+            if (g_session.gpu->LastFramePresented()) {
+                g_present_count.fetch_add(1, std::memory_order_relaxed);
+                g_last_present_tick_ms.store(
+                    static_cast<std::uint64_t>(::GetTickCount64()) | 1ull,
+                    std::memory_order_release);
+                (void)Steps().FirstFramePresented();
+                // The guard's only evidence of health is frames reaching the display:
+                // a launch that gets here and stays here for kBootGuardHealthySeconds
+                // clears its marker, so the next launch is not treated as a crash.
+                const double seconds = static_cast<double>(bbx::platform::LogElapsedMs()) / 1000.0;
+                if (bbx::platform::BootGuardHealthyTick(seconds)) {
+                    bbx::platform::LogMirroredMessage(
+                        bbx::platform::Level::kInfo,
+                        "boot guard: cleared after %.1f s of presented frames (%llu presents)",
+                        seconds, static_cast<unsigned long long>(g_present_count.load()));
+                } else if (g_present_count.load(std::memory_order_relaxed) == 1) {
+                    bbx::platform::BootGuardStage(bbx::platform::boot_stage::kPresent);
+                }
+            }
+            if (GuestActiveForWatchdog()) {
+                const bbx::platform::D3d12Session::FrameTiming ft =
+                    g_session.gpu->LastFrameTiming();
+                if (ft.ran_end_frame) {
+                    const bbx::core::PresentLatencyAction act =
+                        g_present_tripwire.Observe(ft.end_frame_ms, ft.dxgi_present_ms);
+                    if (act.abort) {
+                        const std::uint64_t cp_bl = bbx::bridge::CpBacklog();
+                        const std::uint32_t gthreads =
+                            bbx::winpthreads::ActiveGuestThreadCount();
+                        char detail[384];
+                        std::snprintf(
+                            detail, sizeof(detail),
+                            "present tripwire ABORT: latency=%llu ms (end_frame=%llu ms, "
+                            "submit=%llu ms, dxgi=%llu ms [qmu=%llu ms + call=%llu ms], "
+                            "cp_backlog=%llu, active_guest_threads=%u, "
+                            "consecutive_over_1000ms=%u, max_present_ms_abort=%llu ms)\n",
+                            static_cast<unsigned long long>(act.latency_ms),
+                            static_cast<unsigned long long>(ft.end_frame_ms),
+                            static_cast<unsigned long long>(ft.submit_ms),
+                            static_cast<unsigned long long>(ft.dxgi_present_ms),
+                            static_cast<unsigned long long>(ft.queue_mutex_wait_ms),
+                            static_cast<unsigned long long>(ft.dxgi_call_ms),
+                            static_cast<unsigned long long>(cp_bl),
+                            static_cast<unsigned>(gthreads),
+                            static_cast<unsigned>(act.consecutive_slow),
+                            static_cast<unsigned long long>(g_present_tripwire.SingleAbortMs()));
+                        EmergencyExitOnGpuHang(act.abort_reason, detail);
+                    } else if (act.warn) {
+                        const std::uint64_t cp_bl = bbx::bridge::CpBacklog();
+                        const std::uint32_t gthreads =
+                            bbx::winpthreads::ActiveGuestThreadCount();
+                        bbx::platform::LogMirroredMessage(
+                            bbx::platform::Level::kWarn,
+                            "present tripwire: slow frame latency=%llu ms (end_frame=%llu ms, "
+                            "submit=%llu ms, dxgi=%llu ms [qmu=%llu ms + call=%llu ms], "
+                            "cp_backlog=%llu, active_guest_threads=%u, "
+                            "consecutive_over_1000ms=%u, cooldown=%u ms)",
+                            static_cast<unsigned long long>(act.latency_ms),
+                            static_cast<unsigned long long>(ft.end_frame_ms),
+                            static_cast<unsigned long long>(ft.submit_ms),
+                            static_cast<unsigned long long>(ft.dxgi_present_ms),
+                            static_cast<unsigned long long>(ft.queue_mutex_wait_ms),
+                            static_cast<unsigned long long>(ft.dxgi_call_ms),
+                            static_cast<unsigned long long>(cp_bl),
+                            static_cast<unsigned>(gthreads),
+                            static_cast<unsigned>(act.consecutive_slow),
+                            static_cast<unsigned>(act.cooldown_ms));
+                        if (act.cooldown && act.cooldown_ms > 0) {
+                            ::Sleep(act.cooldown_ms);
+                        }
+                    }
+                }
+            } else {
+                g_present_tripwire.Reset();
+            }
             return;
         }
         g_session.display_fault = std::string("present failed (") +
                                   bbx::d3d12::StatusName(status) + ")";
         SetDisplayFault(g_session.display_fault);
+        if (GuestActiveForWatchdog()) {
+            // Leaving 25+ guest threads spinning after a GPU hang can lock up
+            // the Xbox Series S shell; flush logs + 8-entry submit ring once
+            // and exit immediately without waiting on guest threads or D3D12
+            // teardown so the console returns cleanly to Dev Home.
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "d3d12: present failed (%s)",
+                          bbx::d3d12::StatusName(status));
+            EmergencyExitOnGpuHang(msg, nullptr);
+        }
         bbx::platform::LogMirroredMessage(
             bbx::platform::Level::kError,
             "d3d12: present failed (%s); stopping to prevent console lockup",
             bbx::d3d12::StatusName(status));
-        bbx::platform::LogFlush();
-        if (bbx::bridge::Running()) {
-            // Leaving 25+ guest threads spinning at 100% CPU after a GPU hang
-            // can lock up the Xbox Series S shell; exit immediately so the
-            // console returns cleanly to Dev Home.
-            ::TerminateProcess(::GetCurrentProcess(), 1u);
-        }
         g_session.gpu->Destroy();
         g_session.gpu.reset();
         SetUiBlocker("display down (no D3D12 device)");
@@ -2068,6 +2707,27 @@ void DrawFrame() {
 // UWP, so a fallback to it is not a fallback - it is a guaranteed failure that
 // hides the real reason. When D3D12 cannot come up the reason is logged in plain
 // English, the window stays alive, and the 1 Hz gate line keeps saying so.
+std::uint64_t SteadyNowNs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+bool ReadAllowTearingForSwapchain() {
+    std::string text;
+    if (!bbx::platform::ReadText(bbx::platform::Local("bbxbox.ini"), text) || text.empty()) {
+        return false;  // Xbox default: vsync=1, allow_tearing=0
+    }
+    const bbx::platform::IniMap ini = bbx::platform::ParseIni(text);
+    // Legacy pre-pacing_v2 bbxbox.ini defaulted allow_tearing=1; keep tearing off
+    // until LoadSettings completes the one-time migration and a user explicitly opts in.
+    if (!bbx::platform::IniFlag(ini, "video.pacing_v2", false)) {
+        return false;
+    }
+    return bbx::platform::IniFlag(ini, "video.allow_tearing", false);
+}
+
 bool AcquireDisplay(const winrt::Windows::UI::Core::CoreWindow& stored_window) {
     IUnknown* window_abi = nullptr;
     std::uint32_t window_width = 1920;
@@ -2096,10 +2756,13 @@ bool AcquireDisplay(const winrt::Windows::UI::Core::CoreWindow& stored_window) {
         static_cast<const void*>(window_abi), window_width, window_height);
 
     SetUiBlocker("D3d12Session::Create");
+    bbx::platform::BootGuardStage(bbx::platform::boot_stage::kDevice);
+    const bool allow_tearing = ReadAllowTearingForSwapchain();
     g_session.gpu = std::make_unique<bbx::platform::D3d12Session>();
     const bbx::d3d12::Status status =
-        g_session.gpu->Create(window_abi, window_width, window_height, false);
+        g_session.gpu->Create(window_abi, window_width, window_height, false, allow_tearing);
     if (status == bbx::d3d12::Status::kOk) {
+        g_session.gpu->SetHangCallback(&OnGpuHangCallback, nullptr);
         bbx::bridge::SetDisplayMetrics(static_cast<int>(g_session.gpu->OutputWidth()),
                                        static_cast<int>(g_session.gpu->OutputHeight()),
                                        g_session.gpu->RefreshHz());
@@ -2165,10 +2828,31 @@ void InitGamepadInput() {
                 Gamepad::GamepadAdded([](const auto&, const Gamepad&) {
                     bbx::platform::LogF("input: Gamepad connected (total=%u)",
                                         Gamepad::Gamepads().Size());
+                    // Reconnecting clears the disconnect: the player is holding a pad
+                    // again, and the guest's input resumes where it stopped.
+                    if (g_controller_lost.exchange(false, std::memory_order_relaxed)) {
+                        bbx::bridge::SetGuestInputSuppressed(false);
+                        bbx::platform::LogMirroredMessage(
+                            bbx::platform::Level::kInfo,
+                            "input: controller reconnected; guest input resumed");
+                    }
                 });
                 Gamepad::GamepadRemoved([](const auto&, const Gamepad&) {
+                    const unsigned remaining = Gamepad::Gamepads().Size() +
+                                               RawGameController::RawGameControllers().Size();
                     bbx::platform::LogF("input: Gamepad disconnected (total=%u)",
                                         Gamepad::Gamepads().Size());
+                    if (remaining == 0 && bbx::bridge::Running()) {
+                        // Every pad is gone: neutralise the pad the HLE keeps reading
+                        // and say why on screen. A stuck thumbstick on a black screen
+                        // is how a disconnect turns into a lost character.
+                        g_controller_lost.store(true, std::memory_order_relaxed);
+                        bbx::bridge::SetGuestInputSuppressed(true);
+                        bbx::platform::LogMirroredMessage(
+                            bbx::platform::Level::kWarn,
+                            "input: no controller left; guest input suppressed until one "
+                            "reconnects (press the Xbox button)");
+                    }
                 });
                 RawGameController::RawGameControllerAdded(
                     [](const auto&, const RawGameController&) {
@@ -2228,17 +2912,55 @@ void LoadSettings() {
     }
     g_session.ini_text = text;
     g_session.ini = bbx::platform::ParseIni(text);
+    // One-time migration for pre-existing bbxbox.ini files from builds that
+    // defaulted to allow_tearing=1 or left vsync=0 unthrottled (flooding the
+    // Xbox compositor at 100+ FPS). Users can still toggle VSync afterwards;
+    // video.pacing_v2=1 marks migration complete so future choices persist.
+    if (!first_run && !bbx::platform::IniFlag(g_session.ini, "video.pacing_v2", false)) {
+        const bool had_vsync = bbx::platform::IniFlag(g_session.ini, "video.vsync", true);
+        const bool had_tearing = bbx::platform::IniFlag(g_session.ini, "video.allow_tearing", false);
+        bool changed = false;
+        if (!had_vsync && bbx::platform::IniSet(text, "video", "vsync", "1")) {
+            changed = true;
+        }
+        if (had_tearing && bbx::platform::IniSet(text, "video", "allow_tearing", "0")) {
+            changed = true;
+        }
+        if (bbx::platform::IniSet(text, "video", "pacing_v2", "1")) {
+            changed = true;
+        }
+        if (changed) {
+            g_session.ini_text = text;
+            g_session.ini = bbx::platform::ParseIni(text);
+            (void)bbx::platform::WriteText(path, text);
+            if (!had_vsync || had_tearing) {
+                bbx::platform::LogMirroredMessage(
+                    bbx::platform::Level::kInfo,
+                    "video: migrated legacy bbxbox.ini (vsync=%d allow_tearing=%d -> vsync=1 "
+                    "allow_tearing=0) to prevent unthrottled compositor flood",
+                    had_vsync ? 1 : 0, had_tearing ? 1 : 0);
+            }
+        }
+    }
     // Modded/localized eboots are allowed by default (v1.09 anchor verification
     // still runs automatically and enables full patches whenever anchors match).
     g_session.model.mods_enabled = bbx::platform::IniFlag(g_session.ini, "dump.mods", true);
     g_session.model.modded_eboot_ok = bbx::platform::IniFlag(g_session.ini, "dump.modded_eboot", true);
 
-    // Video & overlay settings persisted across launches.
-    const std::string fps_str = bbx::platform::IniGet(g_session.ini, "video.fps_cap", "60");
-    g_session.model.fps_cap = (fps_str == "30") ? 30 : 60;
+    // Video & overlay settings persisted across launches (Xbox defaults:
+    // vsync=1, allow_tearing=0, fps_cap=30).
+    const std::string fps_str = bbx::platform::IniGet(g_session.ini, "video.fps_cap", "30");
+    g_session.model.fps_cap = (fps_str == "60") ? 60 : 30;
     g_session.model.render_res_mode = ParseIntClamped(
         bbx::platform::IniGet(g_session.ini, "video.render_res_mode", "0"), 0, 0, 3);
     g_session.model.vsync = bbx::platform::IniFlag(g_session.ini, "video.vsync", true);
+    g_session.model.allow_tearing =
+        bbx::platform::IniFlag(g_session.ini, "video.allow_tearing", false);
+    bbx::platform::LogMirroredMessage(
+        bbx::platform::Level::kInfo,
+        "video: pacing configured (vsync=%d, allow_tearing=%d, fps_cap=%d)",
+        g_session.model.vsync ? 1 : 0, g_session.model.allow_tearing ? 1 : 0,
+        g_session.model.fps_cap);
     g_session.model.sharp_upscale =
         bbx::platform::IniFlag(g_session.ini, "video.sharp_upscale", true);
     g_session.model.perf_hud = bbx::platform::IniFlag(g_session.ini, "video.perf_hud", false);
@@ -2278,6 +3000,27 @@ void LoadSettings() {
     g_session.model.stick_deadzone_percent = ParseIntClamped(
         bbx::platform::IniGet(g_session.ini, "controls.stick_deadzone_percent", "10"),
         10, 0, 20);
+
+    // Hard Xbox Series X|S resource caps protecting OS, DWM, UI, and watchdog cores.
+    g_xbox_reserve_os_cores = static_cast<std::uint32_t>(ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.reserve_os_cores", "2"), 2, 0, 4));
+    g_xbox_guest_max_cores = static_cast<std::uint32_t>(ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.guest_max_cores", "4"), 4, 1, 64));
+    g_xbox_max_cp_backlog = static_cast<std::uint32_t>(ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.max_cp_backlog", "2"), 2, 1, 16));
+    g_xbox_max_present_ms_abort = static_cast<std::uint64_t>(ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.max_present_ms_abort", "1800"), 1800, 600,
+        10000));
+    ApplyCpuPartition(g_xbox_reserve_os_cores, g_xbox_guest_max_cores,
+                      /*pin_caller_as_ui=*/true, /*log_result=*/true);
+    bbx::bridge::SetMaxCpBacklog(g_xbox_max_cp_backlog);
+    g_present_tripwire.Configure(g_xbox_max_present_ms_abort);
+    bbx::platform::LogMirroredMessage(
+        bbx::platform::Level::kInfo,
+        "xbox caps: max_cp_backlog=%u max_present_ms_abort=%llu ms "
+        "(warn=500 ms cooldown=50 ms, 2x>1000 ms abort)",
+        static_cast<unsigned>(g_xbox_max_cp_backlog),
+        static_cast<unsigned long long>(g_xbox_max_present_ms_abort));
 
     // Honor per-launch protocol overrides (`bbxbox:?cmd=... --fps=60 --res=900p`).
     {
@@ -2434,6 +3177,7 @@ void RestoreDump() {
         }
     }
 
+    g_session.discovered_dumps = found_dumps;
     if (path.empty() && !found_dumps.empty()) {
         path = found_dumps.front();
     }
@@ -2760,9 +3504,21 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         StartBootInstrumentation();
         bbx::platform::InstallLastChanceLogger();
 
-        // 5 s telemetry + 2-sample stall detector and 1 s pre-acquisition gate
-        // logger start immediately so nothing before the loop can block silently.
+        // Partition logical cores immediately using safe Series S defaults
+        // (re-applied and logged after bbxbox.ini loads in LoadSettings()):
+        // Core 0 = dead-man switch + lock-free watchdog (TIME_CRITICAL),
+        // Core 1 = ui-main + telemetry (ABOVE_NORMAL),
+        // remaining capped cores = guest + background host workers.
+        ApplyCpuPartition(g_xbox_reserve_os_cores, g_xbox_guest_max_cores,
+                          /*pin_caller_as_ui=*/true, /*log_result=*/false);
+
+        // 5 s telemetry + 2-sample stall detector, 2nd-stage zero-I/O dead-man
+        // switch, dedicated lock-free TIME_CRITICAL hardware freeze watchdog,
+        // and 1 s pre-acquisition gate logger start immediately so nothing
+        // before the loop can block silently.
         ScopedTelemetryThread telemetry;
+        ScopedDeadManThread deadman_thread;
+        ScopedWatchdogThread watchdog_thread;
         ScopedAcquireWatch acquire_watch;
 
         // Point 5: always use the CoreWindow stored in SetWindow, never re-fetching
@@ -2775,6 +3531,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         }
 
         SetUiBlocker("ReplayStorageOnce");
+        bbx::platform::BootGuardStage(bbx::platform::boot_stage::kStorage);
         ReplayStorageOnce();
         if (!storage.ok) {
             bbx::platform::LogMessage(bbx::platform::Level::kError, "%s",
@@ -2847,10 +3604,21 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         }
 
         RefreshLauncher();
+        bbx::platform::BootGuardStage(bbx::platform::boot_stage::kLauncher);
+        if (bbx::platform::InSafeMode() && g_session.model.status_banner.empty()) {
+            // Say it on the TV, not only in loader.log: a player whose console will
+            // not start past two black screens needs to know the build noticed.
+            g_session.model.status_banner =
+                "SAFE MODE: the last two launches stopped before the first frame. "
+                "Shader cache warm start is off; start Bloodborne from here and "
+                "report bbxbox_logs\\loader.log.";
+            g_session.model.Rebuild();
+        }
 
         // The display comes up (or does not) with no SDL in the path. A failure is
         // not fatal and never a fallback: the window stays up and the acquire
         // watch below keeps printing the reason once a second.
+        bbx::platform::BootGuardStage(bbx::platform::boot_stage::kDisplay);
         const bool display_up = AcquireDisplay(stored_window);
         if (display_up) {
             // Present the initial frame immediately so step 3 fires and PLM sees an
@@ -2880,6 +3648,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         LoadSettings();
         RestoreDump();
         RefreshLauncher(/*probe_storage=*/true);
+        StartWifiLogOnce();
         {
             bool protocol_autoboot = false;
             {
@@ -2907,7 +3676,42 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
             bbx::platform::Bit(Pad::kLeftStick) | bbx::platform::Bit(Pad::kRightStick);
         constexpr std::size_t kQuickMenuCount = 20;
 
+        std::uint64_t last_bake_ui_telemetry = 0;
+        bbx::d3d12::HostPresentPacer present_pacer(
+            static_cast<std::uint32_t>(std::max(1, g_session.model.fps_cap)));
+        bool prev_present_paced = false;
+        bool prev_running = false;
+        bool prev_quick_menu = false;
+        bool prev_ime = false;
+        bool prev_keyboard = false;
+        bool prev_controller_lost = false;
+        bool prev_baking = false;
+        bool prev_launching = false;
+        bool prev_usb_sync = false;
+        std::string prev_toast;
+        bool force_redraw = true;
         while (!g_session.quit && !g_window_closed.load(std::memory_order_relaxed)) {
+            g_last_ui_heartbeat_ms.store(
+                static_cast<std::uint64_t>(::GetTickCount64()) | 1ull,
+                std::memory_order_release);
+            // No bake mutex, checkpoint, logger, or disk wait on this path.
+            // The background 5s sampler persists the same fields through its
+            // independent append handles; the UI also emits to the debugger
+            // even if that sampler's disk write is itself stuck.
+            auto& bake_trace = g_session.bake_progress.telemetry;
+            if (bake_trace.active.load()) {
+                bake_trace.ui_ticks.fetch_add(1);
+                const auto now = bbx::d3d12::BakeNowMs();
+                if (now - last_bake_ui_telemetry >= 5000u) {
+                    last_bake_ui_telemetry = now;
+                    char atomic_sample[900];
+                    bake_trace.Format(atomic_sample, sizeof(atomic_sample));
+                    char line[1024];
+                    std::snprintf(line, sizeof(line), "telemetry: ui-main presents=%llu | %s\n",
+                        static_cast<unsigned long long>(g_present_count.load()), atomic_sample);
+                    ::OutputDebugStringA(line);
+                }
+            }
             if (stored_window) {
                 stored_window.Dispatcher().ProcessEvents(
                     winrt::Windows::UI::Core::CoreProcessEventsOption::ProcessAllIfPresent);
@@ -2937,6 +3741,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                     rh = 1080u;
                 }
                 if (g_session.gpu->OnModeChanged(rw, rh) == bbx::d3d12::Status::kOk) {
+                    force_redraw = true;
                     bbx::bridge::SetDisplayMetrics(static_cast<int>(g_session.gpu->OutputWidth()),
                                                    static_cast<int>(g_session.gpu->OutputHeight()),
                                                    g_session.gpu->RefreshHz());
@@ -2965,6 +3770,11 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
             const bbx::platform::ButtonMask pressed = active_win ? ((held & ~previous) | key_nav) : 0u;
             const bbx::platform::ButtonMask released = active_win ? (previous & ~held) : 0u;
             previous = held;
+            if (g_controller_lost.load(std::memory_order_relaxed) && bbx::bridge::Running()) {
+                // Re-asserted, not set once: the IME and the quick menu both write the
+                // same suppression flag, and a disconnect has to win over both.
+                bbx::bridge::SetGuestInputSuppressed(true);
+            }
             if (!active_win) {
                 emergency_holding = false;
                 g_session.chords.Reset();
@@ -3221,10 +4031,10 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                 emergency_holding = false;
                 if ((pressed & bbx::platform::Bit(Pad::kEast)) != 0 &&
                     !g_session.bake_progress.CancelRequested()) {
-                    bbx::platform::LogMirroredMessage(
-                        bbx::platform::Level::kInfo,
-                        "launcher: B pressed during shader bake; cancelling and saving checkpoint");
+                    // Cancellation must not wait for the logger's disk/USB I/O.
+                    // The independent 5s telemetry persists cancel=1 as well.
                     g_session.bake_progress.RequestCancel();
+                    ::OutputDebugStringA("launcher: B pressed during shader bake; pause requested\n");
                 }
                 if (g_session.bake_finished.load(std::memory_order_acquire)) {
                     if (g_session.bake_thread.joinable()) g_session.bake_thread.join();
@@ -3304,7 +4114,67 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                 PollUsbSync();
             }
 
-            DrawFrame();
+            const bool running_now = bbx::bridge::Running();
+            const std::uint32_t target_cap =
+                running_now ? static_cast<std::uint32_t>(std::max(1, bbx::bridge::TargetFps()))
+                            : bbx::d3d12::HostPresentPacer::kDefaultFpsCap;
+            present_pacer.SetFpsCap(target_cap);
+
+            const bool has_pending_guest =
+                running_now && g_session.gpu != nullptr && g_session.gpu->HasPendingGuestFrame();
+            const bool ctrl_lost_now = g_controller_lost.load(std::memory_order_relaxed);
+            const std::string toast_now =
+                running_now ? bbx::bridge::ActiveToastMessage() : std::string{};
+            const bool state_changed =
+                (running_now != prev_running) ||
+                (g_session.quick_menu_open != prev_quick_menu) ||
+                (g_session.ime_open != prev_ime) ||
+                (g_session.keyboard_open != prev_keyboard) ||
+                (ctrl_lost_now != prev_controller_lost) ||
+                (g_session.baking != prev_baking) ||
+                (g_session.launching != prev_launching) ||
+                (g_session.usb_sync_running != prev_usb_sync) ||
+                (toast_now != prev_toast);
+            const bool ui_input =
+                (pressed != 0u) || (released != 0u) || !typed_chars.empty() ||
+                key_back || key_enter || key_esc || key_quick_menu;
+            if (ui_input || state_changed) {
+                force_redraw = true;
+            }
+            const bool active_animation =
+                g_session.baking || g_session.launching || g_session.usb_sync_running ||
+                emergency_holding;
+            const bool content_dirty =
+                force_redraw || has_pending_guest || active_animation;
+
+            // Strictly enforce fps_cap (30 FPS = 33.3 ms default, 60 FPS = 16.7 ms)
+            // and skip redundant host presents when no new guest frame arrived and
+            // no UI animation/input is active (retaining a 4 Hz heartbeat so
+            // StallWatchdog and the Xbox compositor stay healthy).
+            const std::uint64_t loop_now_ns = SteadyNowNs();
+            const bbx::d3d12::HostPresentDecision pace =
+                present_pacer.Evaluate(loop_now_ns, content_dirty, prev_present_paced);
+            if (pace.should_present) {
+                DrawFrame();
+                const bool was_paced =
+                    g_session.gpu != nullptr && g_session.gpu->LastFramePaced();
+                present_pacer.RecordPresent(SteadyNowNs(), was_paced);
+                prev_present_paced = was_paced;
+                if (!was_paced) {
+                    force_redraw = false;
+                    prev_running = running_now;
+                    prev_quick_menu = g_session.quick_menu_open;
+                    prev_ime = g_session.ime_open;
+                    prev_keyboard = g_session.keyboard_open;
+                    prev_controller_lost = ctrl_lost_now;
+                    prev_baking = g_session.baking;
+                    prev_launching = g_session.launching;
+                    prev_usb_sync = g_session.usb_sync_running;
+                    prev_toast = toast_now;
+                }
+            } else {
+                present_pacer.RecordSkip();
+            }
 
             if (g_session.start_requested && !g_session.baking && !g_session.usb_sync_running &&
                 !g_session.launching) {
@@ -3347,13 +4217,40 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                     StartShaderBake(/*start_after=*/true, /*force_rebuild=*/false);
                 }
             }
-            if (bbx::bridge::Running() && !g_session.quick_menu_open && !g_session.ime_open &&
-                g_session.gpu != nullptr) {
-                (void)g_session.gpu->WaitForGuestFrame(8);
-            } else if (g_session.baking || g_session.launching) {
-                ::Sleep(16);
+            if (!pace.should_present) {
+                const std::uint32_t wait_ms = pace.sleep_ms > 0u ? pace.sleep_ms : 1u;
+                // Only WaitForGuestFrame when awaiting a *new* guest flip; if a
+                // guest frame is already pending (ahead of fps_cap) or we are in
+                // WAS_STILL_DRAWING backoff, sleep directly so we never busy-spin.
+                if (running_now && !has_pending_guest && !prev_present_paced &&
+                    !g_session.quick_menu_open && !g_session.ime_open &&
+                    g_session.gpu != nullptr) {
+                    (void)g_session.gpu->WaitForGuestFrame(wait_ms);
+                } else {
+                    ::Sleep(wait_ms);
+                }
             } else {
-                ::Sleep(8);
+                // Immediately yield/sleep after a present (or paced backoff) when
+                // ahead of the next fps_cap deadline to leave CPU headroom for the
+                // Xbox OS shell, compositor, audio, and guest threads.
+                const std::uint64_t post_ns = SteadyNowNs();
+                const bbx::d3d12::HostPresentDecision next_pace =
+                    present_pacer.Evaluate(post_ns, /*content_dirty=*/false, prev_present_paced);
+                if (!next_pace.should_present && next_pace.sleep_ms > 0u) {
+                    if (running_now && !prev_present_paced &&
+                        !g_session.quick_menu_open && !g_session.ime_open &&
+                        g_session.gpu != nullptr) {
+                        const std::uint32_t half_period_ms = static_cast<std::uint32_t>(
+                            std::max<std::uint64_t>(
+                                1ull, present_pacer.frame_period_ns() / 2'000'000ull));
+                        (void)g_session.gpu->WaitForGuestFrame(
+                            std::min<std::uint32_t>(next_pace.sleep_ms, half_period_ms));
+                    } else {
+                        ::Sleep(next_pace.sleep_ms);
+                    }
+                } else {
+                    ::SwitchToThread();
+                }
             }
         }
         bbx::bridge::StopPadRumble();
@@ -3389,13 +4286,21 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         }
         LaunchReturnFrontendUri();
         acquire_watch.Stop();
+        watchdog_thread.Stop();
+        deadman_thread.Stop();
         telemetry.Stop();
         ShutdownDisplay();
         Steps().UnregisterThread(ui_tid);
         bbx::platform::LogFlush();
     }
 
-    void Uninitialize() { Steps().LogUninitialize(); }
+    void Uninitialize() {
+        // The socket closes before the log does: the worker thread may be reading
+        // loader.log when the close would truncate its view of it.
+        g_wifi_log.Stop();
+        Steps().LogUninitialize();
+        bbx::platform::Guard().Clear();
+    }
 };
 
 }  // namespace
@@ -3494,6 +4399,32 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     StartBootInstrumentation();
     bbx::platform::InstallLastChanceLogger();
+    // The crash-loop guard, before anything else that can stop the process. The
+    // marker it writes is the only thing that survives a launch that never gets a
+    // frame out (see boot_guard.h); the decision it returns is what makes the
+    // second such launch behave differently from the first.
+    {
+        const bbx::platform::BootGuardDecision guard =
+            bbx::platform::BootGuardStart(bbx::platform::Paths().local_state);
+        if (guard.safe_mode) {
+            bbx::platform::LogMirroredMessage(
+                bbx::platform::Level::kWarn,
+                "boot guard: SAFE MODE - %d consecutive launches stopped before a healthy "
+                "frame (last stage: %s); shader cache warm start and prewarm are off",
+                guard.previous_crashes,
+                guard.last_stage.empty() ? "unknown" : guard.last_stage.c_str());
+        } else if (guard.previous_crashes > 0) {
+            bbx::platform::LogMirroredMessage(
+                bbx::platform::Level::kWarn,
+                "boot guard: the previous launch stopped at stage '%s'; one more and the "
+                "next launch runs in safe mode",
+                guard.last_stage.empty() ? "unknown" : guard.last_stage.c_str());
+        } else {
+            bbx::platform::LogMessage(bbx::platform::Level::kInfo,
+                                      "boot guard: armed (%s)",
+                                      bbx::platform::Guard().Path().c_str());
+        }
+    }
     try {
         winrt::Windows::ApplicationModel::Core::CoreApplication::Run(winrt::make<bbxbox::App>());
     } catch (const winrt::hresult_error& error) {

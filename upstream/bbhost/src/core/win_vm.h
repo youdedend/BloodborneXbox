@@ -72,4 +72,9 @@ bool win_vm_unmap(void* at, std::uint64_t len);
 // committing reserved pages.
 void win_vm_set_view_prot(void* at, std::uint64_t len, unsigned long protect);
 
+// Lock-free / try-lock diagnostic description of `addr` against tracked views
+// and the most recent SEC_RESERVE VEH rejection. Safe to call from crash/fault
+// handlers (never allocates, never blocks on g_srw).
+void win_vm_describe_fault(std::uintptr_t addr, char* out, std::size_t cap);
+
 #endif

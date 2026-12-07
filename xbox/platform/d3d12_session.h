@@ -49,7 +49,8 @@ public:
     // are the window's physical pixels; the swapchain is sized from them and the
     // television's mode by display.h's plan.
     bbx::d3d12::Status Create(IUnknown* core_window, std::uint32_t window_width,
-                              std::uint32_t window_height, bool debug_layer = false);
+                              std::uint32_t window_height, bool debug_layer = false,
+                              bool allow_tearing = false);
     void Destroy();
     [[nodiscard]] bool Ready() const;
 
@@ -74,6 +75,9 @@ public:
     // Waits for the guest thread to signal a new frame (or until timeout_ms
     // elapses), replacing Sleep(1) polling in the UI present loop.
     bool WaitForGuestFrame(std::uint32_t timeout_ms);
+    // True when a new guest scanout frame (direct GPU target or CPU upload) is
+    // waiting to be consumed by Present().
+    [[nodiscard]] bool HasPendingGuestFrame() const;
 
     // Loads bbx_shaders.cache and kicks off multi-threaded compute PSO
     // pre-warming immediately after the guest mounts its roots.
@@ -88,6 +92,34 @@ public:
     [[nodiscard]] float RefreshHz() const;
     [[nodiscard]] ConsoleCaps Console() const;
     [[nodiscard]] bool DeviceLost() const;
+    [[nodiscard]] bool LastFramePaced() const;
+    [[nodiscard]] bool LastFramePresented() const;
+    // Wall-clock split of the most recent Present() that ran EndFrame()
+    // (`ran_end_frame == false` when skipped at the waitable latency gate).
+    struct FrameTiming {
+        bool ran_end_frame = false;
+        std::uint64_t end_frame_ms = 0;
+        std::uint64_t submit_ms = 0;
+        std::uint64_t dxgi_present_ms = 0;
+        std::uint64_t queue_mutex_wait_ms = 0;
+        std::uint64_t dxgi_call_ms = 0;
+    };
+    [[nodiscard]] FrameTiming LastFrameTiming() const;
+    // Actively poll the GPU fence progress watch (safe from the telemetry thread
+    // even when ui-main or guest threads are stuck inside D3D12/DXGI).
+    void PollHealth();
+    // 100% lock-free / allocation-free GPU fence watch poll for the dedicated
+    // HIGHEST-priority watchdog thread. Never blocks on any mutex or log handle.
+    void PollHealthLockFree();
+    // Register a synchronous callback fired once if `gpu_watch` latches `hung`
+    // or a device-removed fence is observed.
+    using HangCallback = void (*)(void* user, const char* detail);
+    void SetHangCallback(HangCallback cb, void* user);
+    // Format the pre-submit 8-entry GPU ring into a stack buffer (no heap).
+    std::size_t FormatSubmitRingTo(char* out, std::size_t cap, bool non_blocking = false) const;
+    // Format the gpu_watch health line into a stack buffer (no heap).
+    std::size_t FormatHealthTo(char* out, std::size_t cap, bool non_blocking = false) const;
+    [[nodiscard]] std::string DescribeHealth() const;
     [[nodiscard]] const char* PresentPhase() const;
     [[nodiscard]] const char* GpuMutexOwner() const;
     // A television mode change: re-plan, resize the swapchain, resize the HUD.

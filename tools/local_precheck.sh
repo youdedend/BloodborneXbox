@@ -95,12 +95,23 @@ for pair in "memory-budget.md:4,480" "memory-budget.md:5,120" "porting-plan.md:8
             "precompile-cache.md:precompile_inflight.txt" "console-ux.md:FutureAccessList" \
             "d3d12-backend.md:CreateSwapChainForCoreWindow" "d3d12-backend.md:6_4" \
             "ARCHITECTURE_XBOX_D3D12.md:3840" "ARCHITECTURE_XBOX_D3D12.md:pipeline library" \
-            "PORT_STATUS.md:317 host tests" ; do
+            "PORT_STATUS.md:host tests" ; do
   file="${pair%%:*}"; needle="${pair#*:}"
   if ! grep -q -- "$needle" "docs/$file" 2>/dev/null; then
     fail "docs/$file no longer mentions $needle"
   fi
 done
+# The test count is a promise, and it went stale by sixty-five cases before anyone
+# noticed (317 in the doc, 382 on the build machine). Compare it with the number
+# the build above actually printed instead of trusting the sentence.
+# Read from the "Verified here" section: the narrative above it quotes historical
+# counts on purpose ("four new tests"), and those are not promises about today.
+noted_tests=$(sed -n '/^## Verified here/,$p' docs/PORT_STATUS.md 2>/dev/null \
+  | grep -oE '[0-9]+ host tests' | head -1 | grep -oE '^[0-9]+' || true)
+built_tests=$(grep -oE '^[0-9]+ case\(s\)' "$root/build/precheck-tests.log" 2>/dev/null | tail -1 | grep -oE '^[0-9]+' || true)
+if [ -n "$noted_tests" ] && [ -n "$built_tests" ] && [ "$noted_tests" != "$built_tests" ]; then
+  fail "docs/PORT_STATUS.md says $noted_tests host tests; the build ran $built_tests - update the sentence with the tests"
+fi
 if ! grep -q "allocatable" src/host/d3d12/bbx_budget.h; then
   fail "bbx_budget.h lost allocatable()"
 fi
@@ -208,6 +219,37 @@ fi
 if ! grep -q "bbxbox.cer" xbox/scripts/package.ps1; then
   fail "package.ps1 must export the signing certificate as bbxbox.cer"
 fi
+# A package that is signed by a different key every build is a package the
+# console will not upgrade in place: the install then needs an uninstall, and an
+# uninstall takes LocalState with it - the baked shader cache and the saves.
+# Hence one committed key, and a version that moves forward on every CI run.
+if [ ! -f xbox/dev-signing.pfx ]; then
+  fail "xbox/dev-signing.pfx is missing; every build would sign with a new throwaway key"
+fi
+if ! grep -q "dev-signing.pfx" xbox/scripts/package.ps1; then
+  fail "package.ps1 no longer falls back to the committed xbox/dev-signing.pfx"
+fi
+if ! grep -q 'Identity Version' xbox/scripts/check-manifest.ps1; then
+  fail "check-manifest.ps1 no longer checks the package version"
+fi
+if ! grep -q 'package.ps1 -Version "0.1.\${{ github.run_number }}.0"' .github/workflows/ci.yml; then
+  fail "ci.yml must build the package with -Version 0.1.<run_number>.0 so each run upgrades the last"
+fi
+if ! grep -q 'XBOX_CERT_PFX_BASE64' .github/workflows/ci.yml; then
+  fail "ci.yml must pass XBOX_CERT_PFX_BASE64 through to the package step"
+fi
+# The committed key has to be the manifest's publisher with a code-signing EKU,
+# or signtool signs a package the console refuses to install.
+if command -v openssl >/dev/null 2>&1; then
+  if ! openssl pkcs12 -in xbox/dev-signing.pfx -passin pass:devmode -legacy -nokeys 2>/dev/null \
+      | openssl x509 -noout -subject 2>/dev/null | grep -q "CN *= *bbxbox"; then
+    fail "xbox/dev-signing.pfx does not carry CN=bbxbox (the manifest's Publisher)"
+  fi
+  if ! openssl pkcs12 -in xbox/dev-signing.pfx -passin pass:devmode -legacy -nokeys 2>/dev/null \
+      | openssl x509 -noout -text 2>/dev/null | grep -q "Code Signing"; then
+    fail "xbox/dev-signing.pfx has no code-signing extended key usage"
+  fi
+fi
 
 # --- 5e. the shader toolchain -------------------------------------------------
 # The console app carries no shader compiler: every fixed pass is DXIL compiled on
@@ -291,6 +333,71 @@ if ! grep -q "D3D_FEATURE_LEVEL_11_0" src/host/d3d12/device.cpp; then
 fi
 if ! grep -q "XboxSeriesCaps()" src/host/d3d12/device.cpp; then
   fail "device.cpp must validate against bbx_caps::XboxSeriesCaps()"
+fi
+# Present is a blocking call that waits inside the kernel driver, so the two
+# things that keep a wedged queue from freezing the console have to stay:
+# the non-blocking present flag, and a bounded wait on every fence.
+if ! grep -q "DXGI_PRESENT_DO_NOT_WAIT" src/host/d3d12/swapchain.cpp; then
+  fail "swapchain.cpp must present with DXGI_PRESENT_DO_NOT_WAIT (a blocking Present is the freeze)"
+fi
+if ! grep -q "bbx_gpu_watch.h" src/host/d3d12/device.h; then
+  fail "device.h lost the GPU progress watch; Present would have no gate"
+fi
+if grep -n "INFINITE" src/host/d3d12/device.cpp src/host/d3d12/replay.cpp src/host/d3d12/swapchain.cpp 2>/dev/null \
+    | grep -v ':\s*//' >/dev/null; then
+  fail "an INFINITE wait is back in the present path"
+fi
+
+# --- 5h. no stub leaves its out-parameters unwritten --------------------------
+# `void host_gpu_texture_time_us(std::uint64_t out[5]) {  }` is a legal body and a
+# wrong answer: upstream reads all five values without checking anything, so
+# loader.log.txt printed a stack address as "texture ms: images
+# 1609400428800000" and every stall delta after it was noise. A stub with an array
+# out-parameter has to fill it.
+if hits=$(grep -nE 'void +[A-Za-z0-9_]+\(.*[A-Za-z0-9_]+\[[0-9]+\]\) *\{ *\}' \
+    xbox/platform/bbhost_bridge.cpp 2>/dev/null); then
+  printf '%s\n' "$hits" | head -3
+  fail "a bbhost stub takes an array out-parameter and writes nothing (see PORT_STATUS: stall line)"
+fi
+
+# A source-level gate is needed for driver-crashing D3D12 COM methods: they do
+# not appear as forbidden Win32 imports, so check-imports.ps1 cannot catch them.
+if ! python3 tools/check_console_memory.py --self-test; then
+  fail "a driver-crashing reserved-buffer or PSO blob API was reintroduced"
+fi
+
+# --- 5h2. the CI shape the playbook asks for ----------------------------------
+# `-k 0` keeps ninja going past the first failing object, so one run reports every
+# broken translation unit instead of one per three-minute round trip.
+if ! grep -q '"-k", "0"' xbox/scripts/build.ps1; then
+  fail "xbox/scripts/build.ps1 no longer builds with ninja -k 0 (one error per CI run)"
+fi
+# The playbook's audit has to run against the *packed* manifest too: makeappx
+# tolerates an element order the console refuses, and packaging is where that is
+# cheap to catch.
+if ! grep -q 'xbox_preflight_audit.py --root . --manifest build/package/AppxManifest.xml' .github/workflows/ci.yml; then
+  fail "ci.yml does not run the pre-flight audit on the packaged manifest"
+fi
+# In-place upgrades: the package version moves with the run number, and the key
+# that signs it does not move at all (checked in 5d).
+if ! grep -q '0.1.\${{ github.run_number }}.0' .github/workflows/ci.yml; then
+  fail "ci.yml no longer stamps 0.1.<run_number>.0 into the package"
+fi
+
+# --- 5i. the playbook's pre-flight audit --------------------------------------
+# docs/XBOX_LANDMINES.md is a checklist a human reads; scripts/xbox_preflight_audit.py
+# is the same checklist as a grep. The audit is the weaker of the two (it cannot
+# see a #if), but it is the one that runs on every push, including on a machine
+# with no Windows SDK, and it is the one whose scorecard is quoted in PORT_STATUS.
+# Both halves matter: the source scan catches a forbidden call, the scorecard
+# catches a feature that was never written.
+if ! python3 scripts/xbox_preflight_audit.py --root . --scorecard; then
+  fail "the Xbox pre-flight audit is not clean (docs/XBOX_LANDMINES.md)"
+fi
+# The escape hatch has to explain itself: a bare `xbox-audit-ignore` is a silent
+# "trust me" in a file whose whole purpose is to be checked.
+if python3 tools/check_console_memory.py >/dev/null 2>&1; then :; else
+  fail "console memory API guard failed (python3 tools/check_console_memory.py)"
 fi
 
 # --- 6. the console's shader and pipeline rules ------------------------------

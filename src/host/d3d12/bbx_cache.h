@@ -80,10 +80,10 @@ enum class CacheStatus : std::uint8_t {
 // the build's; the compiler and signer versions are whoever ran the bake, which
 // the stamp beside the cache supplies.
 inline constexpr char kConsoleDxilTarget[] = "dxil-6.4";      // SM 6.4 is the console's ceiling
-inline constexpr char kConsoleRootSignature[] = "rs-1.1";     // root signature 1.0, 64 DWORDs, space-1 t0..t127 / u0..u127 / s0..s79
+inline constexpr char kConsoleRootSignature[] = "rs-1.0-compact32-v4";     // root signature 1.0, 64 DWORDs, space-1 t0..t127 / u0..u127 / s0..s79
 inline constexpr char kConsoleBindless[] = "tables";          // descriptor tables (tier 3)
 inline constexpr char kConsoleFeatureLevel[] = "11_0";
-inline constexpr char kConsoleHlslEmitter[] = "bbhost-hlsl-dxil64-3";
+inline constexpr char kConsoleHlslEmitter[] = "bbhost-hlsl-dxil64-compact32-4";
 inline constexpr char kConsolePsoLibrary[] = "none";          // no pipeline library: it removes the device on a console
 [[nodiscard]] CacheStamp ExpectedConsoleStamp(const CacheStamp& recorded = {});
 
@@ -142,6 +142,32 @@ struct PsoKey {
 // be compared across machines. 121 bytes: five 64-bit hashes, one 64-bit input
 // layout, one count, eight RTV formats and nine 32-bit state words.
 [[nodiscard]] std::vector<std::uint8_t> CanonicalPsoBytes(const PsoKeyInput& input);
+
+// ---- importing a backup ------------------------------------------------------
+// The folder shapes a baked cache arrives in when it comes from a USB stick
+// rather than from this machine: the root itself (what the launcher's "copy the
+// cache to USB" writes, and what a user who copied `LocalState\data\*` gets), a
+// copied `data` folder, `bbxbox_cache`, `bbxbox/cache` and `cache`.
+//
+// Each entry is a list of path *components*, not a path: the caller joins them
+// with its own seam (`hostfs::JoinPath`), so this stays free of both Windows and
+// POSIX separator rules and is testable on any machine.
+[[nodiscard]] std::vector<std::vector<std::string>> CacheImportSubdirs();
+
+// The directories whose *children* may each be a cache - `bbxbox/cache/<serial>`
+// and `cache/<serial>`. The caller lists one level under each and probes every
+// child directory it finds.
+[[nodiscard]] std::vector<std::vector<std::string>> CacheImportParentDirs();
+
+// Expand the selected dump directory (e.g. `E:\XStation\CUSA00900\GameData109`),
+// optional patch directory, and any extra roots (saved ini path, FutureAccessList
+// grants, discovered dumps, removable drive roots) into a deduplicated,
+// priority-ordered list of roots for `sync-cache-from-usb`. Includes each dump's
+// own folder, parent, grandparent, and (for non-system drives) drive root, while
+// never climbing above `LocalState` or into protected OS/user directories.
+[[nodiscard]] std::vector<std::string> BuildCacheImportRoots(
+    const std::string& selected_dump, const std::string& patch_dir,
+    const std::vector<std::string>& extra_roots);
 
 // CRC-32 (IEEE), used for the entry directory.
 [[nodiscard]] std::uint32_t Crc32(std::span<const std::uint8_t> bytes);

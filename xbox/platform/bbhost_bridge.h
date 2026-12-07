@@ -73,7 +73,7 @@ void CompleteTextEntry(const std::string& utf8_text, bool accepted);
 // live HostSettingsStore (`engine/frame_rate.cpp`, `engine/graphics_patch.cpp`,
 // `engine/camera.cpp`, `host/shader_patch.cpp`, `engine/patch_manifest.cpp`).
 struct ConsoleSettings {
-    int fps_cap = 60;
+    int fps_cap = 30;
     int render_width = 1920;
     int render_height = 1080;
     bool vsync = true;
@@ -117,6 +117,11 @@ struct PerfSnapshot {
 // Active toast notification set by `host_message_show` / `host_text_show`, or
 // empty when expired.
 [[nodiscard]] std::string ActiveToastMessage();
+
+// Hard CP submission backlog limit (from [xbox] max_cp_backlog in bbxbox.ini)
+// and live aggregate backlog reading for slow-present diagnostics.
+void SetMaxCpBacklog(std::uint32_t max_backlog);
+[[nodiscard]] std::uint64_t CpBacklog();
 
 // The baked console shaders (<dump>/bbx_shaders.cache), once StartGuest has
 // loaded them: one line for the HUD, and a look-up by interface hash for the

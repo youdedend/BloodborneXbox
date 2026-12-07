@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "host/d3d12/bbx_common.h"
+#include "host/d3d12/bbx_quarantine.h"
 
 namespace bbx::d3d12 {
 
@@ -185,26 +186,78 @@ std::uint32_t ChooseBakeWorkerCount(std::uint32_t hardware_threads,
     return chosen;
 }
 
-std::uint32_t ChooseDxcOptimizationLevel(std::string_view hlsl) noexcept {
-    const std::size_t bytes = hlsl.size();
-    if (bytes >= 49152u) return 0u;  // >= 48 KiB HLSL: -O0 avoids quadratic DXC SSA/GVN passes
-
-    std::size_t lines = 0;
-    std::size_t loops = 0;
-    std::size_t branches = 0;
-    for (std::size_t i = 0; i < bytes; ++i) {
-        const char c = hlsl[i];
-        if (c == '\n') {
-            ++lines;
-        } else if (c == 'f' && i + 5 < bytes && std::memcmp(hlsl.data() + i, "for (", 5) == 0) {
-            ++loops;
-        } else if (c == 'i' && i + 4 < bytes && std::memcmp(hlsl.data() + i, "if (", 4) == 0) {
-            ++branches;
+std::uint32_t ChooseDxcOptimizationLevel(std::string_view hlsl, bool recovery_mode,
+                                         std::string_view shader_name) noexcept {
+    if (recovery_mode) return 0u;
+    const auto contains = [&](std::string_view needle) {
+        for (std::size_t at = 0; at + needle.size() <= shader_name.size(); ++at) {
+            bool match = true;
+            for (std::size_t k = 0; k < needle.size(); ++k) {
+                if (std::tolower(static_cast<unsigned char>(shader_name[at + k])) != needle[k]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+    // Known expensive vertex families need the conservative path even when
+    // their generated source happens to fall below the size threshold.
+    if (contains("cloth") || contains("velo_skin")) return 0u;
+    if (hlsl.size() >= 24576u) return 0u;
+    std::size_t lines = 0, loops = 0, branches = 0;
+    for (std::size_t i = 0; i < hlsl.size();) {
+        const unsigned char c = static_cast<unsigned char>(hlsl[i]);
+        if (c == '\n') ++lines;
+        if (!std::isalpha(c) && c != '_') { ++i; continue; }
+        const std::size_t start = i++;
+        while (i < hlsl.size() &&
+               (std::isalnum(static_cast<unsigned char>(hlsl[i])) || hlsl[i] == '_')) ++i;
+        const auto token = hlsl.substr(start, i - start);
+        std::size_t paren = i;
+        while (paren < hlsl.size() && std::isspace(static_cast<unsigned char>(hlsl[paren]))) ++paren;
+        if (paren < hlsl.size() && hlsl[paren] == '(') {
+            if (token == "for" || token == "while") ++loops;
+            if (token == "if" || token == "switch") ++branches;
         }
     }
-    if (lines >= 1200u || loops >= 12u || branches >= 160u) return 0u;
-    if (bytes >= 24576u || lines >= 600u || loops >= 6u || branches >= 80u) return 1u;
-    return 3u;
+    if (lines >= 600u || loops >= 6u || branches >= 80u) return 0u;
+    return 1u;
+}
+
+BakeInflightRecovery RecoverBakeInflight(bool file_present, std::string_view text,
+                                          Quarantine& quarantine) {
+    BakeInflightRecovery out;
+    out.isolate = file_present;
+    if (!file_present) return out;
+    out.quarantined = ParseMultiWorkerInflight(text);
+    if (out.quarantined.empty()) {
+        const auto legacy = RecoverFromInflight(text, quarantine);
+        if (legacy.found) {
+            const auto parsed = ParseInflight(text);
+            WorkerInflightSlot slot;
+            slot.active = true;
+            slot.hash = parsed.unit.hash;
+            slot.bundle = parsed.unit.bundle;
+            slot.entry = parsed.unit.entry;
+            slot.index = parsed.index;
+            slot.total = parsed.total;
+            out.quarantined.push_back(std::move(slot));
+        }
+    }
+    for (const auto& slot : out.quarantined) quarantine.Add(slot.hash);
+    return out;
+}
+
+bool BakeStageTimedOut(std::string_view stage, std::uint64_t seconds) noexcept {
+    return seconds >= 120u && (stage == "DXC compile" || stage == "DXIL signing");
+}
+
+bool BakeCheckpointDue(std::uint32_t dirty_signed, std::uint32_t processed,
+                       std::uint64_t seconds_since_save, bool cancelling) noexcept {
+    return dirty_signed > 0u && (cancelling || dirty_signed >= 150u || processed >= 150u ||
+                                seconds_since_save >= 60u);
 }
 
 namespace {
@@ -253,7 +306,7 @@ std::uint32_t ParseDec32(std::string_view s) noexcept {
 std::string SerializeMultiWorkerInflight(std::span<const WorkerInflightSlot> slots) {
     std::string out = "1\nmode=multithread\n";
     for (const WorkerInflightSlot& s : slots) {
-        if (!s.active || s.hash == 0) continue;
+        if (!s.active || s.waiting_for_dxc || s.hash == 0) continue;
         char line[384] = {};
         std::snprintf(
             line, sizeof(line),
@@ -333,30 +386,23 @@ std::vector<std::uint8_t> SerializeBakeCheckpoint(
     std::vector<CacheEntry> sorted = entries;
     std::sort(sorted.begin(), sorted.end(),
               [](const CacheEntry& a, const CacheEntry& b) { return a.key < b.key; });
-    const std::vector<std::uint8_t> cache_bytes = SerializeCache(stamp, sorted, blobs);
-
-    std::vector<std::uint8_t> payload(cache_bytes.size() + bindings_text.size());
-    if (!cache_bytes.empty()) {
-        std::memcpy(payload.data(), cache_bytes.data(), cache_bytes.size());
-    }
-    if (!bindings_text.empty()) {
-        std::memcpy(payload.data() + cache_bytes.size(), bindings_text.data(), bindings_text.size());
-    }
-    const std::uint64_t hash = bbx::Fnv1a64(std::span<const std::uint8_t>(payload));
-
     std::vector<std::uint8_t> out;
-    out.reserve(kCheckpointHeaderBytes + payload.size());
-    for (char c : kCheckpointMagic) {
-        out.push_back(static_cast<std::uint8_t>(c));
+    {
+        const auto cache_bytes = SerializeCache(stamp, sorted, blobs);
+        // One final allocation, no separate 20+ MiB payload staging vector.
+        // Keep the v1 wire format so existing console checkpoints still resume.
+        out.reserve(kCheckpointHeaderBytes + cache_bytes.size() + bindings_text.size());
+        for (char c : kCheckpointMagic) out.push_back(static_cast<std::uint8_t>(c));
+        AppendU32(out, kCheckpointVersion);
+        AppendU32(out, static_cast<std::uint32_t>(cache_bytes.size()));
+        AppendU32(out, static_cast<std::uint32_t>(bindings_text.size()));
+        AppendU64(out, 0);  // fill the payload digest below
+        out.insert(out.end(), cache_bytes.begin(), cache_bytes.end());
+        out.insert(out.end(), bindings_text.begin(), bindings_text.end());
     }
-    AppendU32(out, kCheckpointVersion);
-    AppendU32(out, static_cast<std::uint32_t>(cache_bytes.size()));
-    AppendU32(out, static_cast<std::uint32_t>(bindings_text.size()));
-    AppendU64(out, hash);
-    out.resize(kCheckpointHeaderBytes + payload.size());
-    if (!payload.empty()) {
-        std::memcpy(out.data() + kCheckpointHeaderBytes, payload.data(), payload.size());
-    }
+    const auto hash = bbx::Fnv1a64(std::span<const std::uint8_t>(out).subspan(kCheckpointHeaderBytes));
+    for (std::size_t k = 0; k < 8; ++k)
+        out[16u + k] = static_cast<std::uint8_t>(hash >> (8u * k));
     return out;
 }
 

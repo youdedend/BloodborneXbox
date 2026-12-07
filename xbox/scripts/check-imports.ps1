@@ -62,14 +62,22 @@ $AllowedModules = @(
     "^windows\.storage\.dll$", "^sechost\.dll$",
     "^powrprof\.dll$", "^shcore\.dll$",
     "^bcrypt\.dll$", "^ntdll\.dll$", "^rpcrt4\.dll$", "^mmdevapi\.dll$", "^avrt\.dll$",
-    "^windowscodecs\.dll$"
+    "^windowscodecs\.dll$",
+    # Winsock, for the read-only log page on the LAN
+    # (xbox/platform/wifi_log_server.cpp, `privateNetworkClientServer` in the
+    # manifest). ws2_32 is a platform DLL an AppContainer may import; the UDP
+    # sockets bbhost's net layer already opens go through this import as well.
+    "^ws2_32\.dll$"
 )
 
 # The modules the platform (or the VCLibs framework package the manifest
 # requires) provides, for the "does it ship with us" question only.
 $PlatformProvided = @(
     "^api-ms-win-", "^ext-ms-win-", "^vcruntime140(_1)?_app", "^msvcp140(_\d+)?_app",
-    "^vccorlib140_app", "^concrt140_app"
+    "^vccorlib140_app", "^concrt140_app",
+    # Windows itself ships ws2_32.dll (it is not a payload DLL), which is what
+    # makes the log page's socket an import and not a file the package must carry.
+    "^ws2_32\.dll$"
 )
 
 # Symbols that exist but are refused at run time inside an AppContainer. Each has

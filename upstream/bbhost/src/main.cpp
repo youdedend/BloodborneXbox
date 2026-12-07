@@ -1094,7 +1094,7 @@ LONG CALLBACK bp_handler(EXCEPTION_POINTERS* ep) {
 
 void hle_bp_arm(std::uint64_t va) {
     DWORD old = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(static_cast<std::uintptr_t>(va & ~0xfffull)), 0x2000, PAGE_EXECUTE_READWRITE, &old)) {
+    if (!VirtualProtect(reinterpret_cast<void*>(static_cast<std::uintptr_t>(va & ~0xfffull)), 0x2000, PAGE_EXECUTE_READWRITE, &old)) {  // xbox-audit-ignore: desktop host entry point, not in the UWP link
         host_log("bp: cannot unprotect 0x%llx", static_cast<unsigned long long>(va));
         return;
     }

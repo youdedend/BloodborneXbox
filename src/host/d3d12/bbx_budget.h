@@ -7,6 +7,7 @@
 // "no, and here is what to degrade". Nothing in the backend allocates outside
 // an owner, which is what makes the budget line in loader.log.txt add up.
 #pragma once
+#include <utility>
 
 #include <cstdint>
 #include <string>
@@ -122,6 +123,45 @@ private:
     bool paging_armed_ = true;
     std::uint64_t paged_out_ = 0;
     std::uint64_t paged_in_ = 0;
+};
+
+// A subsystem's share of one owner, not the owner's entire balance. Reserve
+// before creating a resource, roll back on failure, and Reset only after its GPU
+// resources have been retired. This prevents launch/relaunch from leaking budget
+// and prevents one subsystem's teardown from freeing another's reservations.
+// The Budget must outlive the account; like Budget this is externally serialized.
+class BudgetAccount {
+public:
+    BudgetAccount() = default;
+    BudgetAccount(Budget& budget, Owner owner) : budget_(&budget), owner_(owner) {}
+    ~BudgetAccount() { Reset(); }
+    BudgetAccount(const BudgetAccount&) = delete;
+    BudgetAccount& operator=(const BudgetAccount&) = delete;
+    BudgetAccount(BudgetAccount&& other) noexcept { *this = std::move(other); }
+    BudgetAccount& operator=(BudgetAccount&& other) noexcept {
+        if (this != &other) {
+            Reset(); budget_ = other.budget_; owner_ = other.owner_; bytes_ = other.bytes_;
+            other.budget_ = nullptr; other.bytes_ = 0;
+        }
+        return *this;
+    }
+
+    // Rebinding is only valid after the previous resources have been released.
+    void Bind(Budget& budget, Owner owner) { Reset(); budget_ = &budget; owner_ = owner; }
+    [[nodiscard]] bool Acquire(std::uint64_t bytes);
+    void Release(std::uint64_t bytes);
+    void Reset();
+    BudgetAccount Extract(std::uint64_t bytes) {
+        BudgetAccount out;
+        if (bytes <= bytes_) { out.budget_ = budget_; out.owner_ = owner_; out.bytes_ = bytes; bytes_ -= bytes; }
+        return out;
+    }
+    [[nodiscard]] std::uint64_t bytes() const { return bytes_; }
+
+private:
+    Budget* budget_ = nullptr;
+    Owner owner_ = Owner::kReserve;
+    std::uint64_t bytes_ = 0;
 };
 
 }  // namespace bbx::d3d12

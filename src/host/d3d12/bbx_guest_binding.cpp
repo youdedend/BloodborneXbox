@@ -27,7 +27,7 @@ const char* BindingVerdictName(BindingVerdict verdict) {
 }
 
 BindingWrite DecideBindingWrite(const BindingPlan& plan, const std::uint32_t* user, const GuestPageTable& table,
-                                ReadGuest read, void* context, std::uint64_t base_limit) {
+                                ReadGuest read, void* context, std::uint64_t base_limit, bool virtual_buffer) {
     BindingWrite out;
     out.binding = plan.binding;
     out.kind = plan.kind;
@@ -54,6 +54,14 @@ BindingWrite DecideBindingWrite(const BindingPlan& plan, const std::uint32_t* us
                               " bytes): ") +
                   SlotVerdictName(decision.verdict);
         return out;
+    }
+    if (virtual_buffer) {
+        std::vector<GuestRun> runs;
+        if (SlabRuns(table, decision.view.base, decision.view.bytes, &runs)) {
+            out.verdict = BindingVerdict::kWrite;
+            out.dwords = static_cast<std::uint32_t>((decision.view.bytes + 3) / 4);
+            return out;
+        }
     }
     // Step 3: one buffer view names one resource, so the range has to be inside a
     // single slab. A range that starts in one slab and ends in the next is not

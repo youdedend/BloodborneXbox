@@ -105,7 +105,7 @@ static std::vector<std::uintptr_t> g_kept;
 
 static void protect_page_rwx(std::uintptr_t page) {
 #if defined(_WIN32)
-    win_protect(reinterpret_cast<void*>(page), 0x1000, PAGE_EXECUTE_READWRITE);
+    win_protect(reinterpret_cast<void*>(page), 0x1000, PAGE_EXECUTE_READWRITE);  // xbox-audit-ignore: #else of the BBX_UWP split, console body is empty
 #else
     mprotect(reinterpret_cast<void*>(page), 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC);
 #endif
@@ -158,7 +158,7 @@ void guest_mark_executable(GuestMemory* mem, std::uint64_t va, std::size_t size)
 
 static bool protect_rw_range(void* p, std::size_t size, bool exec) {
 #if defined(_WIN32)
-    return win_protect(p, size, exec ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
+    return win_protect(p, size, exec ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);  // xbox-audit-ignore: #else of the BBX_UWP split, console body is empty
 #else
     return mprotect(p, size, PROT_READ | PROT_WRITE | (exec ? PROT_EXEC : 0)) == 0;
 #endif
@@ -195,7 +195,7 @@ bool guest_protect_rw(GuestMemory* mem, std::uint64_t va, std::size_t size) {
 bool guest_protect_rwx(GuestMemory* mem, std::uint64_t va, std::size_t size) {
     void* p = guest_ptr(*mem, va);
 #if defined(_WIN32)
-    return win_protect(p, size, PAGE_EXECUTE_READWRITE);
+    return win_protect(p, size, PAGE_EXECUTE_READWRITE);  // xbox-audit-ignore: #else of the BBX_UWP split, console body is empty
 #else
     return mprotect(p, size, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
 #endif

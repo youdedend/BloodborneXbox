@@ -30,6 +30,28 @@ void LogVF(Level level, const char* format, std::va_list args);
 // USB mirrors when active) and flushes immediately.
 void LogMirroredMessage(Level level, const char* format, ...);
 
+// Writes a pre-formatted multi-line block (e.g. the 8-entry GPU submit ring) to
+// both `loader.log` and `errors.log` (plus USB mirrors) in a single write+flush
+// per handle without the 1024-byte single-line truncation limit.
+void LogMirroredBlock(const char* text);
+
+// Emergency hang/watchdog exit helpers: zero `g_mutex`, zero heap allocation,
+// zero `OutputDebugStringA`, single `WriteFile` + `FlushFileBuffers` per handle.
+// `LogEmergencyHalt()` stops all non-emergency log writes from other threads so
+// guest threads cannot race on file/USB handles before TerminateProcess().
+void LogEmergencyHalt();
+// Monotonic GetTickCount64() stamp (low bit set, 0 while not halted) recorded
+// by the first LogEmergencyHalt() call so the lock-free watchdog thread can
+// hard-terminate if FatalFlushAndTerminate() stalls inside a USB flush.
+[[nodiscard]] std::uint64_t LogEmergencyStartedMs();
+void LogEmergencyWriteLocal(const char* text);
+void LogEmergencyWriteMirror(const char* text);
+
+// Independent append handles for the 5s bake sampler: never acquires the
+// normal logger/recent-line/mirror mutexes. Called OFF the UI thread because
+// storage itself can block. Debug output precedes any disk operation.
+void LogIndependentTelemetry(const char* line);
+
 // Elapsed milliseconds since LogOpen, matching the `[seconds.ms]` prefix.
 [[nodiscard]] std::uint64_t LogElapsedMs();
 

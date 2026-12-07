@@ -11,6 +11,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/host/d3d12/bbx_gpu_watch.h"
 #include "src/host/d3d12/device.h"
 #include "src/host/d3d12/pipeline.h"
 #include "src/host/d3d12/replay.h"
@@ -101,6 +103,9 @@ struct D3d12Session::Impl {
     mutable std::mutex gpu_mutex;
     std::atomic<const char*> present_phase{"idle"};
     std::atomic<const char*> gpu_mutex_owner{"none"};
+    bool last_waitable_paced = false;
+    bool last_frame_presented = false;
+    D3d12Session::FrameTiming last_frame_timing{};
 
     // The guest's memory (Slice 5B-1): the page table and the lazily resident
     // slabs, and the binding host/gpu.h's implementation sees. The hooks are
@@ -110,8 +115,8 @@ struct D3d12Session::Impl {
     d3d12::GuestMemory guest_memory;
     d3d12::GuestGpuBinding guest_binding;
     std::string guest_memory_line;
-    // The guest arena's descriptors, reserved once at Create: space 3's 33 and
-    // three stage regions of 191 (bbx_guest_root.h's GuestHeapLayout), followed
+    // The guest arena's descriptors, reserved once at Create: eight space-3 versions and
+    // three stage regions of 319 (bbx_guest_root.h's GuestHeapLayout), followed
     // by the dynamic ring-buffered CBV/SRV/UAV descriptor pool.
     std::unique_ptr<d3d12::DescriptorRing> guest_arena;
     std::unique_ptr<d3d12::DescriptorRing> guest_sampler_arena;
@@ -140,6 +145,14 @@ struct D3d12Session::Impl {
         return desc;
     }
 
+    struct ScopedOwner {
+        std::atomic<const char*>& slot;
+        ScopedOwner(std::atomic<const char*>& s, const char* name) : slot(s) {
+            slot.store(name, std::memory_order_relaxed);
+        }
+        ~ScopedOwner() { slot.store("none", std::memory_order_relaxed); }
+    };
+
     // The binding's hooks. Each one is the device's own answer, or a plain false
     // when the thing it names does not exist: a null hook is never installed.
     static std::uint64_t FenceSubmitted(void* user) { return static_cast<Impl*>(user)->device.SubmittedValue(); }
@@ -147,8 +160,15 @@ struct D3d12Session::Impl {
     static std::uint64_t FenceSignal(void* user) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "FenceSignal");
         impl.FlushAllLocked();
-        return impl.device.Signal();
+        // FlushAllLocked() calls ExecuteAndSignal() whenever any memory, compute,
+        // or graphics batch had pending ops. When no command list was open, return
+        // the latest already-submitted fence directly instead of hammering
+        // ID3D12CommandQueue::Signal() with empty `type=signal ops=0` calls on
+        // every idle CP job (host_gpu_mem_write_serial returns submitted - 1 to
+        // match upstream host/gpu.h's strictly-greater serial contract).
+        return impl.device.SubmittedValue();
     }
     static bool FenceWait(void* user, std::uint64_t value, std::uint64_t timeout_ms) {
         // Flush any open batched command lists before waiting, then release
@@ -156,6 +176,7 @@ struct D3d12Session::Impl {
         Impl& impl = *static_cast<Impl*>(user);
         {
             std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+            ScopedOwner own(impl.gpu_mutex_owner, "FenceWait_Flush");
             impl.FlushAllLocked();
         }
         while (true) {
@@ -165,15 +186,9 @@ struct D3d12Session::Impl {
             timeout_ms -= slice;
         }
     }
-    struct ScopedOwner {
-        std::atomic<const char*>& slot;
-        ScopedOwner(std::atomic<const char*>& s, const char* name) : slot(s) {
-            slot.store(name, std::memory_order_relaxed);
-        }
-        ~ScopedOwner() { slot.store("none", std::memory_order_relaxed); }
-    };
 
     static bool MemWrite(void* user, std::uint64_t va, const void* data, std::size_t bytes) {
+        if (va == 0 || va == ~0ull || data == nullptr || bytes == 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
         ScopedOwner own(impl.gpu_mutex_owner, "MemWrite");
@@ -182,6 +197,7 @@ struct D3d12Session::Impl {
         return impl.guest_memory.WriteGuest(impl.guest_plan.table, va, data, bytes) == d3d12::Status::kOk;
     }
     static bool MemFill(void* user, std::uint64_t va, std::uint32_t value, std::size_t bytes) {
+        if (va == 0 || va == ~0ull || bytes == 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
         ScopedOwner own(impl.gpu_mutex_owner, "MemFill");
@@ -190,6 +206,7 @@ struct D3d12Session::Impl {
         return impl.guest_memory.FillGuest(impl.guest_plan.table, va, value, bytes) == d3d12::Status::kOk;
     }
     static bool MemCopy(void* user, std::uint64_t dst, std::uint64_t src, std::size_t bytes) {
+        if (dst == 0 || dst == ~0ull || src == 0 || src == ~0ull || bytes == 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
         ScopedOwner own(impl.gpu_mutex_owner, "MemCopy");
@@ -198,6 +215,7 @@ struct D3d12Session::Impl {
         return impl.guest_memory.CopyGuest(impl.guest_plan.table, dst, src, bytes) == d3d12::Status::kOk;
     }
     static bool ReadGuest(void* user, std::uint64_t va, void* out, std::size_t bytes) {
+        if (va == 0 || va == ~0ull || out == nullptr || bytes == 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
         ScopedOwner own(impl.gpu_mutex_owner, "ReadGuest");
@@ -265,11 +283,16 @@ struct D3d12Session::Impl {
         impl.guest_graphics.ForgetRegion(lo, hi);
     }
     static void TextureWritten(void* user, std::uint64_t va, std::size_t bytes) {
+        // Reject null/zero-byte/wrapping ranges (e.g. deferred Scaleform
+        // stubs reporting memory 0x0, 0 bytes) BEFORE taking gpu_mutex or
+        // flushing graphics/compute queues.
+        if (va == 0 || va == ~0ull || bytes == 0 || bytes > (~0ull - va)) return;
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+        ScopedOwner own(impl.gpu_mutex_owner, "TextureWritten");
         impl.FlushComputeLocked();
         impl.FlushGraphicsLocked();
-        if (va != 0 && bytes != 0 && hle_kernel_va_mapped(va, bytes)) {
+        if (hle_kernel_va_mapped(va, bytes)) {
             (void)impl.guest_memory.WriteGuest(
                 impl.guest_plan.table, va,
                 reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
@@ -330,6 +353,89 @@ struct D3d12Session::Impl {
         d3d12::SetGuestGpuBinding(&guest_binding);
     }
 
+    // The frame's own line (bbx_gpu_watch.h's GpuFrameDiag): the fence, the
+    // health the watch reported, what the guest submitted, and how long the
+    // present took. Written for the first twenty frames of a boot and for every
+    // frame that went wrong, so the next console run names the flip a hang began
+    // on instead of leaving the watchdog's five-second window as the only clue.
+    std::uint64_t diag_prev_draws = 0;
+    std::uint64_t diag_prev_dispatches = 0;
+    // A ceiling on the frame lines, so "diagnostics on anomalies" can never become
+    // "diagnostics on every frame" again: the run that produced 12,000 false
+    // "gpu hung" lines is why this exists.
+    static constexpr std::uint64_t kMaxDiagLines = 400;
+    std::uint64_t diag_lines = 0;
+    void LogFrameDiag(std::uint64_t end_frame_ms, d3d12::PresentOutcome outcome) {
+        d3d12::GpuFrameDiag diag{};
+        diag.frame = replay.Stats().frames;
+        const d3d12::GpuHealthSample health = device.LastHealth();
+        diag.submitted = device.SubmittedValue();
+        diag.completed = device.CompletedValue();
+        diag.end_frame_ms = end_frame_ms;
+        diag.draws = guest_graphics.Drawn();
+        diag.dispatches = guest_compute.Ran();
+        diag.draws_frame = diag.draws >= diag_prev_draws ? diag.draws - diag_prev_draws : 0;
+        diag.dispatches_frame =
+            diag.dispatches >= diag_prev_dispatches ? diag.dispatches - diag_prev_dispatches : 0;
+        diag.pso_created = guest_graphics.PsosCreated();
+        diag.pso_last_us = guest_graphics.LastPsoUs();
+        diag.untile_dispatches = replay.Stats().dispatches;
+        diag.slabs_resident = guest_memory.SlabsResident();
+        diag.vs_key = guest_graphics.LastVsKey();
+        diag.ps_key = guest_graphics.LastPsKey();
+        {
+            std::lock_guard<std::mutex> lk(frame_mutex);
+            diag.guest_frames = static_cast<std::uint32_t>(
+                guest_frames > 0xffffffffull ? 0xffffffffull : guest_frames);
+            diag.guest_frames_dropped = static_cast<std::uint32_t>(
+                guest_frames_dropped > 0xffffffffull ? 0xffffffffull : guest_frames_dropped);
+        }
+        diag.health = health.health;
+        diag.silent_ms = health.silent_ms;
+        diag.outstanding = static_cast<std::uint32_t>(
+            health.outstanding > 0xffffffffull ? 0xffffffffull : health.outstanding);
+        diag.removed_reason = static_cast<long>(device.RemovedReason());
+        diag.present = outcome;
+        diag.submit_ms = replay.LastSubmitMs();
+        diag.dxgi_present_ms = replay.LastDxgiPresentMs();
+        diag.queue_mutex_wait_ms = replay.LastQueueMutexWaitMs();
+        diag.dxgi_call_ms = replay.LastDxgiCallMs();
+        diag_prev_draws = diag.draws;
+        diag_prev_dispatches = diag.dispatches;
+        const bool dump_ring = d3d12::GpuSubmitRingDumpWanted(diag);
+        if (!d3d12::GpuFrameDiagWanted(diag) && !dump_ring) { return; }
+        if (diag_lines >= kMaxDiagLines) {
+            if (diag_lines == kMaxDiagLines) {
+                ++diag_lines;
+                LogMirroredMessage(Level::kWarn,
+                                   "d3d12: %llu frame diagnostic line(s) written; further ones are "
+                                   "suppressed until the next boot",
+                                   static_cast<unsigned long long>(kMaxDiagLines));
+            }
+            return;
+        }
+        ++diag_lines;
+        const bool healthy = (diag.health == d3d12::GpuHealth::kOk || diag.health == d3d12::GpuHealth::kIdle) &&
+                             diag.removed_reason == 0 && diag.end_frame_ms <= d3d12::kSlowPresentRingMs &&
+                             diag.present != d3d12::PresentOutcome::kRefusedHung;
+        // Flushed *before* the next frame: a hang takes the log with it otherwise.
+        // Mirrored and flushed: a hang takes an unflushed line with it, and this
+        // is the line that says which flip began the hang.
+        LogMirroredMessage(healthy ? Level::kInfo : Level::kWarn, "d3d12: %s",
+                           d3d12::FormatGpuFrameDiag(diag).c_str());
+        // On a GPU hang or any slow present (> 200 ms), flush the last 8
+        // pre-submit GPU breadcrumbs to errors.log in one write+flush pass.
+        if (dump_ring && ring_dumps < kMaxRingDumps) {
+            ++ring_dumps;
+            char ring_buf[2900];
+            if (device.FormatSubmitRingTo(ring_buf, sizeof(ring_buf), /*non_blocking=*/true) > 0) {
+                LogMirroredBlock(ring_buf);
+            }
+        }
+    }
+    static constexpr std::uint64_t kMaxRingDumps = 64;
+    std::uint64_t ring_dumps = 0;
+
     void FillReport() {
         report.ready = ready;
         report.uma = device.IsUma();
@@ -380,7 +486,8 @@ void TakeGuestFrame(const bbx::platform::GuestFrame& frame) {
 }  // namespace
 
 bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t window_width,
-                                        std::uint32_t window_height, bool debug_layer) {
+                                        std::uint32_t window_height, bool debug_layer,
+                                        bool allow_tearing) {
     if (impl_ == nullptr) { return d3d12::Status::kUnavailable; }
     Impl& impl = *impl_;
     impl.ready = false;
@@ -416,8 +523,12 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
                impl.console_caps.name, impl.console_caps.max_swap_width,
                impl.console_caps.max_swap_height, DescribeOutput(impl.plan, tv).c_str());
 
+    const bool enable_tearing = allow_tearing && impl.device.TearingSupported();
+    LogMessage(Level::kInfo, "d3d12: swapchain tearing=%d (requested=%d, hw_supported=%d)",
+               enable_tearing ? 1 : 0, allow_tearing ? 1 : 0,
+               impl.device.TearingSupported() ? 1 : 0);
     impl.report.status =
-        impl.swapchain.Create(impl.device, core_window, impl.plan, impl.device.TearingSupported());
+        impl.swapchain.Create(impl.device, core_window, impl.plan, enable_tearing);
     if (impl.report.status != d3d12::Status::kOk) {
         LogMessage(Level::kError, "d3d12: swapchain creation failed (%s)",
                    d3d12::StatusName(impl.report.status));
@@ -479,12 +590,12 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
 
     impl.ready = true;
     // The guest's memory: the console's own windows (5 GiB of RAM and the GPU's
-    // 4 GiB alias over it) in 256 MiB slabs, and the two tables the shaders walk
+    // 4 GiB alias over it) in on-demand 32 MiB slabs, and the two tables the shaders walk
     // (bbx_guest_mem.h). A plan that does not fit is a boot report line, not a
     // failed device: the rest of the port still runs.
     impl.guest_plan = d3d12::PlanConsoleGuestMemory();
     impl.guest_memory_line = impl.guest_plan.Report();
-    // The guest arena's descriptors first: space 3 (the page table and 32 slabs)
+    // The guest arena's descriptors first: space 3 (eight versions of the page table and 249 slab views)
     // and one region per stage, out of the device's single shader-visible heap
     // (bbx_guest_root.h's rule 4 - one heap per command list, and a copy may not
     // come from a shader-visible source).
@@ -523,6 +634,7 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
     } else {
         LogMessage(Level::kError, "d3d12: %s", impl.guest_plan.refused.c_str());
     }
+    impl.guest_memory.SetFlushCallback([&impl] { impl.FlushAllLocked(); });
     if (impl.guest_memory.Ready()) {
         const d3d12::Status compute = impl.guest_compute.Create(
             impl.device, impl.pipelines, impl.guest_memory, impl.guest_arena.get(),
@@ -634,8 +746,28 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         impl.ready = false;
         impl.report.ready = false;
         impl.report.status = d3d12::Status::kDeviceLost;
-        LogMessage(Level::kError, "d3d12: device removed; the HUD stops here");
+        // Mirrored and flushed: the caller terminates the process a few lines
+        // later (main.cpp's DrawFrame), and an unflushed line goes with it. The
+        // watch's own sentence is what says whether this was a hang or a driver
+        // fault, and how long the GPU had been quiet.
+        LogMirroredMessage(Level::kError, "d3d12: device removed; the HUD stops here (%s)",
+                           impl.device.DescribeHealth().c_str());
         return d3d12::Status::kDeviceLost;
+    }
+    impl.last_waitable_paced = false;
+    impl.last_frame_presented = false;
+    impl.last_frame_timing = {};
+    // Gate recording & Present on the DXGI frame-latency waitable object outside
+    // all GPU mutexes so Present() never hits an exhausted compositor flip queue.
+    impl.present_phase.store("WaitFrameLatency", std::memory_order_relaxed);
+    if (!impl.swapchain.AcquireFrameSlot(16u)) {
+        impl.last_waitable_paced = true;
+        impl.present_phase.store("idle", std::memory_order_relaxed);
+        (void)impl.device.SampleHealth();
+        if (impl.device.Halted()) {
+            return d3d12::Status::kDeviceLost;
+        }
+        return d3d12::Status::kOk;
     }
     impl.present_phase.store("BeginFrame", std::memory_order_relaxed);
     LogCrumb("replay: begin frame");
@@ -796,8 +928,23 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         impl.present_phase.store("idle", std::memory_order_relaxed);
         return status;
     }
-    impl.present_phase.store("EndFrame_Present", std::memory_order_relaxed);
-    const d3d12::Status presented = impl.replay.EndFrame(vsync);
+    impl.present_phase.store("EndFrame_Submit", std::memory_order_relaxed);
+    // The span that used to freeze the console: close + submit + Present. It is
+    // measured and reported, because "present 412 ms" next to the flip number is
+    // the difference between a diagnosis and a five-second watchdog window.
+    const auto end_frame_started = std::chrono::steady_clock::now();
+    const d3d12::Status presented = impl.replay.EndFrame(vsync, &impl.present_phase);
+    impl.last_frame_presented = (presented == d3d12::Status::kOk) && impl.replay.LastFramePresented();
+    const std::uint64_t end_frame_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - end_frame_started)
+            .count());
+    impl.last_frame_timing.ran_end_frame = true;
+    impl.last_frame_timing.end_frame_ms = end_frame_ms;
+    impl.last_frame_timing.submit_ms = impl.replay.LastSubmitMs();
+    impl.last_frame_timing.dxgi_present_ms = impl.replay.LastDxgiPresentMs();
+    impl.last_frame_timing.queue_mutex_wait_ms = impl.replay.LastQueueMutexWaitMs();
+    impl.last_frame_timing.dxgi_call_ms = impl.replay.LastDxgiCallMs();
     if (present_direct_rt != nullptr) {
         impl.retired_present_targets.push_back(
             {std::move(present_direct_rt), impl.device.SubmittedValue()});
@@ -827,6 +974,16 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         }
         impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
     }
+    // Three outcomes, not two: "the swapchain took it", "the swapchain still
+    // owned every buffer" (pacing, normal at more than the refresh rate) and "the
+    // gate refused because the watch latched a hang". Only the last one may be
+    // written into a log as a hang.
+    const d3d12::PresentOutcome outcome =
+        !impl.replay.LastFramePresented()
+            ? (impl.replay.LastFramePaced() ? d3d12::PresentOutcome::kPaced
+                                           : d3d12::PresentOutcome::kRefusedHung)
+            : d3d12::PresentOutcome::kPresented;
+    impl.LogFrameDiag(end_frame_ms, outcome);
     impl.present_phase.store("idle", std::memory_order_relaxed);
     return presented;
 }
@@ -935,7 +1092,62 @@ ConsoleCaps D3d12Session::Console() const {
 }
 
 bool D3d12Session::DeviceLost() const {
-    return impl_ != nullptr && impl_->device.DeviceLost();
+    return impl_ != nullptr && (impl_->device.Halted() || impl_->device.DeviceLost());
+}
+
+bool D3d12Session::HasPendingGuestFrame() const {
+    if (impl_ == nullptr) { return false; }
+    std::lock_guard<std::mutex> lk(impl_->frame_mutex);
+    return impl_->frame_pending || impl_->frame_direct_pending;
+}
+
+bool D3d12Session::LastFramePaced() const {
+    return impl_ != nullptr && (impl_->last_waitable_paced || impl_->replay.LastFramePaced());
+}
+
+bool D3d12Session::LastFramePresented() const {
+    return impl_ != nullptr && impl_->last_frame_presented;
+}
+
+D3d12Session::FrameTiming D3d12Session::LastFrameTiming() const {
+    return impl_ != nullptr ? impl_->last_frame_timing : FrameTiming{};
+}
+
+void D3d12Session::PollHealth() {
+    if (impl_ == nullptr || !impl_->ready) { return; }
+    (void)impl_->device.SampleHealth();
+}
+
+void D3d12Session::PollHealthLockFree() {
+    if (impl_ == nullptr || !impl_->ready) { return; }
+    (void)impl_->device.SampleHealthNonBlocking();
+}
+
+void D3d12Session::SetHangCallback(HangCallback cb, void* user) {
+    if (impl_ == nullptr) { return; }
+    impl_->device.SetHangCallback(cb, user);
+}
+
+std::size_t D3d12Session::FormatSubmitRingTo(char* out, std::size_t cap,
+                                             bool non_blocking) const {
+    if (impl_ == nullptr) {
+        if (out != nullptr && cap > 0) out[0] = '\0';
+        return 0;
+    }
+    return impl_->device.FormatSubmitRingTo(out, cap, non_blocking);
+}
+
+std::size_t D3d12Session::FormatHealthTo(char* out, std::size_t cap, bool non_blocking) const {
+    if (impl_ == nullptr) {
+        if (out != nullptr && cap > 0) out[0] = '\0';
+        return 0;
+    }
+    return impl_->device.FormatHealthTo(out, cap, non_blocking);
+}
+
+std::string D3d12Session::DescribeHealth() const {
+    if (impl_ == nullptr) { return "no device"; }
+    return impl_->device.DescribeHealth();
 }
 
 const char* D3d12Session::PresentPhase() const {

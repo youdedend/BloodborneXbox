@@ -25,6 +25,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -36,6 +37,8 @@
 #include "src/host/d3d12/bbx_untile.h"
 
 namespace bbx::d3d12 {
+
+struct GpuSubmitRecord;
 
 class Device;
 class PipelineSet;
@@ -120,7 +123,7 @@ public:
                           std::uint64_t destination_bytes, std::uint32_t bytes_per_tile,
                           bool source_is_upload = false);
 
-    Status EndFrame(bool vsync);
+    Status EndFrame(bool vsync, std::atomic<const char*>* phase = nullptr);
 
     // Boot: dispatch, fence, readback, compare. `elements` is the buffer length.
     Status RunStreamSelftest(std::uint32_t elements = 64);
@@ -128,6 +131,22 @@ public:
     [[nodiscard]] const std::string& SelftestReport() const { return selftest_report_; }
 
     [[nodiscard]] const ReplayStats& Stats() const { return stats_; }
+    // Whether the last EndFrame's flip actually reached the compositor: a
+    // non-blocking Present answers DXGI_ERROR_WAS_STILL_DRAWING when every buffer
+    // is still the compositor's, and that is a skip, not a frame.
+    [[nodiscard]] bool LastFramePresented() const { return last_frame_presented_; }
+    // True when the last EndFrame's flip was skipped because the swapchain still
+    // owned every buffer (DXGI_ERROR_WAS_STILL_DRAWING). That is pacing - a loop
+    // faster than the refresh - and must never be reported as a hang.
+    [[nodiscard]] bool LastFramePaced() const { return last_frame_paced_; }
+    // Split of the last EndFrame wall clock: CloseAndSubmit vs DXGI Present.
+    [[nodiscard]] std::uint64_t LastSubmitMs() const { return last_submit_ms_; }
+    [[nodiscard]] std::uint64_t LastDxgiPresentMs() const { return last_dxgi_present_ms_; }
+    [[nodiscard]] std::uint64_t LastQueueMutexWaitMs() const { return last_queue_mutex_wait_ms_; }
+    [[nodiscard]] std::uint64_t LastDxgiCallMs() const { return last_dxgi_call_ms_; }
+    // The swapchain this replay presents into (its present/skip counters are what
+    // the frame diagnostic quotes).
+    [[nodiscard]] const Swapchain* Chain() const { return swapchain_; }
     [[nodiscard]] std::string Describe() const;
 
 private:
@@ -143,6 +162,7 @@ private:
     Status CreateFrameImage(std::uint32_t width, std::uint32_t height, DxgiFormat format);
     Status CreateSelftestResources(std::uint32_t elements);
     Status CloseAndSubmit();
+    Status CloseAndSubmit(const GpuSubmitRecord& meta);
     Status TransitionBarrier(ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
                              D3D12_RESOURCE_STATES after, bool uav = false);
 
@@ -203,6 +223,18 @@ private:
     std::uint32_t frame_width_ = 0;
     std::uint32_t frame_height_ = 0;
     bool in_frame_ = false;
+    bool last_frame_presented_ = false;
+    bool last_frame_paced_ = false;
+    std::uint64_t last_submit_ms_ = 0;
+    std::uint64_t last_dxgi_present_ms_ = 0;
+    std::uint64_t last_queue_mutex_wait_ms_ = 0;
+    std::uint64_t last_dxgi_call_ms_ = 0;
+    bool frame_untiled_this_frame_ = false;
+    std::uint32_t frame_untile_gx_ = 0;
+    std::uint32_t frame_untile_gy_ = 0;
+    std::uint32_t frame_untile_gz_ = 0;
+    std::uint32_t frame_untile_ops_ = 0;
+    std::uint64_t frame_upload_bytes_ = 0;
     bool selftest_passed_ = false;
     std::string selftest_report_ = "not run";
     ReplayStats stats_{};

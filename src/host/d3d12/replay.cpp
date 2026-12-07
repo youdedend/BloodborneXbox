@@ -3,6 +3,7 @@
 #include "src/host/d3d12/replay.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -237,7 +238,16 @@ Status Replay::UploadFrame(const std::uint8_t* pixels, const ScanoutDesc& desc) 
     const std::uint64_t bytes = pitch * height;
     // The staging buffer holds the guest's bytes whole (a tiled buffer is copied
     // up in one run) and then the detiled rows, so it is the larger of the two.
-    const std::uint64_t staging_bytes = std::max(bytes, scanout.bytes);
+    // For tiled frames whose height is not a multiple of 8 (e.g. 900p = 113 tile
+    // rows = 904 px), round up to full micro-tiles and zero-pad the tail so
+    // UntileCs never reads past the staging allocation.
+    const std::uint64_t tiled_full_bytes =
+        scanout.tiled
+            ? ((static_cast<std::uint64_t>(width) + 7ull) / 8ull) *
+                  ((static_cast<std::uint64_t>(height) + 7ull) / 8ull) *
+                  static_cast<std::uint64_t>(scanout.bytes_per_pixel) * 64ull
+            : 0ull;
+    const std::uint64_t staging_bytes = std::max(std::max(bytes, scanout.bytes), tiled_full_bytes);
     const bool shrink_staging =
         frame_staging_ != nullptr && staging_bytes > 0 && frame_staging_bytes_ > staging_bytes * 2u;
     if (last_upload_fence_ != 0 && device_->CompletedValue() < last_upload_fence_) {
@@ -281,13 +291,19 @@ Status Replay::UploadFrame(const std::uint8_t* pixels, const ScanoutDesc& desc) 
         frame_staging_bytes_ = staging_bytes;
     }
     frame_uploaded_this_frame_ = true;
+    frame_upload_bytes_ = staging_bytes;
     auto* rows = static_cast<std::uint8_t*>(frame_staging_mapped_);
     if (scanout.tiled) {
         // The guest's bytes are micro tiles, so a row copy would shear the
         // frame. They go up whole and UntileCs linearises them into a buffer
         // whose rows are the texture's - the copy after it is then the linear
         // one below, from bytes instead of from the guest's memory.
-        std::memcpy(rows, pixels, static_cast<std::size_t>(std::min<std::uint64_t>(scanout.bytes, staging_bytes)));
+        const std::size_t copy_bytes =
+            static_cast<std::size_t>(std::min<std::uint64_t>(scanout.bytes, staging_bytes));
+        std::memcpy(rows, pixels, copy_bytes);
+        if (tiled_full_bytes > copy_bytes && tiled_full_bytes <= staging_bytes) {
+            std::memset(rows + copy_bytes, 0, static_cast<std::size_t>(tiled_full_bytes - copy_bytes));
+        }
         if (frame_linear_ == nullptr || frame_linear_bytes_ < bytes) {
             if (frame_linear_ != nullptr && !gpu_drained) {
                 (void)device_->WaitIdle();
@@ -438,7 +454,11 @@ Status Replay::CreateWhiteTexture() {
     command_list_->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
     (void)TransitionBarrier(white.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    const Status submitted = CloseAndSubmit();
+    GpuSubmitRecord white_meta{};
+    white_meta.kind = GpuSubmitKind::kAtlas;
+    white_meta.bytes = kPitchAlignment;
+    white_meta.ops = 1;
+    const Status submitted = CloseAndSubmit(white_meta);
     if (submitted != Status::kOk) { return submitted; }
     if (!device_->WaitFor(device_->SubmittedValue())) {
         Log("replay: white texture upload fence did not pass");
@@ -654,8 +674,13 @@ Status Replay::DrawPresentDirect(ID3D12Resource* src_rt, DXGI_FORMAT format, std
     state = D3D12_RESOURCE_STATE_RENDER_TARGET;
 
     // Sample the native GPU render target directly without CPU copy or UntileCs.
-    (void)TransitionBarrier(src_rt, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    // Both halves of this trip are checked and both are undone: GuestGraphics
+    // hands the target in as an RTV and expects it back that way, so a barrier
+    // that failed here would leave a texture in a state the next draw into it does
+    // not name - which is the shape of a genuine GPU hang, not a cosmetic one.
+    const Status to_srv = TransitionBarrier(src_rt, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (to_srv != Status::kOk) { return to_srv; }
 
     const std::uint32_t slot = device_->FrameIndex() % static_cast<std::uint32_t>(direct_frame_srvs_.size());
     const Slice& direct_srv = direct_frame_srvs_[slot];
@@ -690,9 +715,8 @@ Status Replay::DrawPresentDirect(ID3D12Resource* src_rt, DXGI_FORMAT format, std
     command_list_->DrawInstanced(3, 1, 0, 0);
 
     // Restore the native render target to GuestGraphics' invariant RENDER_TARGET state.
-    (void)TransitionBarrier(src_rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                            D3D12_RESOURCE_STATE_RENDER_TARGET);
-    return Status::kOk;
+    return TransitionBarrier(src_rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                             D3D12_RESOURCE_STATE_RENDER_TARGET);
 }
 
 Status Replay::UploadGlyphAtlas(const std::uint8_t* coverage, std::uint32_t width,
@@ -770,7 +794,12 @@ Status Replay::UploadGlyphAtlas(const std::uint8_t* coverage, std::uint32_t widt
     command_list_->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
     (void)TransitionBarrier(atlas_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    const Status submitted = CloseAndSubmit();
+    GpuSubmitRecord atlas_meta{};
+    atlas_meta.kind = GpuSubmitKind::kAtlas;
+    atlas_meta.bytes = static_cast<std::uint64_t>(pitch) * height;
+    atlas_meta.ops = 1;
+    atlas_meta.tag = (static_cast<std::uint64_t>(width) << 32) | static_cast<std::uint64_t>(height);
+    const Status submitted = CloseAndSubmit(atlas_meta);
     if (submitted != Status::kOk) { return submitted; }
     // The staging buffer must outlive the copy: wait for the fence that covers it
     // rather than letting it be released with the frame.
@@ -913,6 +942,9 @@ Status Replay::DispatchUntile(const UntilePlan& plan, ID3D12Resource* tiled_sour
     command_list_->SetComputeRootSignature(pipelines_->RootSignature(PassKind::kUntile));
     command_list_->SetPipelineState(pso);
     for (const UntileDispatch& dispatch : plan.dispatches) {
+        if (dispatch.groups_x == 0 || dispatch.groups_y == 0 || dispatch.groups_z == 0) {
+            continue;
+        }
         // b0, in untile.hlsl's own declaration order: uint2 tile_counts,
         // uint2 pixels, uint swizzle, uint bytes_per_tile, uint src_origin,
         // uint dst_row_pitch. The dispatch's src_offset is the only origin the
@@ -932,39 +964,103 @@ Status Replay::DispatchUntile(const UntilePlan& plan, ID3D12Resource* tiled_sour
         command_list_->Dispatch(dispatch.groups_x, dispatch.groups_y, dispatch.groups_z);
         (void)TransitionBarrier(linear_destination, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, /*uav=*/true);
+        frame_untiled_this_frame_ = true;
+        frame_untile_gx_ = dispatch.groups_x;
+        frame_untile_gy_ = dispatch.groups_y;
+        frame_untile_gz_ = dispatch.groups_z;
+        ++frame_untile_ops_;
         ++stats_.dispatches;
     }
     return Status::kOk;
 }
 
-Status Replay::EndFrame(bool vsync) {
+Status Replay::EndFrame(bool vsync, std::atomic<const char*>* phase) {
     if (!in_frame_) { return Status::kInvalidArgument; }
     in_frame_ = false;
+    last_frame_presented_ = false;
+    last_frame_paced_ = false;
+    last_submit_ms_ = 0;
+    last_dxgi_present_ms_ = 0;
     ID3D12Resource* buffer = swapchain_->CurrentBackBuffer();
     if (buffer == nullptr) { return Status::kUnavailable; }
+    // A device the watch has latched out (or one DXGI removed) gets no more work
+    // from this frame: the command list stays closed, the allocator it used is
+    // recycled when the device is destroyed, and the caller is told the truth so
+    // the process can exit instead of feeding a wedged queue.
+    if (device_->Halted()) { return Status::kDeviceLost; }
     const std::uint32_t index = swapchain_->CurrentIndex();
     D3D12_RESOURCE_STATES& state = buffer_state_[index % buffer_state_.size()];
     const Status transition = TransitionBarrier(buffer, state, D3D12_RESOURCE_STATE_PRESENT);
     if (transition != Status::kOk) { return transition; }
     state = D3D12_RESOURCE_STATE_PRESENT;
-    const Status submitted = CloseAndSubmit();
+    GpuSubmitRecord meta{};
+    if (frame_untiled_this_frame_) {
+        meta.kind = GpuSubmitKind::kUntile;
+        meta.dispatch_x = frame_untile_gx_;
+        meta.dispatch_y = frame_untile_gy_;
+        meta.dispatch_z = frame_untile_gz_;
+        meta.ops = frame_untile_ops_;
+        meta.bytes = frame_upload_bytes_;
+        meta.tag = (static_cast<std::uint64_t>(frame_image_width_) << 32) |
+                   static_cast<std::uint64_t>(frame_image_height_);
+    } else if (frame_uploaded_this_frame_) {
+        meta.kind = GpuSubmitKind::kUpload;
+        meta.ops = 1;
+        meta.bytes = frame_upload_bytes_;
+        meta.tag = (static_cast<std::uint64_t>(frame_image_width_) << 32) |
+                   static_cast<std::uint64_t>(frame_image_height_);
+    } else {
+        meta.kind = GpuSubmitKind::kPresent;
+        meta.ops = overlay_count_ / 6u;
+        meta.tag = (static_cast<std::uint64_t>(frame_width_) << 32) |
+                   static_cast<std::uint64_t>(frame_height_);
+    }
+    if (phase != nullptr) { phase->store("EndFrame_Submit", std::memory_order_relaxed); }
+    const auto t_sub0 = std::chrono::steady_clock::now();
+    const Status submitted = CloseAndSubmit(meta);
+    const auto t_sub1 = std::chrono::steady_clock::now();
+    last_submit_ms_ = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_sub1 - t_sub0).count());
     if (submitted != Status::kOk) { return submitted; }
-    if (device_->DeviceLost()) { return Status::kDeviceLost; }
+    if (device_->Halted()) { return Status::kDeviceLost; }
+    if (phase != nullptr) { phase->store("EndFrame_DxgiPresent", std::memory_order_relaxed); }
+    const std::uint64_t presents_before = swapchain_->Presents();
+    const auto t_p0 = std::chrono::steady_clock::now();
     const Status present = swapchain_->Present(vsync);
+    const auto t_p1 = std::chrono::steady_clock::now();
+    last_dxgi_present_ms_ = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_p1 - t_p0).count());
+    last_queue_mutex_wait_ms_ = swapchain_->LastQueueMutexWaitMs();
+    last_dxgi_call_ms_ = swapchain_->LastDxgiCallMs();
     if (present != Status::kOk) { return present; }
+    last_frame_presented_ = swapchain_->Presents() > presents_before;
+    last_frame_paced_ = swapchain_->LastPresentPaced();
     ++stats_.frames;
     device_->NextFrame();
     return Status::kOk;
 }
 
 Status Replay::CloseAndSubmit() {
+    GpuSubmitRecord meta{};
+    meta.kind = GpuSubmitKind::kPresent;
+    return CloseAndSubmit(meta);
+}
+
+Status Replay::CloseAndSubmit(const GpuSubmitRecord& meta) {
     const HRESULT closed = command_list_->Close();
+    frame_untiled_this_frame_ = false;
+    frame_untile_gx_ = 0;
+    frame_untile_gy_ = 0;
+    frame_untile_gz_ = 0;
+    frame_untile_ops_ = 0;
+    frame_upload_bytes_ = 0;
     if (FAILED(closed)) {
+        frame_uploaded_this_frame_ = false;
         Log("replay: command list close failed: 0x%08lX", static_cast<unsigned long>(closed));
         return FromHresult(closed);
     }
     ID3D12CommandList* lists[] = {command_list_.Get()};
-    const std::uint64_t fence = device_->ExecuteAndSignal(lists, 1);
+    const std::uint64_t fence = device_->ExecuteAndSignal(lists, 1, meta);
     device_->MarkFrameSubmitted(fence);
     if (frame_uploaded_this_frame_) {
         last_upload_fence_ = fence;
@@ -1069,7 +1165,14 @@ Status Replay::RunStreamSelftest(std::uint32_t elements) {
                             D3D12_RESOURCE_STATE_COPY_SOURCE);
     command_list_->CopyBufferRegion(selftest_readback_.Get(), 0, selftest_uav_.Get(), 0,
                                     static_cast<UINT64>(elements) * sizeof(std::uint32_t));
-    const Status submitted = CloseAndSubmit();
+    GpuSubmitRecord st_meta{};
+    st_meta.kind = GpuSubmitKind::kSelftest;
+    st_meta.dispatch_x = (elements + 63u) / 64u;
+    st_meta.dispatch_y = 1;
+    st_meta.dispatch_z = 1;
+    st_meta.bytes = static_cast<std::uint64_t>(elements) * sizeof(std::uint32_t);
+    st_meta.ops = 1;
+    const Status submitted = CloseAndSubmit(st_meta);
     if (submitted != Status::kOk) {
         selftest_report_ = "failed (submission)";
         return submitted;

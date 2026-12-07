@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -88,6 +89,8 @@ namespace {
 
 using bbx::d3d12::ComPtr;
 using bbx::d3d12::ConsoleStageKey;
+using bbx::d3d12::GpuHealthName;
+using bbx::d3d12::GpuHealthSample;
 using bbx::d3d12::GuestHeapLayout;
 using bbx::d3d12::GuestStage;
 using bbx::d3d12::PsoKey;
@@ -260,6 +263,8 @@ struct DispatchIdHash {
 
 struct GuestCompute::Impl {
     d3d12::Device* device = nullptr;
+    bool retirement_confirmed = false;
+    ComPtr<ID3D12RootSignature> retirement_root;
     d3d12::PipelineSet* pipelines = nullptr;
     d3d12::GuestMemory* memory = nullptr;
     d3d12::DescriptorRing* descriptor_ring = nullptr;
@@ -268,9 +273,9 @@ struct GuestCompute::Impl {
     std::uint32_t sampler_base = 0;
     std::uint32_t cbv_stride = 0, sampler_stride = 0;
 
-    // Non-shader-visible CPU heap pre-populated with 191 null space-1
+    // Non-shader-visible CPU heap pre-populated with 319 null space-1
     // descriptors so freshly allocated ring slices initialize in a single
-    // CopyDescriptorsSimple call without 191 per-slot Create*View calls.
+    // CopyDescriptorsSimple call without 319 per-slot Create*View calls.
     ComPtr<ID3D12DescriptorHeap> null_template_heap;
     D3D12_CPU_DESCRIPTOR_HANDLE null_template_cpu{};
 
@@ -345,6 +350,9 @@ struct GuestCompute::Impl {
     CommandSlot active_cmd;
     bool batch_open = false;
     std::uint32_t batch_dispatches = 0;
+    std::uint32_t batch_last_dim[3] = {0, 0, 0};
+    std::uint64_t batch_last_key = 0;
+    std::uint32_t batch_indirect = 0;
     static constexpr std::uint32_t kMaxBatchDispatches = 128;
     bool batch_heaps_bound = false;
     bool batch_root_bound = false;
@@ -398,6 +406,19 @@ struct GuestCompute::Impl {
     ComPtr<ID3D12CommandSignature> indirect;
 
     Counts counts;
+    // The last batch's close+submit cost and the last PSO build, for the frame
+    // diagnostic (guest_compute.h's LastSubmitMs/LastPsoUs).
+    std::uint64_t last_submit_ms = 0;
+    std::uint64_t last_pso_us = 0;
+    std::uint64_t last_key = 0;
+    // Published for the presenting thread's frame line (bbx_gpu_watch.h's
+    // GpuFrameDiag): single atomics, so a read is a read of one word and not a
+    // race with the recording thread.
+    std::atomic<std::uint64_t> diag_ran{0};
+    std::atomic<std::uint64_t> diag_pso_us{0};
+    std::atomic<std::uint64_t> diag_key{0};
+    std::atomic<std::uint64_t> diag_submit_ms{0};
+    std::uint32_t diag_lines = 0;
 
     void ReclaimCompleted(std::uint64_t done) {
         for (std::size_t i = 0; i < in_flight.size();) {
@@ -445,7 +466,11 @@ struct GuestCompute::Impl {
     }
 
     bool BeginBatch() {
+        if (device == nullptr || device->DeviceLost()) return false;
         if (batch_open) return true;
+        // A latched hang or a lost device gets no new command lists: the state a
+        // batch would record is bound for a queue that is not consuming.
+        if (device == nullptr || device->Halted()) return false;
         if (!AcquireCommandList(&active_cmd)) return false;
         batch_open = true;
         batch_dispatches = 0;
@@ -477,10 +502,22 @@ struct GuestCompute::Impl {
 
     void FlushBatch() {
         if (!batch_open) return;
+        const auto started = std::chrono::steady_clock::now();
         ID3D12GraphicsCommandList* list = active_cmd.list.Get();
         const HRESULT close_hr = list->Close();
+        d3d12::GpuSubmitRecord meta{};
+        meta.kind = d3d12::GpuSubmitKind::kCompute;
+        meta.ops = batch_dispatches;
+        meta.dispatch_x = batch_last_dim[0];
+        meta.dispatch_y = batch_last_dim[1];
+        meta.dispatch_z = batch_last_dim[2];
+        meta.tag = batch_last_key;
+        meta.bytes = batch_indirect;  // non-zero flags indirect dispatches in batch
         batch_open = false;
         batch_dispatches = 0;
+        batch_last_dim[0] = batch_last_dim[1] = batch_last_dim[2] = 0;
+        batch_last_key = 0;
+        batch_indirect = 0;
         batch_heaps_bound = false;
         batch_root_bound = false;
         batch_samplers_bound = false;
@@ -491,7 +528,8 @@ struct GuestCompute::Impl {
         std::uint64_t fence = device->SubmittedValue();
         if (SUCCEEDED(close_hr)) {
             ID3D12CommandList* lists[1] = {list};
-            fence = device->ExecuteAndSignal(lists, 1);
+            fence = device->ExecuteAndSignal(lists, 1, meta);
+            memory->Submitted(fence);
             active_cmd.fence = fence;
             in_flight.push_back(std::move(active_cmd));
             ++counts.batches;
@@ -530,38 +568,78 @@ struct GuestCompute::Impl {
             }
             batch_retired_psos.clear();
         }
+        last_submit_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started)
+                .count());
+        diag_ran.store(counts.ran, std::memory_order_relaxed);
+        diag_pso_us.store(last_pso_us, std::memory_order_relaxed);
+        diag_key.store(last_key, std::memory_order_relaxed);
+        diag_submit_ms.store(last_submit_ms, std::memory_order_relaxed);
+        LogSubmitDiag(fence);
     }
 
-    std::uint32_t ReserveParamSlot() {
+    // The first twenty compute batches of a boot, any batch that cost 250 ms, and
+    // everything once the GPU has stopped: the dispatch half of the frame
+    // diagnostic (the graphics half has the same line).
+    void LogSubmitDiag(std::uint64_t fence) {
+        if (diag_lines >= 200) return;
+        const bool early = counts.batches <= 20;
+        const bool slow = last_submit_ms >= 250;
+        const bool stalled = device != nullptr && device->Stalled();
+        if (!early && !slow && !stalled) return;
+        ++diag_lines;
+        const GpuHealthSample health = device != nullptr ? device->LastHealth() : GpuHealthSample{};
+        char line[448];
+        std::snprintf(
+            line, sizeof(line),
+            "guest compute submit %llu: %llu dispatch(es), PSO key %016llx (last build %llu us); batch "
+            "%llu ms, fence %llu/%llu, gpu %s (%llu outstanding, silent %llu ms), %u/%u slab(s) resident, "
+            "removed 0x%08lX",
+            static_cast<unsigned long long>(counts.batches),
+            static_cast<unsigned long long>(counts.ran),
+            static_cast<unsigned long long>(last_key),
+            static_cast<unsigned long long>(last_pso_us),
+            static_cast<unsigned long long>(last_submit_ms),
+            static_cast<unsigned long long>(device != nullptr ? device->CompletedValue() : 0),
+            static_cast<unsigned long long>(fence), GpuHealthName(health.health),
+            static_cast<unsigned long long>(health.outstanding),
+            static_cast<unsigned long long>(health.silent_ms),
+            memory != nullptr ? memory->SlabsResident() : 0u, d3d12::kGuestSlabCount,
+            static_cast<unsigned long>(
+                static_cast<std::uint32_t>(device != nullptr ? device->RemovedReason() : 0)));
+        LogMirroredMessage(early && !slow && !stalled ? Level::kInfo : Level::kWarn, "%s", line);
+    }
+
+    bool ReserveParamSlot(std::uint32_t* out_slot) {
+        if (device == nullptr || device->DeviceLost()) return false;
         if (param_slot_in_slice >= kParamSlotsPerSlice) {
             const std::uint32_t next = (param_slice + 1) % kParamSlices;
             if ((param_slices_pending_mask & (1u << next)) != 0) {
                 FlushBatch();
             }
             const std::uint64_t wait_fence = param_slice_fence[next];
-            if (wait_fence > device->CompletedValue()) {
-                (void)device->WaitFor(wait_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             param_slice = next;
             param_slot_in_slice = 0;
         }
         const std::uint32_t slot = param_slice * kParamSlotsPerSlice + param_slot_in_slice++;
         param_slices_pending_mask |= (1u << param_slice);
-        return slot;
+        *out_slot = slot;
+        return true;
     }
 
-    std::uint64_t ReserveIndirectOffset() {
+    bool ReserveIndirectOffset(std::uint64_t* out_offset) {
+        if (device == nullptr || device->DeviceLost()) return false;
         if (indirect_slice_cursor + 16ull > kIndirectSliceBytes) {
             const std::uint32_t next = (indirect_slice + 1) % kIndirectSlices;
             if ((indirect_slices_pending_mask & (1u << next)) != 0) {
                 FlushBatch();
             }
             const std::uint64_t wait_fence = indirect_slice_fence[next];
-            if (wait_fence > device->CompletedValue()) {
-                (void)device->WaitFor(wait_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             indirect_slice = next;
             indirect_slice_cursor = 0;
         }
@@ -569,12 +647,13 @@ struct GuestCompute::Impl {
             static_cast<std::uint64_t>(indirect_slice) * kIndirectSliceBytes + indirect_slice_cursor;
         indirect_slice_cursor += 16ull;
         indirect_slices_pending_mask |= (1u << indirect_slice);
-        return offset;
+        *out_offset = offset;
+        return true;
     }
 
     bool ReserveSrvSlice(std::uint64_t bytes, std::uint64_t* out_offset,
                          GuestCompute::FlushCallback flush_cb, void* flush_user) {
-        if (srv_ring == nullptr || bytes == 0 || bytes > kSrvRingBytes) return false;
+        if (device->DeviceLost() || srv_ring == nullptr || bytes == 0 || bytes > kSrvRingBytes) return false;
         const std::uint64_t aligned = (bytes + 15ull) & ~15ull;
         if (aligned > kSrvRingSliceBytes) {
             // Oversized t# buffer (> 4 MiB): flush open work and wait for the
@@ -585,10 +664,8 @@ struct GuestCompute::Impl {
             for (const std::uint64_t f : srv_slice_fence) {
                 if (f > max_fence) max_fence = f;
             }
-            if (max_fence > device->CompletedValue()) {
-                (void)device->WaitFor(max_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, max_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             *out_offset = 0;
             const std::uint32_t covered =
                 static_cast<std::uint32_t>((aligned + kSrvRingSliceBytes - 1ull) / kSrvRingSliceBytes);
@@ -607,10 +684,8 @@ struct GuestCompute::Impl {
                 if (flush_cb != nullptr) flush_cb(flush_user);
             }
             const std::uint64_t wait_fence = srv_slice_fence[next];
-            if (wait_fence > device->CompletedValue()) {
-                (void)device->WaitFor(wait_fence);
-                ReclaimCompleted(device->CompletedValue());
-            }
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
             srv_slice = next;
             srv_slice_cursor = 0;
             ++srv_ring_gen;
@@ -662,6 +737,7 @@ struct GuestCompute::Impl {
     }
 
     d3d12::DescriptorSlice AllocateSpace1Slice() {
+        if (device == nullptr || device->DeviceLost()) return {};
         if (descriptor_ring == nullptr || null_template_heap == nullptr) return {};
         descriptor_ring->Collect(device->CompletedValue());
         std::optional<d3d12::DescriptorSlice> slice =
@@ -674,7 +750,7 @@ struct GuestCompute::Impl {
         if (!slice.has_value()) {
             const std::uint64_t oldest = descriptor_ring->OldestPendingFence();
             if (oldest != 0) {
-                (void)device->WaitFor(oldest);
+                if (!d3d12::WaitForRetirement(*device, oldest)) return {};
                 const std::uint64_t done = device->CompletedValue();
                 ReclaimCompleted(done);
                 descriptor_ring->Collect(done);
@@ -682,7 +758,7 @@ struct GuestCompute::Impl {
             }
         }
         if (!slice.has_value()) {
-            (void)device->WaitIdle();
+            if (!device->WaitIdle()) return {};
             const std::uint64_t done = device->CompletedValue();
             ReclaimCompleted(done);
             descriptor_ring->Collect(done);
@@ -741,21 +817,13 @@ struct GuestCompute::Impl {
 
     // Ring-buffered space-1 resource binding: reuses the active slice when
     // `(key, user_data)` and `srv_ring_gen` match; otherwise allocates a fresh
-    // 191-slot slice from `descriptor_ring` and retires the previous slice with
+    // 319-slot slice from `descriptor_ring` and retires the previous slice with
     // the batch fence, eliminating every GPU idle stall on shader/resource change.
-    std::uint32_t BindResources(std::uint64_t key, const GpuDispatch& d) {
+    std::uint32_t BindResources(std::uint64_t key, const GpuDispatch& d, std::uint64_t metadata_offset) {
         const std::uint32_t static_null_offset = arena_base + GuestHeapLayout::StageRegion(2);
         if (paths.status() != d3d12::PathTableStatus::kOk) return static_null_offset;
-        const bool same_user_data =
-            std::memcmp(bound_user_data.data(), d.user_data, sizeof(bound_user_data)) == 0;
-        const bool srv_valid = bound_srv_copies.empty() || bound_srv_ring_gen == srv_ring_gen;
-        if (bound_valid && bound_key == key && same_user_data && srv_valid) {
-            for (const SrvCopy& copy : bound_srv_copies) {
-                TouchSrvOffset(copy.dst_offset);
-            }
-            return bound_slice.valid() ? bound_slice.offset : static_null_offset;
-        }
-
+        // Every view carries a pointer in this operation's fenced params slice;
+        // never reuse a descriptor naming an earlier operation's upload bytes.
         // Collect plans for this key onto the stack first so a key with 0 plans
         // binds the permanent static null region without touching the ring.
         const d3d12::BindingPlan* active_plans[GuestHeapLayout::kSpace1Count];
@@ -788,7 +856,7 @@ struct GuestCompute::Impl {
         const d3d12::DescriptorSlice new_slice = AllocateSpace1Slice();
         if (!new_slice.valid()) {
             bound_valid = false;
-            return static_null_offset;
+            return UINT32_MAX;
         }
 
         const bool should_log = logged_binding_keys.find(key) == logged_binding_keys.end();
@@ -799,7 +867,7 @@ struct GuestCompute::Impl {
             const std::uint32_t binding = active_bindings[i];
             d3d12::GuestHeapSlot slot{};
             const d3d12::GuestRangeKind kind =
-                plan->kind == d3d12::BindingKind::kUav ? d3d12::GuestRangeKind::kUav : d3d12::GuestRangeKind::kSrv;
+                d3d12::GuestRangeKind::kSrv;
             if (!d3d12::GuestHeapSlotFor(GuestStage::kCompute, kind, binding, d3d12::kGuestParamsSpace, &slot)) {
                 ++refused;
                 if (should_log) {
@@ -808,44 +876,34 @@ struct GuestCompute::Impl {
                 continue;
             }
             const d3d12::BindingWrite write =
-                d3d12::DecideBindingWrite(*plan, d.user_data, memory->Table(), ReadGuestMemory, nullptr);
+                d3d12::DecideBindingWrite(*plan, d.user_data, memory->Table(), ReadGuestMemory, nullptr, d3d12::kGuestWindowBytes, true);
             switch (write.verdict) {
             case d3d12::BindingVerdict::kNull:
                 ++nulls;
                 break;
-            case d3d12::BindingVerdict::kWrite:
-                if (binding >= gcn::kBindingStorageBuffer0 &&
-                    binding < gcn::kBindingStorageBuffer0 + gcn::kMaxBuffers) {
-                    const std::uint32_t buf_idx = binding - gcn::kBindingStorageBuffer0;
-                    bound_cb_stride[buf_idx] = write.view.stride != 0 ? write.view.stride : write.dwords;
-                    bound_cb_w3[buf_idx] = write.view.word3;
+            case d3d12::BindingVerdict::kWrite: {
+                if (binding < gcn::kBindingStorageBuffer0 || binding >= gcn::kBindingStorageBuffer0 + gcn::kMaxBuffers ||
+                    memory->EnsureRange(write.view.base, write.view.bytes) != d3d12::Status::kOk) {
+                    RetireSlice(new_slice);
+                    return UINT32_MAX;
                 }
-                if (write.kind == d3d12::BindingKind::kUav) {
-                    if (!WriteBufferUav(new_slice.offset, slot.index, write)) {
-                        ++refused;
-                        if (should_log) {
-                            line += " " + d3d12::BindingWriteLine(write) + " refused (the slab is not resident)";
-                        }
-                        break;
-                    }
-                    ++written;
-                    if (should_log) line += " " + d3d12::BindingWriteLine(write);
-                } else {
-                    SrvCopy copy{};
-                    if (!WriteBufferSrv(new_slice.offset, slot.index, write, &copy)) {
-                        ++refused;
-                        if (should_log) {
-                            line += " " + d3d12::BindingWriteLine(write) +
-                                    " refused (SRV snapshot ring full or slab not resident)";
-                        }
-                        break;
-                    }
-                    bound_srv_copies.push_back(copy);
-                    ++written;
-                    ++srvs;
-                    if (should_log) line += " " + d3d12::BindingWriteLine(write);
-                }
+                const auto buf_idx = binding - gcn::kBindingStorageBuffer0;
+                bound_cb_stride[buf_idx] = write.view.stride != 0 ? write.view.stride : write.dwords;
+                bound_cb_w3[buf_idx] = write.view.word3;
+                const auto header = d3d12::BufferHeaderFor(write);
+                std::memcpy(static_cast<std::uint8_t*>(params_mapped) + metadata_offset + buf_idx * d3d12::kGuestBufferHeaderBytes, &header, sizeof(header));
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                srv.Format = DXGI_FORMAT_R32_TYPELESS;
+                srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srv.Buffer.FirstElement = (metadata_offset + buf_idx * d3d12::kGuestBufferHeaderBytes) / 4;
+                srv.Buffer.NumElements = 4;
+                srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                device->Get()->CreateShaderResourceView(params.Get(), &srv, SlotHandleAt(new_slice.offset + slot.index));
+                ++written;
+                ++srvs;
                 break;
+            }
             default:
                 ++refused;
                 if (should_log) line += " " + d3d12::BindingWriteLine(write);
@@ -905,6 +963,11 @@ struct GuestCompute::Impl {
         prewarm_threads.reserve(workers);
         for (std::size_t w = 0; w < workers; ++w) {
             prewarm_threads.emplace_back([this, byte_cap]() {
+#if defined(_WIN32)
+                // Playbook Rule #13: keep background compute PSO compilation below
+                // normal priority so Xbox OS, compositor, present, and audio keep headroom.
+                (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                 std::vector<std::uint8_t> dxil;
                 while (!prewarm_stop.load(std::memory_order_relaxed)) {
                     const std::size_t idx = prewarm_next.fetch_add(1, std::memory_order_relaxed);
@@ -1163,7 +1226,7 @@ d3d12::Status GuestCompute::Create(d3d12::Device& device, d3d12::PipelineSet& pi
         return d3d12::Status::kUnavailable;
     }
 
-    // Create a 191-slot non-shader-visible CPU heap pre-populated with null
+    // Create a 319-slot non-shader-visible CPU heap pre-populated with null
     // space-1 descriptors so both GuestCompute and GuestGraphics initialize each
     // ring slice in a single CopyDescriptorsSimple call.
     D3D12_DESCRIPTOR_HEAP_DESC tmpl_desc{};
@@ -1236,18 +1299,8 @@ d3d12::Status GuestCompute::Create(d3d12::Device& device, d3d12::PipelineSet& pi
     srv_desc.MipLevels = 1;
     srv_desc.SampleDesc.Count = 1;
     srv_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    if (device.Memory().Allocate(d3d12::Owner::kHeaps, Impl::kSrvRingBytes).ok) {
-        if (SUCCEEDED(device.Get()->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &srv_desc,
-                                                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                            IID_PPV_ARGS(impl.srv_ring.GetAddressOf())))) {
-            impl.srv_ring_budgeted = true;
-        } else {
-            device.Memory().Free(d3d12::Owner::kHeaps, Impl::kSrvRingBytes);
-            LogMessage(Level::kWarn, "guest compute: SRV snapshot ring was not created; t# buffer plans will be refused");
-        }
-    } else {
-        LogMessage(Level::kWarn, "guest compute: heaps budget full for 16 MiB SRV snapshot ring");
-    }
+    // Bound buffers now carry virtual-pointer headers in the params ring.
+    // No 16 MiB duplicate data snapshot ring is allocated.
 
     // DEFAULT-heap staging ring for ExecuteIndirect arguments (4 x 16 KiB).
     D3D12_RESOURCE_DESC ind_desc = srv_desc;
@@ -1281,14 +1334,32 @@ d3d12::Status GuestCompute::Create(d3d12::Device& device, d3d12::PipelineSet& pi
 void GuestCompute::Destroy() {
     if (impl_ == nullptr) return;
     Impl& impl = *impl_;
+    if (!impl.retirement_confirmed && impl.device != nullptr) {
+        impl.StopPrewarm();
+        impl.FlushBatch();
+        const auto fence = impl.device->SubmittedValue();
+        if (!d3d12::WaitForRetirement(*impl.device, fence)) {
+            // The pointer headers, stage descriptors, command lists, PSOs and
+            // staging are as live as the space3 table. Do not tear them down on
+            // timeout/removal. The device's tested retirement queue owns them.
+            impl.retirement_confirmed = true; // deleter is called only on proven completion
+            impl.retirement_root = impl.root;
+            auto* device = impl.device;
+            std::shared_ptr<void> keep(impl_.release(), [](void* raw) {
+                GuestCompute retired;
+                retired.impl_.reset(static_cast<Impl*>(raw));
+                retired.Destroy();
+            });
+            device->RetireGuestRegion(0, d3d12::Device::kCbvSrvUavDescriptors, fence, std::move(keep));
+            return;
+        }
+    }
+
     // Stop and join background pre-warming threads before touching device or PSO maps.
     impl.StopPrewarm();
     impl.batch_open = false;
     impl.batch_dispatches = 0;
     impl.active_cmd = Impl::CommandSlot{};
-    if (impl.device != nullptr) {
-        (void)impl.device->WaitIdle();
-    }
     for (ID3D12PipelineState* pso : impl.batch_retired_psos) {
         if (pso != nullptr) pso->Release();
     }
@@ -1430,6 +1501,14 @@ std::uint64_t GuestCompute::KeyFor(const GpuDispatch& d) {
 bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
     if (impl_ == nullptr || !Ready() || impl_->device == nullptr) return false;
     Impl& impl = *impl_;
+    if (impl.device->Halted()) {
+        // The GPU stopped: refuse before touching a ring cursor, a PSO or the
+        // command list, so nothing is left half-recorded for a queue that will
+        // never execute it.
+        ++impl.counts.halted;
+        return false;
+    }
+    impl.last_key = key;
     impl.LoadCache();
     impl.LoadPaths();
     ++impl.clock;
@@ -1467,8 +1546,16 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
         desc.CS.pShaderBytecode = dxil.data();
         desc.CS.BytecodeLength = dxil.size();
         ComPtr<ID3D12PipelineState> created;
+        // The build is timed: a first dispatch that costs 90 ms inside
+        // CreateComputePipelineState is a frame the TV noticed, and the frame
+        // diagnostic says so by name (guest_compute.h's LastPsoUs).
+        const auto pso_started = std::chrono::steady_clock::now();
         const HRESULT hr = impl.device->Get()->CreateComputePipelineState(
             &desc, IID_PPV_ARGS(created.GetAddressOf()));
+        impl.last_pso_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - pso_started)
+                .count());
         if (FAILED(hr)) {
             ++impl.counts.bad_pso;
             bool log_first = false;
@@ -1523,32 +1610,23 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
 
     // Resolve indirect args before touching ring cursors so a refusal leaves no
     // half-allocated staging slice.
-    ID3D12Resource* indirect_slab = nullptr;
-    std::uint64_t indirect_src_offset = 0;
+    std::vector<d3d12::GuestRun> indirect_runs;
     std::uint64_t indirect_dst_offset = 0;
     if (indirect) {
-        impl.scratch_runs.clear();
-        if (!d3d12::SlabRuns(impl.memory->Table(), d.indirect_va, 3 * sizeof(std::uint32_t), &impl.scratch_runs) ||
-            impl.scratch_runs.size() != 1 || impl.scratch_runs.front().bytes < 3 * sizeof(std::uint32_t)) {
+        if (!d3d12::SlabRuns(impl.memory->Table(), d.indirect_va, 3 * sizeof(std::uint32_t), &indirect_runs) ||
+            impl.memory->EnsureRange(d.indirect_va, 3 * sizeof(std::uint32_t)) != d3d12::Status::kOk ||
+            !impl.ReserveIndirectOffset(&indirect_dst_offset)) {
             ++impl.counts.no_indirect;
             return false;
         }
-        const d3d12::GuestRun run = impl.scratch_runs.front();
-        if (impl.memory->EnsureSlab(run.slab) != d3d12::Status::kOk) {
-            ++impl.counts.no_indirect;
-            return false;
-        }
-        indirect_slab = impl.memory->SlabBuffer(run.slab);
-        if (indirect_slab == nullptr) {
-            ++impl.counts.no_indirect;
-            return false;
-        }
-        indirect_src_offset = run.offset;
-        indirect_dst_offset = impl.ReserveIndirectOffset();
     }
 
     // StageParams: user_sgpr + gds_base from the 4-slice upload ring.
-    const std::uint32_t slot = impl.ReserveParamSlot();
+    std::uint32_t slot = 0;
+    if (!impl.ReserveParamSlot(&slot)) {
+        ++impl.counts.record_failed;
+        return false;
+    }
     auto* params = static_cast<std::uint8_t*>(impl.params_mapped) +
                    static_cast<std::size_t>(slot) * d3d12::kStageParamsBytes;
     std::memset(params, 0, d3d12::kStageParamsBytes);
@@ -1558,7 +1636,8 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
     }
 
     // Ring-buffered space-1 slots for this dispatch (may flush if a ring wraps).
-    const std::uint32_t space1_offset = impl.BindResources(key, d);
+    const std::uint32_t space1_offset = impl.BindResources(key, d, static_cast<std::uint64_t>(slot) * d3d12::kStageParamsBytes + d3d12::kGuestBufferHeaderOffset);
+    if (space1_offset == UINT32_MAX) return false;
     std::memcpy(params + 160, impl.bound_cb_stride.data(), 64);
     std::memcpy(params + 224, impl.bound_cb_w3.data(), 64);
 
@@ -1593,14 +1672,14 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
     // Snapshot any space-1 read-only t# slices from guest slabs into srv_ring,
     // and stage indirect dispatch arguments into indirect_staging, using stack
     // arrays (zero heap allocations per dispatch).
-    ID3D12Resource* copy_slabs[33];
+    ID3D12Resource* copy_slabs[d3d12::kGuestSlabCount + 1];
     std::uint32_t copy_slab_count = 0;
     const auto add_copy_slab = [&copy_slabs, &copy_slab_count](ID3D12Resource* res) {
         if (res == nullptr) return;
         for (std::uint32_t i = 0; i < copy_slab_count; ++i) {
             if (copy_slabs[i] == res) return;
         }
-        if (copy_slab_count < 33) copy_slabs[copy_slab_count++] = res;
+        if (copy_slab_count < d3d12::kGuestSlabCount + 1) copy_slabs[copy_slab_count++] = res;
     };
     const bool has_srv_copies = !impl.bound_srv_copies.empty() && impl.srv_ring != nullptr;
     if (has_srv_copies) {
@@ -1608,11 +1687,11 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
             add_copy_slab(impl.memory->SlabBuffer(copy.slab));
         }
     }
-    if (indirect) add_copy_slab(indirect_slab);
+    if (indirect) for (const auto& run : indirect_runs) add_copy_slab(impl.memory->SlabBuffer(run.slab));
 
     bool srv_ring_transitioned = false;
     if (copy_slab_count != 0) {
-        D3D12_RESOURCE_BARRIER pre[33];
+        D3D12_RESOURCE_BARRIER pre[d3d12::kGuestSlabCount + 1];
         for (std::uint32_t i = 0; i < copy_slab_count; ++i) {
             pre[i] = transition(copy_slabs[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         }
@@ -1626,11 +1705,14 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
             }
         }
         if (indirect) {
-            list->CopyBufferRegion(impl.indirect_staging.Get(), indirect_dst_offset, indirect_slab, indirect_src_offset,
-                                   3 * sizeof(std::uint32_t));
+            std::uint64_t at = indirect_dst_offset;
+            for (const auto& run : indirect_runs) {
+                list->CopyBufferRegion(impl.indirect_staging.Get(), at, impl.memory->SlabBuffer(run.slab), run.offset, run.bytes);
+                at += run.bytes;
+            }
         }
 
-        D3D12_RESOURCE_BARRIER post[35];
+        D3D12_RESOURCE_BARRIER post[d3d12::kGuestSlabCount + 3];
         std::uint32_t post_count = 0;
         for (std::uint32_t i = 0; i < copy_slab_count; ++i) {
             post[post_count++] =
@@ -1679,7 +1761,7 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
         list->SetComputeRootDescriptorTable(2, samplers);
         impl.batch_samplers_bound = true;
     }
-    if (!impl.batch_space3_bound) {
+    {  // Each operation names the current immutable space3 generation.
         list->SetComputeRootDescriptorTable(3, impl.memory->TableHandle());
         impl.batch_space3_bound = true;
     }
@@ -1687,9 +1769,17 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
     if (indirect) {
         list->ExecuteIndirect(impl.indirect.Get(), 1, impl.indirect_staging.Get(), indirect_dst_offset, nullptr, 0);
         ++impl.counts.indirect;
+        ++impl.batch_indirect;
+        impl.batch_last_dim[0] = 0;
+        impl.batch_last_dim[1] = 0;
+        impl.batch_last_dim[2] = 0;
     } else {
         list->Dispatch(d.dim[0], d.dim[1], d.dim[2]);
+        impl.batch_last_dim[0] = d.dim[0];
+        impl.batch_last_dim[1] = d.dim[1];
+        impl.batch_last_dim[2] = d.dim[2];
     }
+    impl.batch_last_key = key;
 
     // Restore staging buffers to COPY_DEST and issue a global UAV barrier so the
     // next dispatch/draw sees everything this dispatch wrote.
@@ -1822,7 +1912,39 @@ std::string GuestCompute::Report() const {
                   static_cast<unsigned long long>(impl.counts.bindings_refused),
                   static_cast<unsigned long long>(impl.counts.bindings_null),
                   static_cast<unsigned long long>(impl.counts.keys_without_plans));
-    return impl.cache_line + "\n" + impl.paths_line + "\n" + line;
+    std::string out = impl.cache_line + "\n" + impl.paths_line + "\n" + line;
+    if (impl.counts.halted != 0) {
+        // Not a silent refusal: the GPU stopped, and these dispatches were
+        // dropped on purpose rather than queued behind a wedged one.
+        out += " (" + std::to_string(impl.counts.halted) + " refused after the GPU stopped)";
+    }
+    return out;
+}
+
+GuestCompute::Counts GuestCompute::Stats() const {
+    if (impl_ == nullptr) return Counts{};
+    return impl_->counts;
+}
+
+// Read from the presenting thread: the atomics the last batch published.
+std::uint64_t GuestCompute::LastSubmitMs() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_submit_ms.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestCompute::LastPsoUs() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_pso_us.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestCompute::LastKey() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_key.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestCompute::Ran() const {
+    if (impl_ == nullptr) return 0;
+    return impl_->diag_ran.load(std::memory_order_relaxed);
 }
 
 void GuestCompute::OnFrame(std::uint64_t completed) {

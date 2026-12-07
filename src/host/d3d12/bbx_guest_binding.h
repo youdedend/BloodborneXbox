@@ -58,13 +58,24 @@ struct BindingWrite {
     std::string why;          // the refusal, in words: which step, and what it saw
 };
 
+// A raw SRV reads this aligned header from the operation's fenced upload slot.
+// The data remains in shared guest slabs, including stores through alias VAs.
+struct GuestBufferHeader {
+    std::uint32_t lo = 0, hi = 0, dwords = 0, pad = 0;
+};
+static_assert(sizeof(GuestBufferHeader) == 16);
+[[nodiscard]] inline GuestBufferHeader BufferHeaderFor(const BindingWrite& write) {
+    if (write.verdict != BindingVerdict::kWrite) return {};
+    return {static_cast<std::uint32_t>(write.view.base), static_cast<std::uint32_t>(write.view.base >> 32), write.dwords, 0};
+}
+
 // `user` is the dispatch's sixteen user SGPRs. `read`/`context` are the caller's
 // guest-memory seam (the console's pager, the tests' array); `table` decides the
 // slab. `base_limit` is one past the highest address a V# may name, passed in so
 // a test can pin a smaller window (as `DecideSlot` takes it).
 [[nodiscard]] BindingWrite DecideBindingWrite(const BindingPlan& plan, const std::uint32_t* user,
                                              const GuestPageTable& table, ReadGuest read, void* context,
-                                             std::uint64_t base_limit = kGuestWindowBytes);
+                                             std::uint64_t base_limit = kGuestWindowBytes, bool virtual_buffer = false);
 
 // "t4: 10 dwords at slab 3 + 0x2100" or "u0 refused (the V# crosses a 4 GiB
 // region)": one line per binding for the console's log, and the same line in the

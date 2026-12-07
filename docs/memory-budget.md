@@ -1,5 +1,12 @@
 # Living in 5,120 MiB
 
+> **Implementation audit (2026-12-06):** the table below is a planning contract,
+> not a measured BloodborneXbox working set. Not every allocation in the whole
+> process is represented by `Budget`, and a passing model test does not prove
+> compliance with `AppMemoryUsageLimit`. Historical prior-art measurements below
+> are not measurements of this build. See §10 for the current GPU slab path.
+
+
 Xbox Game mode gives the process `AppMemoryUsageLimit` = 5,120 MiB. Everything shares it: the
 game's guest memory, the GPU copies D3D12 needs, the D3D12 heaps, the shader caches and the
 compiler's arena. Going over is not a warning: the process is terminated, usually with a log that
@@ -172,3 +179,63 @@ console with no debugger has no second chance to find out which invariant broke.
 * `BB_D3D12_STATS=1`: heap use per owner, PSO count, descriptor occupancy, submission latency.
 * `presents=0` acceptance: ≤ 1,100 MiB. Yharnam: ≤ 3,500 MiB. Both are in
   `docs/validation.md`; a run that exceeds either is a failure even if the frame rate is fine.
+
+
+## 10. Compact guest GPU backing (2026-12-06)
+
+`bbx_guest_mem.{h,cpp}` now commits **32 MiB DEFAULT UAV buffers on demand**,
+not 256 MiB resources with smaller accounting. The fixed table (resource-binding tier 3, checked at initialization) contains 248
+possible data buffers and a separate 64 KiB guard. Data coverage remains
+7.75 GiB: 5 GiB direct memory, its first 4 GiB aliased at `0xff00000000`, and
+2.75 GiB of low-address mappings. Mapping coverage is not resident memory.
+No reserved resources, buffer tile mappings or driver PSO blobs are used.
+
+`CommitGuestSlab` is shared by the real D3D12 creation seam and host fault tests.
+The actual descriptor width is 32 MiB; `GetResourceAllocationInfo` supplies the
+charged footprint before creation. Failed resource creation rolls back the
+reservation. Sixteen sparse touches in distinct old 256 MiB windows across
+4 GiB request **512 MiB instead of 4,096 MiB** (8x less backing). The tests
+also visit CPU/GPU aliases and verify they request no duplicate resource.
+This is deterministic allocation-request evidence, not measured Xbox VRAM.
+The guest owner's 2,048 MiB cap and the total 5,120 MiB plan are not increased.
+
+Page table, guard, boot upload, 8 MiB upload ring, readback and 256 KiB copy
+scratch are charged to `kHeaps`. The obsolete 16 MiB read-only buffer snapshot
+allocation is removed. Space1 buffer SRVs now contain aligned 16-byte headers
+(virtual base and dword bound), stored alongside each operation's fenced params
+slice. Shader loads, stores and atomics walk the shared space3 slabs. This
+preserves cross-slab V# ranges, null/OOB semantics and alias identity without
+creating a contiguous duplicate or copying CPU-stale index data. Index and
+indirect argument staging also copy run lists across slab boundaries.
+
+### Publication and retirement
+
+The boot page-table resource is immutable. Eight copy-on-write space3 descriptor
+table versions are reserved in the device's existing shader-visible heap. A
+recorded command list pins its version before submission; actual compute/draw
+submission stamps every recorded reference with that queue fence. Publishing a
+new slab never overwrites a recorded or in-flight table. Exhaustion flushes the
+guest recorders and applies bounded, checked backpressure; a failed wait is a
+refusal, not permission to recycle. Draws/dispatches bind the current version.
+
+`DiscardSlab` is an explicit **contents discard**, not transparent eviction of
+live guest data. It publishes guard-backed descriptors and retains the old slab
+and its budget charge in `FenceRetirement` until the last referencing queue
+fence completes. Ordinary teardown defers the entire page table, slab set,
+descriptor source heap, staging, allocator/list references and their charges to
+the device-owned retirement queue. Overlapping descriptor regions cannot be
+recreated before collection. Failed boot-upload waits retain their local upload
+and command objects too. No wait failure or `UINT64_MAX` removal sentinel is
+accepted as completion. If the device cannot ever confirm terminal retirement,
+the resources, all device descriptor heaps and budget lifetime are quarantined until process
+exit, and creation of another device is refused until process restart. Compute
+and graphics teardown similarly retain their complete executor state (including
+pointer-header upload bytes and stage descriptor dependencies) on failed waits.
+
+This follows the **lifetime ordering**, not Vulkan import APIs, reviewed at
+upstream pin `a317321c7fea9f34cb002a4796d492f461ff52dd`,
+`src/host/gpu.cpp:854–865`. It is not a recoverable-content pager; cold live
+GPU-written slabs must not be discarded. Whole-process Series S/X memory
+telemetry, real driver validation, Yharnam streaming and visual parity remain
+hardware acceptance requirements. Use `tools/local_precheck.sh` and
+`tools/test_compact_memory.sh --sanitize` for repeatable host verification.

@@ -1636,9 +1636,9 @@ void* alloc_exec_near(std::uint64_t at, std::size_t size) {
     // time, inside the reach of a rel32.
     const std::uint64_t reach = 0x7ff00000ull, base = at & ~0xffffull;
     for (std::uint64_t a = base - 0x10000; a > 0x10000 && base - a < reach; a -= 0x10000)
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;
+        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP
     for (std::uint64_t a = base + 0x10000; a - base < reach; a += 0x10000)
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;
+        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP
     return nullptr;
 #else
     void* page = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
@@ -2165,7 +2165,7 @@ bool install_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t
     void* page = host_page_alloc(0x1000, true);
     const bool placed = page != nullptr;
 #elif defined(_WIN32)
-    void* page = VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    void* page = VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);  // xbox-audit-ignore: desktop-only arm, not compiled under BBX_UWP
     const bool placed = page != nullptr;
 #else
     void* page = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

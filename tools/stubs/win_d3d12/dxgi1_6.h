@@ -5,6 +5,8 @@
 
 #include <windows.h>
 
+inline constexpr HRESULT DXGI_ERROR_DEVICE_REMOVED = static_cast<HRESULT>(0x887A0005u);
+
 struct DXGI_SAMPLE_DESC {
     UINT Count;
     UINT Quality;
@@ -120,6 +122,9 @@ struct DXGI_SWAP_CHAIN_DESC1 {
 constexpr UINT DXGI_CREATE_FACTORY_FLAGS_NONE = 0;
 constexpr UINT DXGI_PRESENT_TEST = 0x1;
 constexpr UINT DXGI_PRESENT_ALLOW_TEARING = 0x200;
+// The non-waiting form: what the port presents with so a wedged queue is a
+// skipped flip and not a frozen compositor (src/host/d3d12/bbx_gpu_watch.h).
+constexpr UINT DXGI_PRESENT_DO_NOT_WAIT = 0x8;
 constexpr UINT DXGI_MAX_SWAP_CHAIN_BUFFERS = 16;
 constexpr UINT DXGI_CREATE_FACTORY_DEBUG = 0x1;
 

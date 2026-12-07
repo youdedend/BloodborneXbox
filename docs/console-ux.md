@@ -157,9 +157,51 @@ CI builds with `/MAP` and uploads `bbxbox.map` with every package; `xbox/scripts
 turns `bbxbox.exe+0xNNNNNN` into `file.cpp:line`, which is the difference between "it crashed" and
 "it crashed here".
 
-Death also writes a marker file (`LocalState\last-run.txt` with the phase and frame number); a
-launch that finds a marker from a run that did not exit cleanly starts with the last-chance logger's
-`crashed=previous` note, so the launcher can offer the safe mode.
+Death is the fact this app is built around, so the launch path keeps a memory of it:
+`LocalState\boot_guard.flag` (`xbox/platform/boot_guard.{h,cpp}`) is written write-through before
+anything that can fail and rewritten at each stage the launch reaches — `storage`,
+`display-acquire`, `d3d12-device`, `first-present`, `launcher`, `guest-launch`. A launch that
+finds an armed marker knows the previous one died, and how far it got; two of those in a row put
+the next launch in **safe mode**:
+
+* the shader cache warm start is skipped (a stale bake file is the one thing in the boot path that
+  can fail on data the launcher never touched), and
+* the launcher says so on the TV, in one line, with the log path to send.
+
+Twenty seconds of presented frames clears the marker, and so does a clean exit: a launch that
+exited normally is not a crash, and a player who opens the launcher and closes it again must not
+collect crashes towards a safe mode they never needed. The file is deleted, not rewritten, so the
+next launch starts from zero. The policy is a pure function of the record and has its own test
+(`tests/boot_guard_test.cpp`); the file half runs over `host_fs.h`, which is the seam that works
+both in the AppContainer and on the build machine.
+
+### The log on a phone: `http://<xbox-ip>:8080/logs`
+
+A black screen on a TV has no log viewer. Dev Home's file browser needs a PC, the USB mirror needs
+the player to have plugged a stick in before the crash, and a phone is the screen that is already
+in their hand. So the launcher serves its own tail (`xbox/platform/wifi_log_server.{h,cpp}`, page and
+request parsing in `wifi_log_page.{h,cpp}`):
+
+| path | what it is |
+| --- | --- |
+| `/logs` | the last 400 lines of `loader.log`, then the tail of `errors.log`, as a dark page sized for a phone |
+| `/loader.log` | the raw tail (256 KiB, starting on a line boundary) |
+| `/errors.log` | the same for the error log |
+| `/health` | `ok`, for a script that only wants to know whether the console is alive |
+
+It is read-only by construction, not by convention: GET only (a POST is a 405), a fixed set of
+routes (everything else is a 404, and `..` in a target is refused before the query is stripped), one
+connection at a time with 3 s socket timeouts, a `select` loop with a 200 ms timeout so `Stop()`
+is a flag and a join rather than a close on a blocked `accept`, and a bounded read of the request
+(1 KiB) and of the response (256 KiB). It binds the port only after the first frame has been
+presented, because a diagnostics server that delayed frame 1 would be a new way to fail the
+activation watchdog, and it is off with `[debug] wifi_log=0` in `bbxbox.ini`. The URL is written to
+`loader.log` and shown on the launcher's status line, so nobody has to guess the console's address.
+
+Requires `<Capability Name="privateNetworkClientServer" />` as a **foundation** capability — inbound
+listening sockets do not need `internetClient`, and this app deliberately does not declare it. It is
+not `<uap:Capability>`: that namespace's enumeration does not contain it, and makeappx says so with
+"violates enumeration constraint" only at packaging time.
 
 ## 7. Lifecycle (PLM)
 

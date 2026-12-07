@@ -7,6 +7,8 @@
 // DrawInstanced.
 #pragma once
 
+#include "xbox/platform/theme_tokens.h"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -14,31 +16,39 @@
 
 namespace bbx::platform {
 
+// A vertex colour. The palette itself is `theme_tokens.h` — this is the wire
+// format the overlay quads carry, and these accessors are aliases for the tokens
+// so a colour is defined once. The Apple* names predate the table and are kept
+// because the launcher reads like a menu from that family; the values are the
+// theme's.
 struct HudColor {
     float r = 1.0f;
     float g = 1.0f;
     float b = 1.0f;
     float a = 1.0f;
 
+    static constexpr HudColor From(const ThemeColor& colour) {
+        return {colour.r, colour.g, colour.b, colour.a};
+    }
+
     static constexpr HudColor White() { return {1.0f, 1.0f, 1.0f, 1.0f}; }
 
-    // Apple HIG Dark Mode (tvOS / macOS Sonoma / visionOS) palette
-    static constexpr HudColor AppleBg() { return {0.035f, 0.035f, 0.043f, 1.0f}; }
-    static constexpr HudColor AppleSurface() { return {0.110f, 0.110f, 0.118f, 0.94f}; }
-    static constexpr HudColor AppleSurfaceElevated() { return {0.165f, 0.165f, 0.176f, 0.88f}; }
-    static constexpr HudColor AppleSegmentTrack() { return {0.075f, 0.075f, 0.084f, 0.94f}; }
-    static constexpr HudColor AppleSegmentActive() { return {0.235f, 0.235f, 0.250f, 0.96f}; }
-    static constexpr HudColor AppleBlue() { return {0.039f, 0.518f, 1.000f, 1.0f}; }
-    static constexpr HudColor AppleBlueFill() { return {0.039f, 0.518f, 1.000f, 0.24f}; }
-    static constexpr HudColor AppleGreen() { return {0.188f, 0.820f, 0.345f, 1.0f}; }
-    static constexpr HudColor AppleOrange() { return {1.000f, 0.624f, 0.039f, 1.0f}; }
-    static constexpr HudColor AppleRed() { return {1.000f, 0.271f, 0.227f, 1.0f}; }
-    static constexpr HudColor AppleLabel() { return {0.961f, 0.961f, 0.969f, 1.0f}; }
-    static constexpr HudColor AppleSecondary() { return {0.600f, 0.600f, 0.624f, 1.0f}; }
-    static constexpr HudColor AppleTertiary() { return {0.420f, 0.420f, 0.445f, 1.0f}; }
-    static constexpr HudColor AppleHairline() { return {1.0f, 1.0f, 1.0f, 0.13f}; }
-    static constexpr HudColor AppleSeparator() { return {1.0f, 1.0f, 1.0f, 0.08f}; }
-    static constexpr HudColor AppleSpecHighlight() { return {1.0f, 1.0f, 1.0f, 0.20f}; }
+    static constexpr HudColor AppleBg() { return From(theme::kBackground); }
+    static constexpr HudColor AppleSurface() { return From(theme::kSurface); }
+    static constexpr HudColor AppleSurfaceElevated() { return From(theme::kSurfaceElevated); }
+    static constexpr HudColor AppleSegmentTrack() { return From(theme::kSegmentTrack); }
+    static constexpr HudColor AppleSegmentActive() { return From(theme::kSegmentActive); }
+    static constexpr HudColor AppleBlue() { return From(theme::kAccent); }
+    static constexpr HudColor AppleBlueFill() { return From(theme::kAccentFill); }
+    static constexpr HudColor AppleGreen() { return From(theme::kPositive); }
+    static constexpr HudColor AppleOrange() { return From(theme::kWarning); }
+    static constexpr HudColor AppleRed() { return From(theme::kDanger); }
+    static constexpr HudColor AppleLabel() { return From(theme::kLabel); }
+    static constexpr HudColor AppleSecondary() { return From(theme::kSecondary); }
+    static constexpr HudColor AppleTertiary() { return From(theme::kTertiary); }
+    static constexpr HudColor AppleHairline() { return From(theme::kHairline); }
+    static constexpr HudColor AppleSeparator() { return From(theme::kSeparator); }
+    static constexpr HudColor AppleSpecHighlight() { return From(theme::kHighlight); }
 };
 
 // One quad: position, UV rect (0..1 for solid fills; sub-rect for font glyphs),
@@ -57,6 +67,16 @@ public:
     void Resize(float width, float height);
     [[nodiscard]] float Width() const { return width_; }
     [[nodiscard]] float Height() const { return height_; }
+
+    // The 5% TV safe area for this viewport (theme_tokens.h). A TV's overscan
+    // still crops edges, so anything that must be read is placed inside this.
+    [[nodiscard]] SafeInsets SafeArea() const { return SafeInsetsFor(width_, height_); }
+
+    // The bottom button-hint bar: a pill on the safe-area bottom edge with the
+    // controller hints, sized from the reference height so it is legible at any
+    // TV mode. Returns the bar's height (0 when there is nothing to say). The
+    // text is truncated to the safe width rather than written past the edge.
+    float HintBar(std::string_view hints, float scale);
 
     void Clear();
     [[nodiscard]] bool Empty() const { return quads_.empty(); }

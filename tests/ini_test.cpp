@@ -52,7 +52,10 @@ TEST(IniIgnoresCommentsAndCase) {
 
 TEST(DefaultIniIncludesGameplayGraphicsAndControlKeys) {
     const IniMap ini = ParseIni(DefaultIni());
-    CHECK(IniGet(ini, "video.fps_cap") == "60");
+    CHECK(IniFlag(ini, "video.vsync", false));
+    CHECK(!IniFlag(ini, "video.allow_tearing", true));
+    CHECK(IniGet(ini, "video.fps_cap") == "30");
+    CHECK(IniFlag(ini, "video.pacing_v2", false));
     CHECK(IniFlag(ini, "video.sharp_upscale", false));
     CHECK(!IniFlag(ini, "video.perf_hud", true));
     CHECK(IniFlag(ini, "gameplay.skip_logos", false));
@@ -65,4 +68,12 @@ TEST(DefaultIniIncludesGameplayGraphicsAndControlKeys) {
     CHECK(IniGet(ini, "graphics.fov_percent") == "100");
     CHECK(IniGet(ini, "graphics.camera_distance_percent") == "100");
     CHECK(IniGet(ini, "controls.stick_deadzone_percent") == "10");
+}
+
+TEST(DefaultIniIncludesXboxResourceCapKeys) {
+    const IniMap ini = ParseIni(DefaultIni());
+    CHECK(IniGet(ini, "xbox.reserve_os_cores") == "2");
+    CHECK(IniGet(ini, "xbox.guest_max_cores") == "4");
+    CHECK(IniGet(ini, "xbox.max_cp_backlog") == "2");
+    CHECK(IniGet(ini, "xbox.max_present_ms_abort") == "1800");
 }

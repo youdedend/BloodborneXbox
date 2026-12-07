@@ -327,6 +327,7 @@ struct TelemetrySample {
     std::uint32_t usage_level = 0;
     std::uint64_t presents = 0;
     bool visible = true;
+    std::string bake_detail{};  // sampled directly from lock-free bake atomics
 };
 
 // Evaluates 5 s memory/present telemetry samples and dumps the current step,
@@ -427,6 +428,7 @@ public:
         line += ", visible=";
         line += sample.visible ? '1' : '0';
         line += ')';
+        if (!sample.bake_detail.empty()) line += " | " + sample.bake_detail;
         return line;
     }
 

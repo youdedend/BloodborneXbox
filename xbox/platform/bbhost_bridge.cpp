@@ -88,6 +88,7 @@
 #include "hle/hle.h"
 #include "engine/option_rows.h"
 #include "hle/modules.h"
+#include "pthread.h"
 #include "host/frame_stats.h"
 #include "host/gxvk_lists.h"
 #include "host/perf_meter.h"
@@ -107,7 +108,7 @@ namespace {
 std::atomic<std::uint64_t> g_flips{0};
 std::atomic<std::uint64_t> g_game_frames{0};
 std::atomic<bool> g_input_suppressed{false};
-std::atomic<int> g_target_fps{60};
+std::atomic<int> g_target_fps{30};
 std::atomic<bool> g_vsync_enabled{true};
 std::atomic<int> g_display_w{1920};
 std::atomic<int> g_display_h{1080};
@@ -752,8 +753,26 @@ std::string host_gpu_fill_stats() { return {}; }
 void host_gpu_hang_report() {  }
 void host_gpu_lists_arrival(std::uint64_t id) {  }
 std::string host_gpu_lists_times_report(int part, std::uint64_t parked_ticks, std::uint64_t parks) { return {}; }
-void host_gpu_pipeline_time_us(std::uint64_t out[5]) {  }
-void host_gpu_pipeline_work(std::uint64_t out[14]) {  }
+// The statistics here and `host_gpu_texture_time_us` below are the Vulkan
+// command processor's own timers
+// (host/gpu.h: "graphics pipeline builds", "texture work", "pipeline work").
+// The console's renderer is D3D12 and has no such command processor, so there is
+// no number to report - but the declarations have array out-parameters that
+// upstream's stall line reads unconditionally (`hle/gnm.cpp`: `static
+// std::uint64_t prev_tex_us[5] = {tex_us[0], ...}` and the deltas after it).
+// Leaving the body empty therefore reported *stack garbage* as milliseconds -
+// the `texture ms: images 1609400428800000` line in loader.log.txt - and made
+// every stall line after the first one meaningless. Zero is the honest value:
+// this path does not measure them, and a delta of zero says "nothing reported"
+// rather than a number that changes every run.
+void host_gpu_pipeline_time_us(std::uint64_t out[5]) {
+    if (out == nullptr) return;
+    for (int i = 0; i < 5; ++i) out[i] = 0;
+}
+void host_gpu_pipeline_work(std::uint64_t out[14]) {
+    if (out == nullptr) return;
+    for (int i = 0; i < 14; ++i) out[i] = 0;
+}
 void host_gpu_recorder_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {  }
 void host_gpu_refill_selftest() {  }
 std::uint64_t host_gpu_ring_place(const void* data, std::size_t bytes, std::size_t align) { return {}; }
@@ -776,7 +795,10 @@ void host_gpu_texture_retire(std::uint64_t base, std::size_t bytes, std::uint64_
     (void)after_submitted; (void)gen;
     if (base != 0 && bytes != 0) host_gpu_forget_region(base, base + bytes);
 }
-void host_gpu_texture_time_us(std::uint64_t out[5]) {  }
+void host_gpu_texture_time_us(std::uint64_t out[5]) {
+    if (out == nullptr) return;
+    for (int i = 0; i < 5; ++i) out[i] = 0;
+}
 std::uint64_t host_gpu_texture_uploads() { return {}; }
 bool host_gpu_upload_region(std::uint64_t base, const std::uint32_t* tsharp, std::uint32_t mip, std::uint32_t layer, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, const void* data, std::size_t bytes, std::uint32_t row_bytes) {
     (void)tsharp; (void)layer;
@@ -814,7 +836,7 @@ bool host_frame_rate_control(int* cap_index, bool* custom, int* custom_fps, floa
 bool host_frame_rate_fit(int* cap_index, bool* custom, int* custom_fps) { return {}; }
 int host_frame_rate_warning_count(int cap_index, bool custom, int custom_fps) { return {}; }
 void host_opt_choose_effect_timing(int index) {  }
-int host_opt_default_frame_cap() { return 60; }
+int host_opt_default_frame_cap() { return 30; }
 bool host_opt_default_get(const char* key) { (void)key; return {}; }
 int host_opt_default_index(const char* key) { (void)key; return {}; }
 int host_opt_default_resolution_index() { return {}; }
@@ -1567,8 +1589,11 @@ bool StartGuest(const GuestRequest& req) {
     // Commit 2 MiB of the 8 MiB stack upfront (flags = 0 -> dwStackSize is
     // initial commit while PE /STACK:8388608 sets reserve) so Bloodborne's
     // unprobed PS4 frames (>4 KiB) cannot leap past Windows' guard page.
+    // Create suspended so affinity (`guest_core_mask`) and priority are pinned
+    // BEFORE GuestMain runs a single instruction (never touching OS Core 0/1).
     constexpr std::size_t kGuestInitialCommit = 2u << 20;
-    const HANDLE thread = CreateThread(nullptr, kGuestInitialCommit, GuestMain, &launch, 0, nullptr);
+    const HANDLE thread = CreateThread(nullptr, kGuestInitialCommit, GuestMain, &launch,
+                                       CREATE_SUSPENDED, nullptr);
     if (thread == nullptr) {
         g_running.store(false);
         SetBootPhase("");
@@ -1583,10 +1608,21 @@ bool StartGuest(const GuestRequest& req) {
         unload_elf(&g_image);
         return false;
     }
+    const std::uint64_t gmask = bbx::winpthreads::GuestCoreMask();
+    if (gmask != 0) {
+        (void)::SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(gmask));
+    }
     (void)::SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
+    (void)::ResumeThread(thread);
     CloseHandle(thread);  // the guest runs to _start's return; the handle is not needed
     return true;
 }
+
+void SetMaxCpBacklog(std::uint32_t max_backlog) {
+    hle_gnm_set_max_cp_backlog(max_backlog);
+}
+
+std::uint64_t CpBacklog() { return hle_gnm_cp_backlog(); }
 
 std::string ShaderCacheLine() { return g_shader_cache.Report(); }
 
@@ -1628,6 +1664,8 @@ bool StartGuest(const GuestRequest& req) {
 bool Running() { return false; }
 std::string BootPhaseText() { return {}; }
 bool GuestExitedEarly() { return false; }
+void SetMaxCpBacklog(std::uint32_t max_backlog) { (void)max_backlog; }
+std::uint64_t CpBacklog() { return 0; }
 std::string ShaderCacheLine() { return "no cache: the guest runtime is not linked into this build"; }
 bool ShaderCacheLookup(std::uint64_t key, const std::uint8_t** bytes, std::uint32_t* size,
                        std::uint32_t* raw_size) {

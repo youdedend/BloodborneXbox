@@ -836,7 +836,10 @@ bool RenameImpl(const char* from, const char* to, bool replace) {
         FileStat src_stat{};
         const bool is_dir = StatImpl(from, &src_stat) && src_stat.is_dir;
         if (!is_dir) {
-            if (::ReplaceFileFromAppW(b.c_str(), a.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
+            // REPLACEFILE_WRITE_THROUGH is documented as unsupported. The
+            // caller flushes and closes the temporary file before replacement;
+            // retain atomic replacement without that unsupported flag.
+            if (::ReplaceFileFromAppW(b.c_str(), a.c_str(), nullptr, 0, nullptr, nullptr)) {
                 return true;
             }
             if (::GetLastError() != ERROR_FILE_NOT_FOUND) {

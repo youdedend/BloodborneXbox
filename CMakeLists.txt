@@ -76,6 +76,7 @@ add_library(bbx_d3d12_core STATIC
     src/host/d3d12/bbx_guest_root.cpp
     src/host/d3d12/bbx_psocache.cpp
     src/host/d3d12/bbx_tess.cpp
+    src/host/d3d12/bbx_gpu_watch.cpp
     src/host/core/bbx_self.cpp
     src/host/core/bbx_fault_filter.cpp
     src/host/core/bbx_redzone.cpp
@@ -101,6 +102,8 @@ add_library(bbx_platform_core STATIC
     xbox/platform/ux.cpp
     xbox/platform/display.cpp
     xbox/platform/hud.cpp
+    xbox/platform/boot_guard.cpp
+    xbox/platform/wifi_log_page.cpp
     xbox/platform/protocol_uri.cpp
 )
 target_include_directories(bbx_platform_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -155,6 +158,8 @@ if(BBX_BUILD_TESTS)
         tests/guest_binding_test.cpp
         tests/guest_draw_test.cpp
         tests/fault_filter_test.cpp
+        tests/resource_caps_test.cpp
+        tests/win_vm_prot_test.cpp
         tests/redzone_test.cpp
         tests/precompile_test.cpp
         tests/barriers_test.cpp
@@ -174,6 +179,9 @@ if(BBX_BUILD_TESTS)
         tests/display_test.cpp
         tests/protocol_uri_test.cpp
         tests/hud_test.cpp
+        tests/boot_guard_test.cpp
+        tests/wifi_log_page_test.cpp
+        tests/theme_test.cpp
         tests/self_test.cpp
         tests/host_fs_test.cpp
         tests/hostfs_tree_test.cpp
@@ -181,6 +189,7 @@ if(BBX_BUILD_TESTS)
         tests/shaders_test.cpp
         tests/shader_bake_test.cpp
         tests/guest_core_test.cpp
+        tests/gpu_watch_test.cpp
         tests/guest_core_stubs.cpp
     )
     # The vendored guest core, as tests/guest_core_test.cpp exercises it: the real

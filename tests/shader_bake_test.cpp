@@ -4,11 +4,16 @@
 
 #include <cstdint>
 #include <cstring>
+#include <future>
+#include <atomic>
+#include <chrono>
 #include <string>
 #include <vector>
 
 #include "harness.h"
 #include "host/d3d12/bbx_shader_bake.h"
+#include "host/d3d12/bbx_bake_runtime.h"
+#include "host/d3d12/bbx_quarantine.h"
 
 namespace {
 
@@ -197,14 +202,14 @@ TEST(shader_bake_checkpoint_roundtrip_and_integrity) {
 }
 
 TEST(shader_bake_adaptive_dxc_optimization_level) {
-    CHECK_EQ(ChooseDxcOptimizationLevel("float4 main() : SV_Target { return 0; }\n"), 3u);
+    CHECK_EQ(ChooseDxcOptimizationLevel("float4 main() : SV_Target { return 0; }\n"), 1u);
 
     std::string medium_hlsl;
     medium_hlsl.reserve(28000);
     for (int i = 0; i < 650; ++i) {
         medium_hlsl += "    v = v * 1.5f + 0.25f;\n";
     }
-    CHECK_EQ(ChooseDxcOptimizationLevel(medium_hlsl), 1u);
+    CHECK_EQ(ChooseDxcOptimizationLevel(medium_hlsl), 0u);
 
     std::string huge_hlsl(50000, 'x');
     CHECK_EQ(ChooseDxcOptimizationLevel(huge_hlsl), 0u);
@@ -214,6 +219,216 @@ TEST(shader_bake_adaptive_dxc_optimization_level) {
         loop_heavy += "for (uint k = 0; k < 4; ++k) { x += k; }\n";
     }
     CHECK_EQ(ChooseDxcOptimizationLevel(loop_heavy), 0u);
+}
+
+TEST(shader_bake_recovery_disables_optional_dxc_optimization) {
+    CHECK_EQ(ChooseDxcOptimizationLevel("float4 main() : SV_Target { return 0; }", true), 0u);
+    CHECK_EQ(ChooseDxcOptimizationLevel(std::string(50000, 'x'), true), 0u);
+}
+
+TEST(shader_bake_complex_names_and_whitespace_use_disabled_optimizer) {
+    CHECK_EQ(ChooseDxcOptimizationLevel("small", false, "GXFlver_X_Cloth_Fwd.vpo"), 0u);
+    CHECK_EQ(ChooseDxcOptimizationLevel("small", false, "GXFlver_X_VELO_SKIN.vpo"), 0u);
+    std::string loops;
+    for (int i = 0; i < 6; ++i) loops += "while\t(x) { x--; }\n";
+    CHECK_EQ(ChooseDxcOptimizationLevel(loops), 0u);
+    std::string branches;
+    for (int i = 0; i < 80; ++i) branches += "[branch] if(x) { x--; }\n";
+    CHECK_EQ(ChooseDxcOptimizationLevel(branches), 0u);
+    CHECK_EQ(ChooseDxcOptimizationLevel("forbidden(x); my_if(x);"), 1u);
+}
+
+TEST(shader_bake_watchdog_never_blames_mutex_waiter) {
+    CHECK(!BakeStageTimedOut("DXC compile", 119));
+    CHECK(BakeStageTimedOut("DXC compile", 120));
+    CHECK(BakeStageTimedOut("DXIL signing", 120));
+    CHECK(!BakeStageTimedOut("waiting for DXC", 600));
+    CHECK(!BakeStageTimedOut("GCN lift", 600));
+}
+
+TEST(shader_bake_checkpoint_policy_does_not_wait_for_active_shader) {
+    CHECK(!BakeCheckpointDue(0, 400, 90, false));
+    CHECK(!BakeCheckpointDue(0, 0, 0, true));
+    CHECK(!BakeCheckpointDue(1, 1, 59, false));
+    CHECK(BakeCheckpointDue(1, 1, 60, false));
+    CHECK(!BakeCheckpointDue(149, 149, 0, false));
+    CHECK(BakeCheckpointDue(150, 150, 0, false));
+    CHECK(BakeCheckpointDue(1, 150, 0, false));
+    CHECK(BakeCheckpointDue(1, 1, 0, true));
+}
+
+TEST(shader_bake_blocked_checkpoint_does_not_block_handoff_or_atomic_telemetry) {
+    std::promise<void> entered, release, written;
+    auto entered_future = entered.get_future();
+    auto written_future = written.get_future();
+    auto unblock = release.get_future();
+    BakeCheckpointWriter writer([&](const BakeCheckpointJob&, BakeCheckpointCompletion& result) {
+        entered.set_value();
+        unblock.wait();  // injected stuck disk/serialization operation, NOT a sleep
+        result.ok = true;
+        written.set_value();
+    });
+    auto job = std::make_unique<BakeCheckpointJob>();
+    job->signed_count = 17;
+    CHECK(writer.TrySubmit(job));
+    CHECK(!job);
+    CHECK(entered_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    CHECK(writer.Busy());
+    CHECK(!writer.Ready());
+    auto second = std::make_unique<BakeCheckpointJob>();
+    CHECK(!writer.TrySubmit(second));
+    CHECK(second != nullptr);  // bounded: no second large snapshot queued
+    BakeCheckpointCompletion result;
+    CHECK(!writer.Poll(result));
+    BakeMailbox<int> mailbox;
+    BakeTelemetry trace;
+    trace.Reset();
+    trace.worker[0].shader_key.store(0x12345678);
+    trace.worker[0].item_index.store(742);
+    trace.worker[0].Set(BakeThreadPhase::breadcrumb_io);
+    trace.io.Set(BakeThreadPhase::flush);
+    char text[900];
+    for (int tick = 0; tick < 16; ++tick) {
+        auto output = std::make_unique<int>(tick);
+        CHECK(mailbox.TryPut(0, output));
+        auto value = mailbox.Take(0);
+        CHECK(value && *value == tick);
+        trace.coordinator.ticks.fetch_add(1);
+        trace.ui_ticks.fetch_add(1);
+        trace.Format(text, sizeof(text));
+    }
+    CHECK(std::string(text).find("coord_ticks=16") != std::string::npos);
+    CHECK(std::string(text).find("io=flush") != std::string::npos);
+    CHECK(std::string(text).find("w0=breadcrumb_io") != std::string::npos);
+    CHECK(std::string(text).find("key=0000000012345678 item=742") != std::string::npos);
+    release.set_value();  // always release before any scope can join the writer
+    CHECK(written_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    // Destruction joins a COMPLETED operation only; never detach test threads.
+}
+
+TEST(shader_bake_writer_failure_preserves_saved_count_and_allows_retry) {
+    std::promise<void> called;
+    auto call = called.get_future();
+    BakeCheckpointWriter writer([&](const BakeCheckpointJob&, BakeCheckpointCompletion& result) {
+        result.error = 28;  // ENOSPC: no successful checkpoint acknowledgement
+        called.set_value();
+    });
+    auto job = std::make_unique<BakeCheckpointJob>();
+    job->signed_count = 150;
+    job->processed = 155;
+    CHECK(writer.TrySubmit(job));
+    CHECK(call.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BakeCheckpointCompletion result;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool got = false;
+    while (!(got = writer.Poll(result)) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    CHECK(got);
+    CHECK(!result.ok);
+    CHECK_EQ(result.error, 28);
+    CHECK_EQ(result.signed_count, 150u);
+    CHECK_EQ(result.processed, 155u);
+    CHECK(!writer.Busy());
+    CHECK(writer.Ready());
+}
+
+TEST(shader_bake_mailbox_backpressure_retains_completed_output) {
+    BakeMailbox<int> mailbox;
+    auto a = std::make_unique<int>(1), b = std::make_unique<int>(2);
+    CHECK(mailbox.TryPut(0, a));
+    CHECK(!mailbox.TryPut(0, b));
+    CHECK(b && *b == 2);
+    auto first = mailbox.Take(0);
+    CHECK(first && *first == 1);
+    CHECK(mailbox.TryPut(0, b));
+    auto second = mailbox.Take(0);
+    CHECK(second && *second == 2);
+    CHECK(!mailbox.Take(0));
+}
+
+TEST(shader_bake_large_checkpoint_preserves_v1_resume_and_integrity) {
+    CacheStamp stamp;
+    stamp.translator = "checkpoint-regression";
+    CacheEntry entry;
+    entry.key = 0x1234;
+    entry.program_hash = 1;
+    entry.bytecode_hash = 2;
+    entry.stage = Stage::kVertex;
+    entry.size = 21u << 20;
+    entry.raw_size = entry.size;
+    const std::vector<CacheEntry> entries{entry};
+    const std::vector<std::uint8_t> blobs(entry.size, 0x5a);
+    auto bytes = SerializeBakeCheckpoint(stamp, entries, blobs, "bindings\n");
+    BakeCheckpoint parsed;
+    CHECK(ParseBakeCheckpoint(bytes, stamp, &parsed));
+    CHECK_EQ(parsed.entries.size(), 1u);
+    CHECK(parsed.blobs == blobs);
+    CHECK_EQ(parsed.bindings_text, std::string("bindings\n"));
+    bytes.back() ^= 1u;
+    CHECK(!ParseBakeCheckpoint(bytes, stamp, &parsed));
+}
+
+TEST(shader_bake_writer_exception_is_reported_not_lost_or_terminated) {
+    std::promise<void> called;
+    auto future = called.get_future();
+    BakeCheckpointWriter writer([&](const BakeCheckpointJob&, BakeCheckpointCompletion&) {
+        called.set_value();
+        throw 7;
+    });
+    auto job = std::make_unique<BakeCheckpointJob>();
+    job->signed_count = 9;
+    CHECK(writer.TrySubmit(job));
+    CHECK(future.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BakeCheckpointCompletion result;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool got = false;
+    while (!(got = writer.Poll(result)) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    CHECK(got);
+    CHECK(!result.ok);
+    CHECK_EQ(result.error, -1);
+    CHECK_EQ(result.signed_count, 9u);
+}
+
+TEST(shader_bake_breadcrumb_excludes_innocent_dxc_mutex_waiter) {
+    WorkerInflightSlot owner;
+    owner.active = true;
+    owner.hash = 0x1234;
+    WorkerInflightSlot waiter = owner;
+    waiter.hash = 0x5678;
+    waiter.waiting_for_dxc = true;
+    const std::vector<WorkerInflightSlot> slots{owner, waiter};
+    Quarantine q;
+    const auto recovery = RecoverBakeInflight(true, SerializeMultiWorkerInflight(slots), q);
+    CHECK_EQ(recovery.quarantined.size(), 1u);
+    CHECK(q.Contains(owner.hash));
+    CHECK(!q.Contains(waiter.hash));
+}
+
+TEST(shader_bake_valid_and_malformed_recovery_always_isolate) {
+    Quarantine q;
+    CHECK(!RecoverBakeInflight(false, "", q).isolate);
+    CHECK(RecoverBakeInflight(true, "", q).isolate);
+    CHECK(RecoverBakeInflight(true, "corrupt", q).isolate);
+    Unit unit;
+    unit.hash = 0x1234;
+    const auto legacy = RecoverBakeInflight(true, SerializeInflight(unit, 4, 10), q);
+    CHECK(legacy.isolate);
+    CHECK(q.Contains(unit.hash));
+    CHECK_EQ(ChooseBakeWorkerCount(8, 4, legacy.isolate), 1u);
+    WorkerInflightSlot a;
+    a.active = true;
+    a.hash = 0x5678;
+    WorkerInflightSlot b = a;
+    b.hash = 0x9abc;
+    const std::vector<WorkerInflightSlot> slots{a, b};
+    const auto multi = RecoverBakeInflight(true, SerializeMultiWorkerInflight(slots), q);
+    CHECK(multi.isolate);
+    CHECK_EQ(multi.quarantined.size(), 2u);
+    CHECK(q.Contains(a.hash));
+    CHECK(q.Contains(b.hash));
+    CHECK_EQ(ChooseBakeWorkerCount(8, 4, multi.isolate), 1u);
+    CHECK_EQ(ChooseDxcOptimizationLevel("small", multi.isolate), 0u);
 }
 
 TEST(shader_bake_multi_worker_inflight_roundtrip) {

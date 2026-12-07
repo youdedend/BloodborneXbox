@@ -46,10 +46,14 @@ public:
         std::uint64_t record_failed = 0;  // a command list that would not record
         std::uint64_t uav_barriers = 0;   // one after every dispatch
         std::uint64_t bindings_written = 0;   // space-1 slots written from the bake's plans
-        std::uint64_t bindings_srv = 0;       // read-only t# slots bound via SRV snapshot ring
+        std::uint64_t bindings_srv = 0;       // virtual-buffer pointer header SRVs (reads and writes)
         std::uint64_t bindings_refused = 0;   // plans this pass would not bind (the slot stays null)
         std::uint64_t bindings_null = 0;      // plans that named a null V#: the null descriptor is right
         std::uint64_t keys_without_plans = 0; // keys that read a table the bake assigned nothing to
+        // Refused because the GPU stopped: the device's progress watch latched a
+        // hang (bbx_gpu_watch.h), so recording another dispatch would only grow a
+        // queue that is already wedged.
+        std::uint64_t halted = 0;
     };
 
     GuestCompute();
@@ -98,6 +102,18 @@ public:
 
     // The cache's one line and the counts, for the boot/exit report.
     [[nodiscard]] std::string Report() const;
+    // The same counts, for the per-frame diagnostic (bbx_gpu_watch.h's
+    // GpuFrameDiag): a copy, because the numbers are read from the UI thread.
+    [[nodiscard]] Counts Stats() const;
+    // Wall-clock milliseconds the last submitted batch took to close and hand to
+    // the queue: the number a "this frame stalled on submit" line quotes.
+    [[nodiscard]] std::uint64_t LastSubmitMs() const;
+    // Microseconds the last compute PSO creation took, and the key it was for.
+    [[nodiscard]] std::uint64_t LastPsoUs() const;
+    [[nodiscard]] std::uint64_t LastKey() const;
+    // The cumulative dispatches the last batch published (the frame diagnostic's
+    // delta is taken from this, not from the recording thread's fields).
+    [[nodiscard]] std::uint64_t Ran() const;
     // Retires PSOs and in-flight command allocators whose fence has completed.
     void OnFrame(std::uint64_t completed);
 

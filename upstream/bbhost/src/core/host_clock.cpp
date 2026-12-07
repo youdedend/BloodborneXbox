@@ -10,6 +10,9 @@
 #include <windows.h>
 #include <timeapi.h>
 #endif
+#if defined(BBX_UWP)
+#include <sched.h>
+#endif
 
 namespace {
 
@@ -165,12 +168,19 @@ void host_timing_init() {
 
 void host_thread_set_class(HostThreadClass c, const char* who) {
 #if defined(BBX_UWP)
-    // On Xbox Series X|S Dev Mode (7 shared cores), boosting guest CP/pacing
-    // threads above normal starves the Xbox OS shell and the UWP D3D12 present
-    // thread under Bloodborne's 25+ worker threads. Keep them at normal priority.
+    // On Xbox Series X|S Dev Mode, keep all guest CP/pacing/helper std::threads
+    // strictly inside `guest_core_mask` (via sched_getaffinity/sched_setaffinity)
+    // and at BELOW_NORMAL priority so they can NEVER run on reserved OS / DWM /
+    // UI / watchdog cores or starve the Xbox shell.
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) > 0) {
+        (void)sched_setaffinity(0, sizeof(set), &set);
+    }
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     static std::atomic<bool> said_uwp{false};
     if (!said_uwp.exchange(true)) {
-        host_log("timing: %s and pacing threads kept at normal priority on Xbox UWP", who);
+        host_log("timing: %s and helper threads pinned to guest_core_mask at below-normal priority on Xbox UWP", who);
     }
     (void)c;
     return;

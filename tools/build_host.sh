@@ -42,8 +42,11 @@ sources=(
   "$root"/xbox/platform/display.cpp
   "$root"/xbox/platform/protocol_uri.cpp
   "$root"/xbox/platform/hud.cpp
+  "$root"/xbox/platform/boot_guard.cpp
+  "$root"/xbox/platform/wifi_log_page.cpp
   "$root"/src/host/d3d12/bbx_psocache.cpp
   "$root"/src/host/d3d12/bbx_tess.cpp
+  "$root"/src/host/d3d12/bbx_gpu_watch.cpp
   "$root"/src/host/core/bbx_self.cpp
   "$root"/src/host/core/bbx_fault_filter.cpp
   "$root"/src/host/core/bbx_redzone.cpp
@@ -64,6 +67,8 @@ sources=(
   "$root"/tests/guest_binding_test.cpp
   "$root"/tests/guest_draw_test.cpp
   "$root"/tests/fault_filter_test.cpp
+  "$root"/tests/resource_caps_test.cpp
+  "$root"/tests/win_vm_prot_test.cpp
   "$root"/tests/redzone_test.cpp
   "$root"/tests/precompile_test.cpp
   "$root"/tests/barriers_test.cpp
@@ -80,9 +85,13 @@ sources=(
   "$root"/tests/caps_test.cpp
   "$root"/tests/psocache_test.cpp
   "$root"/tests/tess_test.cpp
+  "$root"/tests/gpu_watch_test.cpp
   "$root"/tests/display_test.cpp
   "$root"/tests/protocol_uri_test.cpp
   "$root"/tests/hud_test.cpp
+  "$root"/tests/boot_guard_test.cpp
+  "$root"/tests/wifi_log_page_test.cpp
+  "$root"/tests/theme_test.cpp
   "$root"/tests/self_test.cpp
   "$root"/tests/host_fs_test.cpp
   "$root"/tests/hostfs_tree_test.cpp

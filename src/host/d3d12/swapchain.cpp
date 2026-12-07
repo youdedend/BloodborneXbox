@@ -3,10 +3,26 @@
 // buffers, sized by the output plan and inverse-scaled onto the panel.
 #include "src/host/d3d12/swapchain.h"
 
+#include <chrono>
+#include <mutex>
+
 #include "src/host/d3d12/device.h"
 #include "xbox/platform/log.h"
 
 namespace bbx::d3d12 {
+namespace {
+
+// DXGI's "the compositor still owns every buffer, nothing was presented" answer
+// to the non-blocking form of Present. It is a *skip*, not a failure: the frame
+// stays on the screen and the next one replaces it.
+constexpr HRESULT kDxgiWasStillDrawing = static_cast<HRESULT>(0x887A000AL);
+// ... and the two ways a swapchain says the flags it was handed are not a legal
+// combination for it (a console that does not implement DO_NOT_WAIT answers
+// E_INVALIDARG; a swapchain in a state that refuses a flag answers
+// DXGI_ERROR_INVALID_CALL).
+constexpr HRESULT kDxgiInvalidCall = static_cast<HRESULT>(0x887A0001L);
+
+}  // namespace
 
 Swapchain::~Swapchain() { Destroy(); }
 
@@ -14,6 +30,11 @@ Status Swapchain::Create(Device& device, IUnknown* core_window, const platform::
                          bool allow_tearing) {
     Destroy();
     first_present_done_ = false;
+    non_blocking_ok_ = true;
+    presents_ = 0;
+    skipped_ = 0;
+    last_present_paced_ = false;
+    paced_logged_ = 0;
     if (core_window == nullptr) {
         bbx::platform::LogMirroredMessage(
             bbx::platform::Level::kError,
@@ -57,13 +78,21 @@ Status Swapchain::Create(Device& device, IUnknown* core_window, const platform::
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    desc.Flags = allow_tearing ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0u;
+    bool want_waitable = true;
+    const auto build_flags = [](bool tearing, bool waitable) -> UINT {
+        UINT f = 0u;
+        if (tearing) f |= static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        if (waitable) f |= static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        return f;
+    };
+    desc.Flags = build_flags(allow_tearing, want_waitable);
 
     ComPtr<IDXGISwapChain1> swapchain1;
     bbx::platform::LogMirroredMessage(
         bbx::platform::Level::kInfo,
-        "d3d12: CreateSwapChainForCoreWindow enter (core_window=%p, %ux%u, buffers=%u, tearing=%d)",
-        static_cast<const void*>(core_window), width_, height_, kBufferCount, allow_tearing ? 1 : 0);
+        "d3d12: CreateSwapChainForCoreWindow enter (core_window=%p, %ux%u, buffers=%u, tearing=%d, waitable=%d)",
+        static_cast<const void*>(core_window), width_, height_, kBufferCount,
+        allow_tearing ? 1 : 0, want_waitable ? 1 : 0);
     HRESULT hr = device.Factory()->CreateSwapChainForCoreWindow(
         device.GraphicsQueue(), core_window, &desc, nullptr, swapchain1.GetAddressOf());
     if (FAILED(hr) && allow_tearing) {
@@ -73,15 +102,29 @@ Status Swapchain::Create(Device& device, IUnknown* core_window, const platform::
             static_cast<unsigned long>(hr));
         allow_tearing = false;
         tearing_allowed_ = false;
-        desc.Flags = 0u;
+        desc.Flags = build_flags(false, want_waitable);
         swapchain1.Reset();
         hr = device.Factory()->CreateSwapChainForCoreWindow(
             device.GraphicsQueue(), core_window, &desc, nullptr, swapchain1.GetAddressOf());
     }
+    if (FAILED(hr) && want_waitable) {
+        bbx::platform::LogMirroredMessage(
+            bbx::platform::Level::kWarn,
+            "d3d12: CreateSwapChainForCoreWindow with WAITABLE_OBJECT failed (hr=0x%08lX); retrying without waitable",
+            static_cast<unsigned long>(hr));
+        want_waitable = false;
+        desc.Flags = build_flags(allow_tearing, false);
+        swapchain1.Reset();
+        hr = device.Factory()->CreateSwapChainForCoreWindow(
+            device.GraphicsQueue(), core_window, &desc, nullptr, swapchain1.GetAddressOf());
+    }
+    swapchain_flags_ = SUCCEEDED(hr) ? desc.Flags : 0u;
+    waitable_object_enabled_ = SUCCEEDED(hr) && want_waitable;
     bbx::platform::LogMirroredMessage(
         hr == S_OK ? bbx::platform::Level::kInfo : bbx::platform::Level::kError,
-        "d3d12: CreateSwapChainForCoreWindow exit (hr=0x%08lX, tearing=%d)",
-        static_cast<unsigned long>(hr), tearing_allowed_ ? 1 : 0);
+        "d3d12: CreateSwapChainForCoreWindow exit (hr=0x%08lX, tearing=%d, waitable=%d, flags=0x%X)",
+        static_cast<unsigned long>(hr), tearing_allowed_ ? 1 : 0,
+        waitable_object_enabled_ ? 1 : 0, static_cast<unsigned>(swapchain_flags_));
     if (FAILED(hr)) {
         Log("CreateSwapChainForCoreWindow(%ux%u, 3 buffers, flip-discard) failed: 0x%08lX", width_,
             height_, static_cast<unsigned long>(hr));
@@ -95,6 +138,29 @@ Status Swapchain::Create(Device& device, IUnknown* core_window, const platform::
             static_cast<unsigned long>(qi_hr));
         Log("the swapchain is not IDXGISwapChain3; no matrix transform and no frame index");
         return Status::kUnavailable;
+    }
+    if (waitable_object_enabled_) {
+        ComPtr<IDXGISwapChain2> swapchain2;
+        if (SUCCEEDED(swapchain_.As(&swapchain2))) {
+            const HRESULT lat_hr = swapchain2->SetMaximumFrameLatency(kMaxFrameLatency);
+            if (FAILED(lat_hr)) {
+                Log("swapchain: SetMaximumFrameLatency(%u) failed: 0x%08lX",
+                    kMaxFrameLatency, static_cast<unsigned long>(lat_hr));
+            }
+            frame_latency_handle_ = swapchain2->GetFrameLatencyWaitableObject();
+            if (frame_latency_handle_ != nullptr) {
+                latency_slot_acquired_ = false;
+                bbx::platform::LogMirroredMessage(
+                    bbx::platform::Level::kInfo,
+                    "d3d12: frame latency waitable object active (max_latency=%u)",
+                    kMaxFrameLatency);
+            } else {
+                waitable_object_enabled_ = false;
+                Log("swapchain: GetFrameLatencyWaitableObject returned null; relying on DO_NOT_WAIT");
+            }
+        } else {
+            waitable_object_enabled_ = false;
+        }
     }
     // No NameObject here: DXGI interfaces are not ID3D12Object and carry no debug
     // name; the debug layer labels the swapchain from its CoreWindow.
@@ -212,10 +278,12 @@ Status Swapchain::Resize(const platform::OutputPlan& plan) {
         return Status::kDeviceLost;
     }
     ReleaseRenderTargets();
-    const UINT flags = tearing_allowed_ ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0u;
-    const HRESULT hr = swapchain_->ResizeBuffers(kBufferCount, width, height, kFormat, flags);
+    // Preserve exact creation flags (including FRAME_LATENCY_WAITABLE_OBJECT and
+    // ALLOW_TEARING when enabled), or DXGI returns DXGI_ERROR_INVALID_CALL.
+    const HRESULT hr = swapchain_->ResizeBuffers(kBufferCount, width, height, kFormat, swapchain_flags_);
     if (FAILED(hr)) {
-        Log("ResizeBuffers(%ux%u) failed: 0x%08lX", width, height, static_cast<unsigned long>(hr));
+        Log("ResizeBuffers(%ux%u, flags=0x%X) failed: 0x%08lX", width, height,
+            static_cast<unsigned>(swapchain_flags_), static_cast<unsigned long>(hr));
         return FromHresult(hr);
     }
     width_ = width;
@@ -226,6 +294,35 @@ Status Swapchain::Resize(const platform::OutputPlan& plan) {
     return ApplyMatrixTransform(plan);
 }
 
+bool Swapchain::AcquireFrameSlot(std::uint32_t timeout_ms) {
+    if (frame_latency_handle_ == nullptr) { return true; }
+    if (latency_slot_acquired_) { return true; }
+    // Never wait indefinitely: cap to a short bounded slice so an exhausted flip
+    // queue returns cleanly without stalling the UI thread or freezing the OS.
+    if (timeout_ms > 250u) { timeout_ms = 250u; }
+    const DWORD wait_rc = ::WaitForSingleObjectEx(frame_latency_handle_, timeout_ms, FALSE);
+    if (wait_rc == WAIT_OBJECT_0) {
+        latency_slot_acquired_ = true;
+        return true;
+    }
+    ++waitable_timeouts_;
+    ++skipped_;
+    last_present_paced_ = true;
+    if (waitable_timeout_logged_ == 0) {
+        waitable_timeout_logged_ = 1;
+        const std::uint64_t completed = device_ != nullptr ? device_->CompletedValue() : 0u;
+        const std::uint64_t submitted = device_ != nullptr ? device_->SubmittedValue() : 0u;
+        const std::uint64_t pending = submitted > completed ? (submitted - completed) : 0u;
+        Log("swapchain: frame latency waitable busy (timeout=%ums, rc=0x%lX, completed=%llu, "
+            "submitted=%llu, pending=%llu); skipping frame instead of blocking Present",
+            timeout_ms, static_cast<unsigned long>(wait_rc),
+            static_cast<unsigned long long>(completed),
+            static_cast<unsigned long long>(submitted),
+            static_cast<unsigned long long>(pending));
+    }
+    return false;
+}
+
 Status Swapchain::Present(bool vsync) {
     if (swapchain_ == nullptr) {
         bbx::platform::LogMirroredMessage(
@@ -234,25 +331,100 @@ Status Swapchain::Present(bool vsync) {
             static_cast<unsigned long>(E_INVALIDARG));
         return Status::kInvalidArgument;
     }
+    // The gate first: a device the watch has latched out, or a lost device, must
+    // never reach DXGI Present. On a console that call does not fail, it waits -
+    // inside the kernel driver, behind the shell's compositor - which is the
+    // frozen console this check exists to make impossible.
+    // The gate is read before the flags are built, so the non-blocking decision
+    // and the watch cannot disagree: `do_not_wait` is the watch's answer, not a
+    // second policy set here.
+    PresentGate gate{};
+    gate.do_not_wait = true;  // no device to ask: present as the healthy case does
+    if (device_ != nullptr) {
+        bool skipped = false;
+        gate = device_->PresentDecision(&skipped);
+        if (!gate.present || device_->DeviceLost()) {
+            ++skipped_;
+            if (!gate_logged_ || last_gate_why_ != gate.why) {
+                gate_logged_ = true;
+                last_gate_why_ = gate.why;
+                Log("Present refused: %s (%s); the frame stays on the TV", gate.why,
+                    device_->DescribeHealth().c_str());
+            }
+            return Status::kDeviceLost;
+        }
+    }
+
     // A flip-model swapchain with ALLOW_TEARING may only pass the tearing flag
     // with sync interval 0; the reverse pair is E_INVALIDARG.
     const UINT sync_interval = vsync ? 1u : 0u;
-    const UINT flags = (!vsync && tearing_allowed_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+    UINT flags = (!vsync && tearing_allowed_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+    if (non_blocking_ok_ && gate.do_not_wait) { flags |= DXGI_PRESENT_DO_NOT_WAIT; }
+    last_present_paced_ = false;
+    last_queue_mutex_wait_ms_ = 0;
+    last_dxgi_call_ms_ = 0;
     const bool is_first = !first_present_done_;
     if (is_first) {
         bbx::platform::LogMirroredMessage(
             bbx::platform::Level::kInfo,
-            "d3d12: first Present enter (sync_interval=%u, flags=0x%X)",
-            sync_interval, flags);
+            "d3d12: first Present enter (sync_interval=%u, flags=0x%X, do_not_wait=%d)",
+            sync_interval, flags, non_blocking_ok_ ? 1 : 0);
     }
-    const HRESULT hr = swapchain_->Present(sync_interval, flags);
+    HRESULT hr = S_OK;
+    auto call_present_timed = [&](UINT si, UINT fl) -> HRESULT {
+        // Serialize IDXGISwapChain3::Present() against Device::ExecuteAndSignal()
+        // and Device::Signal() on the shared non-free-threaded ID3D12CommandQueue.
+        // Never hold this lock across logging or Device::NoteDeviceLost().
+        std::unique_lock<std::mutex> qlk;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (device_ != nullptr) { qlk = std::unique_lock<std::mutex>(device_->QueueMutex()); }
+        const auto t1 = std::chrono::steady_clock::now();
+        const HRESULT res = swapchain_->Present(si, fl);
+        const auto t2 = std::chrono::steady_clock::now();
+        last_queue_mutex_wait_ms_ += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+        last_dxgi_call_ms_ += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count());
+        return res;
+    };
+    hr = call_present_timed(sync_interval, flags);
     if (is_first) {
         first_present_done_ = true;
+        // WAS_STILL_DRAWING on the very first Present is normal pacing, not a
+        // failure: the first-present line must not call it one.
+        const bool paced = hr == kDxgiWasStillDrawing;
         bbx::platform::LogMirroredMessage(
-            hr == S_OK ? bbx::platform::Level::kInfo : bbx::platform::Level::kError,
-            "d3d12: first Present exit (hr=0x%08lX)",
+            SUCCEEDED(hr) || paced ? bbx::platform::Level::kInfo : bbx::platform::Level::kError,
+            "d3d12: first Present exit (hr=0x%08lX%s)",
+            static_cast<unsigned long>(hr), paced ? ", paced: buffers still drawing" : "");
+    }
+    // The swapchain refused the non-blocking flag outright: remember it, say so
+    // once, and present again without it (this one call may block, and nothing
+    // after it will).
+    if ((hr == E_INVALIDARG || hr == kDxgiInvalidCall) && non_blocking_ok_) {
+        non_blocking_ok_ = false;
+        flags &= ~static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT);
+        Log("Present refused DXGI_PRESENT_DO_NOT_WAIT (hr=0x%08lX); presenting synchronously from now on "
+            "(the swapchain's answer, not the port's)",
             static_cast<unsigned long>(hr));
-    } else if (hr != S_OK) {
+        hr = call_present_timed(sync_interval, flags);
+    }
+    if (hr == kDxgiWasStillDrawing) {
+        // Not a failure and not a fault: every back buffer is still the
+        // compositor's. Keep latency_slot_acquired_ true because DXGI rejected
+        // the flip and will not signal the waitable handle for it. The caller's
+        // HostPresentPacer backs off a full frame period (never spin-submits).
+        ++skipped_;
+        last_present_paced_ = true;
+        if (paced_logged_ == 0) {
+            paced_logged_ = 1;
+            Log("present paced (sync_interval=%u): the swapchain still owns every buffer; flips are "
+                "skipped and counted, not errors",
+                sync_interval);
+        }
+        return Status::kOk;
+    }
+    if (hr != S_OK && !is_first) {
         bbx::platform::LogMirroredMessage(
             bbx::platform::Level::kError,
             "d3d12: Present exit (hr=0x%08lX, sync_interval=%u, flags=0x%X)",
@@ -266,6 +438,9 @@ Status Swapchain::Present(bool vsync) {
         Log("Present(%u, %u) failed: 0x%08lX", sync_interval, flags, static_cast<unsigned long>(hr));
         return FromHresult(hr);
     }
+    // Present entered the DXGI flip queue, consuming the waitable latency slot.
+    latency_slot_acquired_ = false;
+    ++presents_;
     return Status::kOk;
 }
 
@@ -273,9 +448,20 @@ void Swapchain::Destroy() {
     // The caller is expected to have presented or discarded the last frame; a
     // swapchain released with work in flight is a device-removed on the next boot.
     ReleaseRenderTargets();
+    if (frame_latency_handle_ != nullptr) {
+        ::CloseHandle(frame_latency_handle_);
+        frame_latency_handle_ = nullptr;
+    }
+    latency_slot_acquired_ = false;
+    waitable_object_enabled_ = false;
+    swapchain_flags_ = 0;
     swapchain_.Reset();
     device_ = nullptr;
     first_present_done_ = false;
+    gate_logged_ = false;
+    last_gate_why_ = "ok";
+    last_present_paced_ = false;
+    waitable_timeout_logged_ = 0;
 }
 
 }  // namespace bbx::d3d12

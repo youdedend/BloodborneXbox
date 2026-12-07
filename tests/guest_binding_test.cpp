@@ -210,3 +210,46 @@ TEST(GuestBinding_APlanTheBakeNeverWroteIsNoPlanNotADefault) {
     CHECK(BindingWriteLine(none) == "t0 refused (no plan from the bake): ");
     CHECK(std::string(BindingVerdictName(BindingVerdict::kNoPlan)) == "no plan from the bake");
 }
+
+TEST(GuestBinding_VirtualBufferPreservesCrossSlabReadWriteAlias) {
+    const auto plan = PlanConsoleGuestMemory();
+    FlatMemory memory;
+    std::uint32_t words[4] = {}, user[16] = {};
+    const auto physical = kGuestSlabBytes - kPageBytes;
+    MakeVSharp(words, 0x100000000ull + physical, 0, 2 * kPageBytes);
+    WriteDwords(&memory, memory.base, words, 4);
+    SetUserPointer(user, memory.base);
+    for (bool written : {false, true}) {
+        const auto binding = TablePlan(112, written);
+        CHECK(DecideBindingWrite(binding, user, plan.table, ReadFlat, &memory).verdict == BindingVerdict::kNotContiguous);
+        const auto virt = DecideBindingWrite(binding, user, plan.table, ReadFlat, &memory, kGuestWindowBytes, true);
+        CHECK(virt.verdict == BindingVerdict::kWrite);
+        CHECK_EQ(virt.view.base, 0x100000000ull + physical);
+        CHECK_EQ(virt.dwords, 2 * kPageBytes / 4);
+        std::vector<GuestRun> direct, alias;
+        CHECK(SlabRuns(plan.table, virt.view.base, virt.view.bytes, &direct));
+        CHECK(SlabRuns(plan.table, kGuestGpuAliasBase + physical, virt.view.bytes, &alias));
+        CHECK_EQ(direct.size(), 2u);
+        CHECK_EQ(alias.size(), direct.size());
+        for (std::size_t i = 0; i < direct.size(); ++i) {
+            CHECK_EQ(alias[i].slab, direct[i].slab);
+            CHECK_EQ(alias[i].offset, direct[i].offset);
+            CHECK_EQ(alias[i].bytes, direct[i].bytes);
+        }
+    }
+}
+
+TEST(GuestBinding_VirtualHeaderKeepsHighDwordAndNullBound) {
+    BindingWrite write;
+    write.verdict = BindingVerdict::kWrite;
+    write.view.base = kGuestGpuAliasBase + kGuestSlabBytes - 4;
+    write.dwords = 19;
+    const auto header = BufferHeaderFor(write);
+    CHECK_EQ(sizeof(header), 16u);
+    CHECK_EQ((std::uint64_t{header.hi} << 32) | header.lo, write.view.base);
+    CHECK_EQ(header.dwords, 19u);
+    CHECK_EQ(header.pad, 0u);
+    write.verdict = BindingVerdict::kNull;
+    CHECK_EQ(BufferHeaderFor(write).dwords, 0u);
+    CHECK_EQ(BufferHeaderFor(BindingWrite{}).dwords, 0u);
+}

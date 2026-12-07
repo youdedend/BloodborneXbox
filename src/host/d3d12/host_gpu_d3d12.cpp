@@ -297,16 +297,26 @@ void host_gpu_flush() {
         if (snap.fence_submitted) target = snap.fence_submitted(snap.user);
     }
     if (target > 0 && snap.fence_wait) {
-        (void)snap.fence_wait(snap.user, target, 4000ull);
+        // The guest thread's own fence wait, on the flip's behalf: bounded at the
+        // device's 1.5 s budget (d3d12::Device::kFenceTimeoutMs) rather than 4.
+        // Four seconds spent here on a stopped GPU are four seconds in which the
+        // presenting thread's presents never happen, which is the freeze.
+        (void)snap.fence_wait(snap.user, target, 1500ull);
     }
 }
 
 // ---- guest memory ----------------------------------------------------------------
 bool host_gpu_mem_write(std::uint64_t va, const void* data, std::size_t bytes) {
+    if (va == 0 || !data || bytes == 0) {
+        std::lock_guard<std::mutex> lock(mutex());
+        ++counters().mem_refused;
+        Publish();
+        return false;
+    }
     std::lock_guard<std::mutex> lock(mutex());
     Counters& c = counters();
     const GuestGpuBinding* gpu = g_bound;
-    if (!gpu || !gpu->mem_write || !data || bytes == 0) {
+    if (!gpu || !gpu->mem_write) {
         ++c.mem_refused;
         Publish();
         return false;
@@ -324,11 +334,22 @@ bool host_gpu_mem_write(std::uint64_t va, const void* data, std::size_t bytes) {
 bool host_gpu_mem_write_serial(std::uint64_t va, const void* data, std::size_t bytes, std::uint64_t* serial) {
     if (!host_gpu_mem_write(va, data, bytes)) return false;
     if (serial) {
-        const GuestGpuBinding* gpu = GuestGpu();
-        if (gpu && gpu->fence_signal) {
-            *serial = gpu->fence_signal(gpu->user);
+        GuestGpuBinding snap{};
+        {
+            std::lock_guard<std::mutex> lock(mutex());
+            if (g_bound) snap = *g_bound;
+        }
+        if (snap.fence_signal) {
+            const std::uint64_t submitted = snap.fence_signal(snap.user);
+            // Match upstream host/gpu.h contract: the write is in memory once
+            // host_gpu_completed_submits() is strictly past `*serial` (gnm_exec
+            // computes `t_cp_writes_need = serial + 1`). Because fence_signal
+            // already submitted the write at 1-based fence `submitted`, waiting
+            // for `completed >= submitted` corresponds to `serial = submitted - 1`.
+            *serial = submitted > 0 ? (submitted - 1) : 0;
         } else {
-            *serial = host_gpu_submissions_completed();
+            const std::uint64_t completed = host_gpu_submissions_completed();
+            *serial = completed > 0 ? (completed - 1) : 0;
         }
     }
     return true;
@@ -342,7 +363,7 @@ bool host_gpu_mem_fill(std::uint64_t va, std::uint32_t value, std::size_t bytes)
     std::lock_guard<std::mutex> lock(mutex());
     Counters& c = counters();
     const GuestGpuBinding* gpu = g_bound;
-    if (!gpu || !gpu->mem_fill || bytes == 0) {
+    if (!gpu || !gpu->mem_fill || va == 0 || bytes == 0) {
         ++c.mem_refused;
         Publish();
         return false;
@@ -357,7 +378,7 @@ bool host_gpu_mem_copy(std::uint64_t dst_va, std::uint64_t src_va, std::size_t b
     std::lock_guard<std::mutex> lock(mutex());
     Counters& c = counters();
     const GuestGpuBinding* gpu = g_bound;
-    if (!gpu || !gpu->mem_copy || bytes == 0) {
+    if (!gpu || !gpu->mem_copy || dst_va == 0 || src_va == 0 || bytes == 0) {
         ++c.mem_refused;
         Publish();
         return false;
@@ -372,7 +393,7 @@ void host_gpu_read_guest(std::uint64_t va, std::size_t bytes, void* out) {
     std::lock_guard<std::mutex> lock(mutex());
     Counters& c = counters();
     const GuestGpuBinding* gpu = g_bound;
-    if (!gpu || !gpu->read_guest || !out || bytes == 0) {
+    if (!gpu || !gpu->read_guest || va == 0 || !out || bytes == 0) {
         if (out && bytes != 0) std::memset(out, 0, bytes);  // a read of nothing is zeroes, not garbage
         ++c.mem_refused;
         Publish();
@@ -583,7 +604,7 @@ std::size_t host_gpu_copy_backs(const std::uint64_t* dst, const std::uint64_t* s
                                 std::size_t n) {
     if (dst == nullptr || src == nullptr || bytes == nullptr) return 0;
     for (std::size_t i = 0; i < n; ++i) {
-        if (bytes[i] == 0) continue;
+        if (dst[i] == 0 || src[i] == 0 || bytes[i] == 0) continue;
         if (!host_gpu_copy_guest(dst[i], src[i], static_cast<std::size_t>(bytes[i]))) return i;
     }
     return n;
@@ -610,10 +631,11 @@ void host_gpu_targets_rebuild(bool on) {
 }
 
 void host_gpu_texture_written(std::uint64_t base, std::size_t bytes) {
+    if (base == 0 || bytes == 0 || base == ~0ull) return;
     std::lock_guard<std::mutex> lock(mutex());
     Counters& cnt = counters();
     const GuestGpuBinding* gpu = g_bound;
-    if (gpu && gpu->texture_written && base != 0 && bytes != 0) {
+    if (gpu && gpu->texture_written) {
         gpu->texture_written(gpu->user, base, bytes);
         ++cnt.texture_writes;
         Publish();
@@ -623,8 +645,10 @@ void host_gpu_texture_written(std::uint64_t base, std::size_t bytes) {
 bool host_gpu_yebis_texture_update(std::uint64_t memory, std::uint64_t, std::uint32_t mip, std::uint32_t slice,
                                    std::uint32_t x, std::uint32_t y, std::uint32_t, std::uint32_t h, const void* rows,
                                    std::uint32_t pitch, std::uint64_t) {
-    if (mip == 0 && slice == 0 && x == 0 && y == 0 && memory != 0 && rows != nullptr && pitch != 0 && h != 0) {
-        (void)host_gpu_mem_write(memory, rows, static_cast<std::size_t>(pitch) * h);
+    const std::uint64_t total_bytes = static_cast<std::uint64_t>(pitch) * static_cast<std::uint64_t>(h);
+    if (mip == 0 && slice == 0 && x == 0 && y == 0 && memory != 0 && memory != ~0ull &&
+        rows != nullptr && total_bytes != 0 && total_bytes <= (256ull << 20)) {
+        (void)host_gpu_mem_write(memory, rows, static_cast<std::size_t>(total_bytes));
     }
     // Return false so gx_resources also calls host_gpu_texture_written after the
     // guest UpdateSubresource finishes writing its tiled/linear memory.

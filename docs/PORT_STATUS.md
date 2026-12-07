@@ -6,6 +6,148 @@ console versus only on the build machine.
 
 Last updated with the Xbox hardware rules folded in (`docs/ARCHITECTURE_XBOX_D3D12.md`).
 
+## 2026-12-06 playbook hardening: scorecard 14/14
+
+`scripts/xbox_preflight_audit.py` (the playbook's guardrail, now run by
+`tools/local_precheck.sh` on every push) reports **100% (14/14)** and **0 issues**.
+What that number is made of, and what was fixed to get it:
+
+* **The audit is clean.** Its 26 original hits were 24 vendored desktop arms of
+  `upstream/bbhost` (behind `#if defined(_WIN32)`/`#else`, which cannot compile
+  under `BBX_UWP`) and two of ours. Each desktop arm now carries
+  `xbox-audit-ignore: <reason>`, and `tools/check_console_memory.py` fails a bare
+  marker, so the escape hatch explains itself. The two real hits: the syntax-check
+  stub declared `CreateReservedResource`/`UpdateTileMappings` (deleted — a
+  reintroduced call is now a compile error), and a self-test status string.
+* **Crash-loop safe mode** (was MISS): `xbox/platform/boot_guard.{h,cpp}`,
+  `boot_guard.flag` in LocalState, two consecutive dead launches put the next one in
+  safe mode. `docs/console-ux.md` §6.
+* **10-foot theme** (was MISS): `xbox/platform/theme_tokens.h` + `docs/DESIGN.md`,
+  with a contrast table that found two real failures (tertiary grey at 3.75:1, blue
+  text at 3.9:1 on an elevated surface) and fixed both. Safe area, body size and the
+  hint bar are asserted at 720p/1080p/4K.
+* **Zero-PC diagnostics**: the log tail on the LAN at `http://<xbox-ip>:8080/logs`,
+  read-only, opt-out in the ini, `privateNetworkClientServer` in the manifest.
+* **CI**: ninja `-k 0`, and the playbook's audit runs against the *packed* manifest.
+* **479 host tests** (was 469): adds `resource_caps_test` (8 tests for Xbox CPU core partitioning across 1/4/6/7/8/16-core & sparse masks, `ClampGuestAffinityMask` fallback, heavy guest worker pool classification, and `PresentLatencyTripwire` 500 ms cooldown / 2x>1000 ms / single `max_present_ms_abort` abort), `[xbox]` default INI key test (`tests/ini_test.cpp`), and `queue_mutex_wait_ms` + raw `dxgi_call_ms` diagnostic formatting test (`tests/gpu_watch_test.cpp`).
+
+Still not verified: anything that needs a TV. `docs/NEXT_CONSOLE_TEST.md` is the
+fifteen-minute checklist for the next physical run.
+
+## 2026-12-06 compact backing and retirement follow-up
+
+**Priorities 1–2 still require physical console acceptance; Priority 3 is deferred.**
+The earlier audit below is historical. Its remaining 256 MiB slab replacement
+is now implemented: 32 MiB committed DEFAULT resources, 248 data slots plus a
+64 KiB guard, unchanged 7.75 GiB mapping coverage and shared aliases. Sparse
+4 GiB allocation-request tests demonstrate 512 MiB versus 4,096 MiB for sixteen
+scattered old-slab touches, without increasing the guest or process budget.
+
+Space1 buffer pointer headers preserve cross-slab V# loads/stores/atomics;
+index/indirect staging uses run lists too. No 16 MiB SRV data snapshot ring is
+allocated. Eight copy-on-write space3 descriptor tables pin both recorded lists
+and actual submission fences. Page-table/slab/descriptor/staging lifetimes and
+budget charges survive in a device-owned retirement queue until confirmed
+completion. Discard is explicit contents discard, not lossless eviction.
+A failed wait/device-removal sentinel never frees or recycles those objects;
+unconfirmed terminal teardown is quarantined, not reported as completion.
+See `memory-budget.md` §10 for the precise scope and failure policy.
+
+Local verification: **390 host cases, zero failures**, **81 ASan/UBSan cases,
+zero failures** (leak detection enabled), **20 Windows syntax units** and the
+four console API-guard self-tests pass. The local real GCN/bake self-test passes
+all six containers through HLSL generation; signed DXC and the real Windows
+SDK/UWP/package/import gates are delegated to branch CI.
+[CI 47621067582](https://github.com/youdedend/BloodborneXbox/actions/runs/47621067582)
+on `7c84e89` passed **both jobs**, including the new sanitizer step and six
+signed shader containers. In particular, `cs_bound` produced 4,208 bytes of
+signed DXIL (digest `0c5009e5a644fca018bbb95db33b1df5`) and `ps_bound` 4,412
+bytes (digest `54b6f9df41dd3909bb829a791deabe34`). The UWP executable,
+package/import gate, guest-link/map evidence and symbol artifacts passed.
+The final follow-up retains every device descriptor heap during terminal
+quarantine and refuses guest-memory initialization below binding tier 3.
+The package artifact also includes `bbxbox.msix`, a hash-checked copy of the
+same signed UWP container as the existing `bbxbox.appx`; existing install
+instructions and certificate/dependency artifacts are unchanged. Final HEAD
+must additionally pass the same CI gates after this evidence update.
+No physical Xbox results are claimed: process AppMemoryUsage, Yharnam streaming,
+GPU timing/visual parity and device-loss behavior still need Series S/X captures.
+
+## 2026-12-06 stability audit
+
+**Priorities 1 and 2 are not complete. Priority 3 remains deferred.** Historical
+milestone claims below describe their original build evidence, not console
+acceptance of the current branch. The baseline `ci` run 46379281724 was green
+on main. Branch CI evidence for this audit is recorded below.
+
+Implemented in this slice:
+
+* Removed dormant reserved-buffer tile commitment and its `Device` wrapper.
+  The committed slab path remains; no buffer tile mappings are supported.
+* Added per-instance `BudgetAccount` ownership so guest GPU slab charges are
+  returned on teardown/recreate without freeing another subsystem's balance.
+  GuestMemory now charges the device-reported allocation footprint for its
+  page table, guard, boot staging, upload/readback and copy scratch as well.
+  Readiness is published only after the entire creation/upload sequence succeeds;
+  a partially allocated page table after OOM cannot enable guest dispatches.
+* Rejected overflowing virtual/physical/page-index mappings and addresses
+  outside page-table coverage before mutation. Added boundary and no-mutation
+  regression tests, including the last representable page.
+* Added a self-tested source gate against reserved-resource/tile-mapping and
+  PSO cached-blob APIs, which the Win32 import audit alone cannot detect.
+* Hardened ring/descriptor/target retirement: compute and graphics propagate
+  failed waits before reusing params, indirect arguments, index staging/upload,
+  SRV snapshots or RTV/DSV slots. The D3D12 fence's device-removal sentinel is
+  not treated as successful retirement. `bbx_fence.h` supplies the shared policy;
+  six deterministic tests cover wait failure, false success and device removal.
+  Device waits verify the completed value after the event and fail closed if a
+  wait event cannot be allocated. This is not a proof that every replay/untile
+  race or teardown/device-loss lifetime is fixed.
+* Replaced obsolete desktop-oriented backend/shader guidance (FL12_0,
+  SM6.6, enhanced barriers, -O3 console compilation and an assumed universal
+  fallback) with the actual console implementation and its remaining gates.
+
+Upstream review used GitHub's actual pinned source and recent commit history:
+`droogie/bbhost` at `a317321c7fea9f34cb002a4796d492f461ff52dd`,
+`src/core/memory.cpp:19–40` (desktop allocation, not an AppContainer replacement),
+`src/host/gpu.cpp:210–227` (on-demand host imports) and `:826–865`
+(retirement/deferred table publication). The latest upstream commit checked,
+`daea6d09479b`, changes NP signaling/Matching2 identity and session code; it is
+not a GX/lifter/slab fix and was not blindly merged. Recent GCN/render history
+was checked as well; the pin already contains those reviewed rendering fixes.
+
+Local baseline: **366 host cases, zero failures**. After this slice:
+**380 host cases, zero failures**, all **20 Windows-only translation units**
+syntax-checked, and the console API guard's **4 self-tests** pass through
+`tools/local_precheck.sh`. The sandbox has no Windows SDK or DXC installed;
+the pinned DXC release download redirects to a host blocked by sandbox egress.
+Signed shader compilation and actual UWP/import/map/package checks are delegated
+to the branch CI, not claimed from the local syntax check.
+The first memory/accounting slice (`1e40c44`) passed both jobs of
+[branch CI 47617265530](https://github.com/youdedend/BloodborneXbox/actions/runs/47617265530):
+374 host cases, signed shader self-test, Windows/UWP build, guest-link/map checks
+and packaging/import gate. The fence-retirement revision (`d703bd1`) passed both jobs, including the
+380-case host suite and signed shader gate, in
+[run 47617664838](https://github.com/youdedend/BloodborneXbox/actions/runs/47617664838).
+The latest branch run must additionally cover the readiness guard and this
+verification record. The 51-case budget/descriptor/page-table subset also passed
+AddressSanitizer + UndefinedBehaviorSanitizer locally with leak detection enabled;
+this covers the portable model, not the D3D12 driver. A synthetic-map symbolication
+smoke check passed; real executable/map evidence comes from Windows CI.
+The existing audit emits notices for CRT and payload DLL desktop imports; this
+slice did not weaken that audit or claim those DLLs are hardware-validated.
+No physical Xbox is attached to this environment. No fresh crash log, memory
+trace or capture was supplied for this revision. Compilation cannot establish
+boot completion, Yharnam playability, GX/YEBIS parity, audio stability, or safe
+operation under the 5,120 MiB hardware ceiling on either console.
+
+At the end of that earlier slice the compact replacement was still open; the
+follow-up above supersedes that status. Whole-process memory telemetry and
+physical hardware acceptance remain open. Required hardware evidence:
+Series S and Series X cold boot and Central Yharnam/travel logs, AppMemoryUsage
+and limit, slab/budget counters, frame times, and any `ui_phase`/`gpu_mutex`
+watchdog or device-removal report (symbolicated against the matching build).
+
 ## Milestones
 
 | Phase | Work | State |
@@ -80,7 +222,8 @@ when the folder exists) and `modded_eboot_ok` (`[dump] modded_eboot`, off by
 default, offered *only* with the overlay on, and marked dangerous because it
 loads a v1.09 eboot whose SHA-256 is not the pinned one — `BBHOST_ANY_EBOOT`'s
 meaning, and the digest is logged either way). Four new tests cover the four
-states. 195 host tests green.
+states, and the whole suite is green (the count lives in "Verified here", where the
+precheck compares it with what the build printed).
 **The host layer and the guest's own code compile too, as two more libraries.**
 `bbhost_host` is thirty-one translation units of `src/host` (upstream's own
 `host/gpu_stub.cpp` covers the entire `host_gpu_*` surface with no Vulkan at
@@ -345,10 +488,23 @@ following are compile-verified rather than hoped for:
   `Microsoft.VCLibs.140.00` dependency the console requires), the six generated
   logos, a `.map` and a `.pdb`.
 
-The `.appx` is signed on the runner with an ephemeral self-signed certificate whose
-subject matches the manifest's publisher (`CN=bbxbox`), and `bbxbox.cer` plus the
-`Microsoft.VCLibs.x64.14.00.appx` framework package are produced next to it, so the
-artifact is the three files a console wants.
+The `.appx` is signed with the port's own committed key, `xbox/dev-signing.pfx`
+(password `devmode`, subject `CN=bbxbox`, code-signing EKU, PKCS#12 in the
+Windows-readable SHA1/3DES form). One key for every build is what makes an
+in-place upgrade work: a different thumbprint is a different publisher to the
+console, and the install then refuses the new package until the old one is
+uninstalled — which deletes `LocalState`, the baked shader cache and the saves.
+`XBOX_CERT_PFX_BASE64`/`XBOX_CERT_PFX_PASSWORD` override it if a fork wants its
+own identity; `New-SelfSignedCertificate` survives only as a last resort for a
+tree with the file deleted, and says so in the log. `bbxbox.cer`, exported from
+the certificate that signed the build, and the
+`Microsoft.VCLibs.x64.14.00.appx` framework package are produced next to it, so
+the artifact is the three files a console wants.
+
+The package version is the CI run number, `0.1.<run_number>.0`, written into the
+packed manifest by `package.ps1 -Version` (the checked-in manifest stays at
+`0.1.0.0` so a diff is never a version bump). Every run is therefore a higher
+version than the last and `Add-AppxPackage` upgrades in place.
 
 The import audit's own findings are recorded in the run's annotations: the
 notices are `LoadLibraryExW` (C++/WinRT's activation fallback, never called by
@@ -452,15 +608,39 @@ run has to show before "boots" may be written down.
 
 ## Verified here (build machine)
 
-* **317 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
+* **479 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
   stream, untile, precompile, barriers, dump layout, ini, launcher, chords/keyboard, overlay, spill,
   guest-memory ledger (W^X), caps, PSO cache, tessellation policy, display plan, the shader manifest,
+  the GPU-progress watch (`tests/gpu_watch_test.cpp`: stall, hang, idle-is-not-silence, the present
+  gate, the frame diagnostic's thresholds and its format), the phone log page's request parsing
+  and escaping (`tests/wifi_log_page_test.cpp`: GET-only, traversal refused before the query is
+  stripped, the routes that are served and the ones that are not, a tail that starts on a line
+  boundary, and markup that cannot be injected by a log line), the 10-foot theme
+  (`tests/theme_test.cpp`: every text/surface pair the UI draws is at least 4.5:1 over
+  composited alpha, the launcher's body scale is a 26.5 px em at 1080p, the safe area is
+  5% per edge at 720p/1080p/4K, and the hint bar stays inside it and truncates),
   and the guest core's own invariants (SHA-256 against the NIST vectors, the NID table, the TEB slot
   arithmetic, the `fs:[0]` → `gs:[disp]` rewrite over a synthetic segment including the stack-cookie
-  read it must not touch, and `HostPacedFile` committing by rename), and the console's guest-memory
+  read it must not touch, and `HostPacedFile` committing by rename), the crash-loop guard
+  (`tests/boot_guard_test.cpp`: the marker's parse/serialise round trip, garbage reading as no
+  record, the two-consecutive-crashes threshold, the 20-second healthy clear, stage names that
+  cannot forge a record line, and an unbound guard doing nothing), and the console's guest-memory
   map (`tests/guest_mem_test.cpp`: every window's pages walk to the slab and offset the shaders compute,
   the guard page catches the unmapped ones, the plan stays inside the slab table, and the root signature
   is 4 DWORDs with the registers the emitted shaders declare).
+* **A stopped GPU is diagnosed, not frozen.** `src/host/d3d12/bbx_gpu_watch.{h,cpp}` decides the
+  present from the fence timeline: ≤ 250 ms of silence is a normal frame, ≥ 250 ms is a stall that is
+  logged and still presented, ≥ 1500 ms is a hang that latches the device lost once and refuses new
+  work. `Present` is submitted with `DXGI_PRESENT_DO_NOT_WAIT`, so a full queue becomes a counted
+  `DXGI_ERROR_WAS_STILL_DRAWING` skip instead of a kernel-driver wait; every fence wait is bounded at
+  1.5 s and sliced at 50 ms; the frame that goes wrong writes a flushed, mirrored line naming the
+  frame, its fence, its draws and PSO keys, the batch and present milliseconds, and
+  `GetDeviceRemovedReason()`. See `docs/d3d12-backend.md` §5.
+* **The stall line no longer prints garbage.** `host_gpu_pipeline_time_us`, `host_gpu_pipeline_work`
+  and `host_gpu_texture_time_us` in `bbhost_bridge.cpp` had empty bodies over array out-parameters;
+  upstream reads the arrays unconditionally, so `loader.log.txt` carried
+  `texture ms: images 1609400428800000` — a stack address, not a duration. They zero the arrays now,
+  and `tools/local_precheck.sh` refuses an empty body over an array out-parameter (5h).
 * **The fSELF unwrapper is checked against the real dump, not only fixtures.** Eleven cases cover plain ELF,
   stored and zlib segments, blocked zlib segments, a corrupt stream, a truncated wrapper, a wrapper whose
   segments are already in place, no-inflate builds and a retail-signed SELF; each synthetic fixture zeroes the
@@ -530,9 +710,11 @@ refused (or wrong) only on the console, and each one has an owner in the tree.
 The order is not negotiable, because each step's failure mode is different and
 only the previous step's log tells you which one you are looking at.
 
-1. **Install.** Sideload `bbxbox.cer` into *Trusted People*, then
+1. **Install.** Sideload `bbxbox.cer` into *Trusted People* **once** (the key
+   never changes, so this is not a per-build step), then
    `Microsoft.VCLibs.x64.14.00.appx`, then `bbxbox.appx` (Device Portal →
-   Apps, or Dev Mode). Pass: the tile appears and the app activates — that is
+   Apps, or Dev Mode). Later builds install straight over the previous one and
+   keep `LocalState`. Pass: the tile appears and the app activates — that is
    `bbxbox.App` through `bbxbox.def`, the manifest, and the framework
    dependency, nothing of the port yet.
 2. **Launch with no dump.** Pass: the view and the HUD draw, the launcher says

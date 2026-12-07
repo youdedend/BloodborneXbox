@@ -3506,6 +3506,18 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
         q->started = true;
         std::thread(cp_thread, q, queue_id).detach();
     }
+    // Pre-enqueue hard backpressure: on Xbox UWP (default limit=2, configurable
+    // via [xbox] max_cp_backlog), block before appending a 3rd unretired submit
+    // so neither q->jobs memory nor cp-backlog can climb past the cap.
+    const std::uint64_t pre_limit = hle_gnm_max_cp_backlog();
+    if (q->submitted - q->retired >= pre_limit) {
+        const auto pre_room = [q, pre_limit] { return q->submitted - q->retired < pre_limit; };
+        const std::uint64_t wt0 = host_clock_monotonic_ns();
+        q->drained.wait(lk, pre_room);
+        const std::uint64_t wheld = host_clock_monotonic_ns() - wt0;
+        perf_meter_backlog_wait(wheld);
+        gxvk_lists::cp_held(wheld);
+    }
     // Walk a snapshot of the command buffers, not the guest's copy: the engine
     // puts its fences *inside* them (a slot every few dozen packets) and the
     // CP writes those as it goes; a fence recorded before a mid-walk submit
@@ -3600,13 +3612,9 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
     // present thread keeps the latest frame), so it drains the queue once a
     // burst is over: the extra latency is only during the burst. 16 did no
     // better.
-    static const std::uint64_t max_backlog = [] {
-        const char* e = std::getenv("BBHOST_CP_BACKLOG");
-        const long v = e ? std::strtol(e, nullptr, 10) : 10;
-        return static_cast<std::uint64_t>(v > 0 ? v : 1);
-    }();
+    const std::uint64_t max_backlog = hle_gnm_max_cp_backlog();
     MainThreadWait timed(0);  // back-pressure from the command processor, for frame stats and BBHOST_WAIT_LOG
-    const auto room = [q] { return q->submitted - q->retired <= max_backlog; };
+    const auto room = [q, max_backlog] { return q->submitted - q->retired <= max_backlog; };
     if (room()) return;
     // Any thread's wait here is the game held back by the command processor
     // (the bottleneck meter's back-pressure, host/perf_meter.h).
@@ -3679,6 +3687,33 @@ std::string hle_gnm_flush_reasons() {
 std::uint64_t hle_gnm_submitted_total() { return g_submitted_total.load(std::memory_order_acquire); }
 std::uint64_t hle_gnm_cp_job_seq() { return t_cp_job_seq; }
 std::uint64_t hle_gnm_retired_total() { return g_retired_total.load(std::memory_order_acquire); }
+
+std::atomic<std::uint64_t> g_max_cp_backlog_override{0};
+
+std::uint64_t default_max_cp_backlog() {
+    static const std::uint64_t v = [] {
+        const char* e = std::getenv("BBHOST_CP_BACKLOG");
+#if defined(BBX_UWP)
+        constexpr long kDefault = 2;
+#else
+        constexpr long kDefault = 10;
+#endif
+        const long parsed = (e && *e) ? std::strtol(e, nullptr, 10) : kDefault;
+        return static_cast<std::uint64_t>(parsed > 0 ? parsed : 1);
+    }();
+    return v;
+}
+
+void hle_gnm_set_max_cp_backlog(std::uint64_t limit) {
+    if (limit < 1) limit = 1;
+    if (limit > 64) limit = 64;
+    g_max_cp_backlog_override.store(limit, std::memory_order_release);
+}
+
+std::uint64_t hle_gnm_max_cp_backlog() {
+    const std::uint64_t ov = g_max_cp_backlog_override.load(std::memory_order_acquire);
+    return ov != 0 ? ov : default_max_cp_backlog();
+}
 
 std::uint64_t hle_gnm_cp_backlog() {
     std::uint64_t total = 0;

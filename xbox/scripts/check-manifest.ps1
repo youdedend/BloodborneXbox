@@ -92,6 +92,7 @@ if ($applications.Count -ne 1) {
 # Capabilities must live in their exact schema namespaces:
 #   foundation default namespace -> codeGeneration
 #   uap namespace                -> removableStorage
+#   foundation default namespace -> privateNetworkClientServer (the LAN log page)
 #   rescap namespace             -> expandedResources
 # Putting codeGeneration or removableStorage in rescap: causes Windows/Xbox to
 # ignore them, denying VirtualProtectFromApp RX and direct USB reads.
@@ -131,7 +132,23 @@ if ($foundation -contains "expandedResources" -or $uap -contains "expandedResour
     $problems.Add("capability 'expandedResources' is in the wrong namespace; it must be <rescap:Capability>")
 }
 if ($device -notcontains "gamepad") { $problems.Add("device capability 'gamepad' is required") }
-foreach ($forbidden in @("runFullTrust", "broadFileSystemAccess", "internetClient", "internetClientServer", "privateNetworkClientServer", "microphone", "webcam", "documentsLibrary", "picturesLibrary", "videosLibrary", "enterpriseAuthentication", "sharedUserCertificates")) {
+# The LAN log page (xbox/platform/wifi_log_server.cpp) listens on port 8080 so a
+# phone can read loader.log while the TV shows a black screen. Inbound listening
+# sockets need this capability - internetClient would be the wrong one, and
+# internetClientServer stays forbidden because nothing here accepts a connection
+# from outside the local network.
+# It is a FOUNDATION capability: makeappx rejects <uap:Capability
+# Name="privateNetworkClientServer"/> with "violates enumeration constraint of
+# 'documentsLibrary picturesLibrary ...'" because the uap enumeration does not
+# contain it. That failure is only visible at packaging time, which is why this
+# lint checks the namespace rather than the name alone.
+if ($foundation -notcontains "privateNetworkClientServer") {
+    $problems.Add("capability 'privateNetworkClientServer' is required as a plain foundation <Capability> for the LAN log page")
+}
+if ($uap -contains "privateNetworkClientServer" -or $restricted -contains "privateNetworkClientServer") {
+    $problems.Add("capability 'privateNetworkClientServer' is in the wrong namespace; it must be a foundation <Capability> (makeappx rejects uap: for it)")
+}
+foreach ($forbidden in @("runFullTrust", "broadFileSystemAccess", "internetClient", "internetClientServer", "microphone", "webcam", "documentsLibrary", "picturesLibrary", "videosLibrary", "enterpriseAuthentication", "sharedUserCertificates")) {
     if ($allCaps -contains $forbidden) {
         $problems.Add("capability '$forbidden' must not appear; the port does not need it")
     }
