@@ -17,11 +17,12 @@
     <rescap:Capability Name="expandedResources" />
         Restricted capability: the Xbox Dev Mode Game-mode memory grant, needed
         for the guest's 5,120 MiB budget (docs/memory-budget.md).
-    <uap:Capability Name="privateNetworkClientServer" />
-        UAP capability: an inbound socket on the local network, for the read-only
-        log page at http://<xbox-ip>:8080/logs (zero-PC diagnostics: the phone in
-        the player's hand reads loader.log while the TV shows a black screen). It
-        grants nothing beyond the LAN and the server writes nothing.
+    <Capability Name="privateNetworkClientServer" />
+        Foundation capability: an inbound socket on the local network, for the
+        read-only log page at http://<xbox-ip>:8080/logs (zero-PC diagnostics: the
+        phone in the player's hand reads loader.log while the TV shows a black
+        screen). It grants nothing beyond the LAN and the server writes nothing.
+        Foundation, not uap: - the uap: enumeration does not contain it.
     <DeviceCapability Name="gamepad" />
         Controller input via Windows.Gaming.Input.
 
@@ -168,14 +169,16 @@
     <!-- Foundation capability (default namespace): grants W^X RX transitions
          via VirtualProtectFromApp on Xbox Series X|S Dev Mode. -->
     <Capability Name="codeGeneration" />
+    <!-- Foundation capability: the read-only log page on the LAN
+         (http://<xbox-ip>:8080/logs, xbox/platform/wifi_log_server.cpp). A
+         console with a black screen has no log viewer; a phone has a browser.
+         Inbound listening sockets need this one, not internetClient - and it is
+         a *foundation* capability: makeappx rejects it under uap: with
+         "violates enumeration constraint". -->
+    <Capability Name="privateNetworkClientServer" />
     <!-- UAP capability: grants removable USB storage access for the file types
          declared in windows.fileTypeAssociation above. -->
     <uap:Capability Name="removableStorage" />
-    <!-- UAP capability: the read-only log page on the LAN
-         (http://<xbox-ip>:8080/logs, xbox/platform/wifi_log_server.cpp). A
-         console with a black screen has no log viewer; a phone has a browser.
-         Inbound listening sockets need this one, not internetClient. -->
-    <uap:Capability Name="privateNetworkClientServer" />
     <!-- Game mode's memory grant. A title without it is capped at the
          shared-memory limit and the guest's budget cannot be met
          (docs/memory-budget.md). -->

@@ -198,8 +198,10 @@ presented, because a diagnostics server that delayed frame 1 would be a new way 
 activation watchdog, and it is off with `[debug] wifi_log=0` in `bbxbox.ini`. The URL is written to
 `loader.log` and shown on the launcher's status line, so nobody has to guess the console's address.
 
-Requires `<uap:Capability Name="privateNetworkClientServer" />` — inbound listening sockets do not
-need `internetClient`, and this app deliberately does not declare it.
+Requires `<Capability Name="privateNetworkClientServer" />` as a **foundation** capability — inbound
+listening sockets do not need `internetClient`, and this app deliberately does not declare it. It is
+not `<uap:Capability>`: that namespace's enumeration does not contain it, and makeappx says so with
+"violates enumeration constraint" only at packaging time.
 
 ## 7. Lifecycle (PLM)
 
