@@ -73,7 +73,7 @@ void CompleteTextEntry(const std::string& utf8_text, bool accepted);
 // live HostSettingsStore (`engine/frame_rate.cpp`, `engine/graphics_patch.cpp`,
 // `engine/camera.cpp`, `host/shader_patch.cpp`, `engine/patch_manifest.cpp`).
 struct ConsoleSettings {
-    int fps_cap = 60;
+    int fps_cap = 30;
     int render_width = 1920;
     int render_height = 1080;
     bool vsync = true;

@@ -3,6 +3,8 @@
 // buffers, sized by the output plan and inverse-scaled onto the panel.
 #include "src/host/d3d12/swapchain.h"
 
+#include <mutex>
+
 #include "src/host/d3d12/device.h"
 #include "xbox/platform/log.h"
 
@@ -75,13 +77,21 @@ Status Swapchain::Create(Device& device, IUnknown* core_window, const platform::
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    desc.Flags = allow_tearing ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0u;
+    bool want_waitable = true;
+    const auto build_flags = [](bool tearing, bool waitable) -> UINT {
+        UINT f = 0u;
+        if (tearing) f |= static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        if (waitable) f |= static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        return f;
+    };
+    desc.Flags = build_flags(allow_tearing, want_waitable);
 
     ComPtr<IDXGISwapChain1> swapchain1;
     bbx::platform::LogMirroredMessage(
         bbx::platform::Level::kInfo,
-        "d3d12: CreateSwapChainForCoreWindow enter (core_window=%p, %ux%u, buffers=%u, tearing=%d)",
-        static_cast<const void*>(core_window), width_, height_, kBufferCount, allow_tearing ? 1 : 0);
+        "d3d12: CreateSwapChainForCoreWindow enter (core_window=%p, %ux%u, buffers=%u, tearing=%d, waitable=%d)",
+        static_cast<const void*>(core_window), width_, height_, kBufferCount,
+        allow_tearing ? 1 : 0, want_waitable ? 1 : 0);
     HRESULT hr = device.Factory()->CreateSwapChainForCoreWindow(
         device.GraphicsQueue(), core_window, &desc, nullptr, swapchain1.GetAddressOf());
     if (FAILED(hr) && allow_tearing) {
@@ -91,15 +101,29 @@ Status Swapchain::Create(Device& device, IUnknown* core_window, const platform::
             static_cast<unsigned long>(hr));
         allow_tearing = false;
         tearing_allowed_ = false;
-        desc.Flags = 0u;
+        desc.Flags = build_flags(false, want_waitable);
         swapchain1.Reset();
         hr = device.Factory()->CreateSwapChainForCoreWindow(
             device.GraphicsQueue(), core_window, &desc, nullptr, swapchain1.GetAddressOf());
     }
+    if (FAILED(hr) && want_waitable) {
+        bbx::platform::LogMirroredMessage(
+            bbx::platform::Level::kWarn,
+            "d3d12: CreateSwapChainForCoreWindow with WAITABLE_OBJECT failed (hr=0x%08lX); retrying without waitable",
+            static_cast<unsigned long>(hr));
+        want_waitable = false;
+        desc.Flags = build_flags(allow_tearing, false);
+        swapchain1.Reset();
+        hr = device.Factory()->CreateSwapChainForCoreWindow(
+            device.GraphicsQueue(), core_window, &desc, nullptr, swapchain1.GetAddressOf());
+    }
+    swapchain_flags_ = SUCCEEDED(hr) ? desc.Flags : 0u;
+    waitable_object_enabled_ = SUCCEEDED(hr) && want_waitable;
     bbx::platform::LogMirroredMessage(
         hr == S_OK ? bbx::platform::Level::kInfo : bbx::platform::Level::kError,
-        "d3d12: CreateSwapChainForCoreWindow exit (hr=0x%08lX, tearing=%d)",
-        static_cast<unsigned long>(hr), tearing_allowed_ ? 1 : 0);
+        "d3d12: CreateSwapChainForCoreWindow exit (hr=0x%08lX, tearing=%d, waitable=%d, flags=0x%X)",
+        static_cast<unsigned long>(hr), tearing_allowed_ ? 1 : 0,
+        waitable_object_enabled_ ? 1 : 0, static_cast<unsigned>(swapchain_flags_));
     if (FAILED(hr)) {
         Log("CreateSwapChainForCoreWindow(%ux%u, 3 buffers, flip-discard) failed: 0x%08lX", width_,
             height_, static_cast<unsigned long>(hr));
@@ -113,6 +137,29 @@ Status Swapchain::Create(Device& device, IUnknown* core_window, const platform::
             static_cast<unsigned long>(qi_hr));
         Log("the swapchain is not IDXGISwapChain3; no matrix transform and no frame index");
         return Status::kUnavailable;
+    }
+    if (waitable_object_enabled_) {
+        ComPtr<IDXGISwapChain2> swapchain2;
+        if (SUCCEEDED(swapchain_.As(&swapchain2))) {
+            const HRESULT lat_hr = swapchain2->SetMaximumFrameLatency(kMaxFrameLatency);
+            if (FAILED(lat_hr)) {
+                Log("swapchain: SetMaximumFrameLatency(%u) failed: 0x%08lX",
+                    kMaxFrameLatency, static_cast<unsigned long>(lat_hr));
+            }
+            frame_latency_handle_ = swapchain2->GetFrameLatencyWaitableObject();
+            if (frame_latency_handle_ != nullptr) {
+                latency_slot_acquired_ = false;
+                bbx::platform::LogMirroredMessage(
+                    bbx::platform::Level::kInfo,
+                    "d3d12: frame latency waitable object active (max_latency=%u)",
+                    kMaxFrameLatency);
+            } else {
+                waitable_object_enabled_ = false;
+                Log("swapchain: GetFrameLatencyWaitableObject returned null; relying on DO_NOT_WAIT");
+            }
+        } else {
+            waitable_object_enabled_ = false;
+        }
     }
     // No NameObject here: DXGI interfaces are not ID3D12Object and carry no debug
     // name; the debug layer labels the swapchain from its CoreWindow.
@@ -230,10 +277,12 @@ Status Swapchain::Resize(const platform::OutputPlan& plan) {
         return Status::kDeviceLost;
     }
     ReleaseRenderTargets();
-    const UINT flags = tearing_allowed_ ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0u;
-    const HRESULT hr = swapchain_->ResizeBuffers(kBufferCount, width, height, kFormat, flags);
+    // Preserve exact creation flags (including FRAME_LATENCY_WAITABLE_OBJECT and
+    // ALLOW_TEARING when enabled), or DXGI returns DXGI_ERROR_INVALID_CALL.
+    const HRESULT hr = swapchain_->ResizeBuffers(kBufferCount, width, height, kFormat, swapchain_flags_);
     if (FAILED(hr)) {
-        Log("ResizeBuffers(%ux%u) failed: 0x%08lX", width, height, static_cast<unsigned long>(hr));
+        Log("ResizeBuffers(%ux%u, flags=0x%X) failed: 0x%08lX", width, height,
+            static_cast<unsigned>(swapchain_flags_), static_cast<unsigned long>(hr));
         return FromHresult(hr);
     }
     width_ = width;
@@ -242,6 +291,28 @@ Status Swapchain::Resize(const platform::OutputPlan& plan) {
     if (targets != Status::kOk) { return targets; }
     Log("swapchain resized to %ux%u", width_, height_);
     return ApplyMatrixTransform(plan);
+}
+
+bool Swapchain::AcquireFrameSlot(std::uint32_t timeout_ms) {
+    if (frame_latency_handle_ == nullptr) { return true; }
+    if (latency_slot_acquired_) { return true; }
+    // Never wait indefinitely: cap to a short bounded slice so an exhausted flip
+    // queue returns cleanly without stalling the UI thread or freezing the OS.
+    if (timeout_ms > 250u) { timeout_ms = 250u; }
+    const DWORD wait_rc = ::WaitForSingleObjectEx(frame_latency_handle_, timeout_ms, FALSE);
+    if (wait_rc == WAIT_OBJECT_0) {
+        latency_slot_acquired_ = true;
+        return true;
+    }
+    ++waitable_timeouts_;
+    ++skipped_;
+    last_present_paced_ = true;
+    if (waitable_timeout_logged_ == 0) {
+        waitable_timeout_logged_ = 1;
+        Log("swapchain: frame latency waitable busy (timeout=%ums, rc=0x%lX); skipping frame instead of blocking Present",
+            timeout_ms, static_cast<unsigned long>(wait_rc));
+    }
+    return false;
 }
 
 Status Swapchain::Present(bool vsync) {
@@ -289,7 +360,15 @@ Status Swapchain::Present(bool vsync) {
             "d3d12: first Present enter (sync_interval=%u, flags=0x%X, do_not_wait=%d)",
             sync_interval, flags, non_blocking_ok_ ? 1 : 0);
     }
-    HRESULT hr = swapchain_->Present(sync_interval, flags);
+    HRESULT hr = S_OK;
+    {
+        // Serialize IDXGISwapChain3::Present() against Device::ExecuteAndSignal()
+        // and Device::Signal() on the shared non-free-threaded ID3D12CommandQueue.
+        // Never hold this lock across logging or Device::NoteDeviceLost().
+        std::unique_lock<std::mutex> qlk;
+        if (device_ != nullptr) { qlk = std::unique_lock<std::mutex>(device_->QueueMutex()); }
+        hr = swapchain_->Present(sync_interval, flags);
+    }
     if (is_first) {
         first_present_done_ = true;
         // WAS_STILL_DRAWING on the very first Present is normal pacing, not a
@@ -309,17 +388,15 @@ Status Swapchain::Present(bool vsync) {
         Log("Present refused DXGI_PRESENT_DO_NOT_WAIT (hr=0x%08lX); presenting synchronously from now on "
             "(the swapchain's answer, not the port's)",
             static_cast<unsigned long>(hr));
+        std::unique_lock<std::mutex> qlk;
+        if (device_ != nullptr) { qlk = std::unique_lock<std::mutex>(device_->QueueMutex()); }
         hr = swapchain_->Present(sync_interval, flags);
     }
     if (hr == kDxgiWasStillDrawing) {
         // Not a failure and not a fault: every back buffer is still the
-        // compositor's, which is what a loop faster than the refresh gets from a
-        // sync_interval=1 flip-model swapchain. The previous picture stays and the
-        // next frame replaces it. The queue's health is the fence's business
-        // (bbx_gpu_watch.h), so this path says *nothing* per skip: a 60 Hz panel
-        // with a 120 Hz loop produces this result thousands of times a minute, and
-        // calling that "gpu hung" filled a 3 MB log with 12,000 false alarms.
-        // One line when the phase changes, then silence.
+        // compositor's. Keep latency_slot_acquired_ true because DXGI rejected
+        // the flip and will not signal the waitable handle for it. The caller's
+        // HostPresentPacer backs off a full frame period (never spin-submits).
         ++skipped_;
         last_present_paced_ = true;
         if (paced_logged_ == 0) {
@@ -344,6 +421,8 @@ Status Swapchain::Present(bool vsync) {
         Log("Present(%u, %u) failed: 0x%08lX", sync_interval, flags, static_cast<unsigned long>(hr));
         return FromHresult(hr);
     }
+    // Present entered the DXGI flip queue, consuming the waitable latency slot.
+    latency_slot_acquired_ = false;
     ++presents_;
     return Status::kOk;
 }
@@ -352,12 +431,20 @@ void Swapchain::Destroy() {
     // The caller is expected to have presented or discarded the last frame; a
     // swapchain released with work in flight is a device-removed on the next boot.
     ReleaseRenderTargets();
+    if (frame_latency_handle_ != nullptr) {
+        ::CloseHandle(frame_latency_handle_);
+        frame_latency_handle_ = nullptr;
+    }
+    latency_slot_acquired_ = false;
+    waitable_object_enabled_ = false;
+    swapchain_flags_ = 0;
     swapchain_.Reset();
     device_ = nullptr;
     first_present_done_ = false;
     gate_logged_ = false;
     last_gate_why_ = "ok";
     last_present_paced_ = false;
+    waitable_timeout_logged_ = 0;
 }
 
 }  // namespace bbx::d3d12

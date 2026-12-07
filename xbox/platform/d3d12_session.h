@@ -49,7 +49,8 @@ public:
     // are the window's physical pixels; the swapchain is sized from them and the
     // television's mode by display.h's plan.
     bbx::d3d12::Status Create(IUnknown* core_window, std::uint32_t window_width,
-                              std::uint32_t window_height, bool debug_layer = false);
+                              std::uint32_t window_height, bool debug_layer = false,
+                              bool allow_tearing = false);
     void Destroy();
     [[nodiscard]] bool Ready() const;
 
@@ -74,6 +75,9 @@ public:
     // Waits for the guest thread to signal a new frame (or until timeout_ms
     // elapses), replacing Sleep(1) polling in the UI present loop.
     bool WaitForGuestFrame(std::uint32_t timeout_ms);
+    // True when a new guest scanout frame (direct GPU target or CPU upload) is
+    // waiting to be consumed by Present().
+    [[nodiscard]] bool HasPendingGuestFrame() const;
 
     // Loads bbx_shaders.cache and kicks off multi-threaded compute PSO
     // pre-warming immediately after the guest mounts its roots.
@@ -89,6 +93,7 @@ public:
     [[nodiscard]] ConsoleCaps Console() const;
     [[nodiscard]] bool DeviceLost() const;
     [[nodiscard]] bool LastFramePaced() const;
+    [[nodiscard]] bool LastFramePresented() const;
     // Actively poll the GPU fence progress watch (safe from the telemetry thread
     // even when ui-main or guest threads are stuck inside D3D12/DXGI).
     void PollHealth();

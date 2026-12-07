@@ -17,7 +17,9 @@ TEST(VsyncIsTheDefaultAndNeverTears) {
 
 TEST(TearingNeedsSupportAndVsyncOff) {
     PresentConfig config;
+    CHECK(!config.allow_tearing_setting);  // Xbox default: tearing off
     config.vsync = false;
+    config.allow_tearing_setting = true;
     config.tearing_supported = true;
     const PresentDecision d = DecidePresent(config);
     CHECK(d.mode == PresentMode::kTearing);
@@ -29,6 +31,7 @@ TEST(TearingNeedsSupportAndVsyncOff) {
 TEST(NoTearingFlagWithoutSupport) {
     PresentConfig config;
     config.vsync = false;
+    config.allow_tearing_setting = true;
     config.tearing_supported = false;
     const PresentDecision d = DecidePresent(config);
     CHECK(d.mode == PresentMode::kComposed);
@@ -98,3 +101,93 @@ TEST(PacerLearnsTheRealPeriod) {
     CHECK(pacer.period_ns() > 16'670'000ull);
     CHECK(pacer.period_ns() < 16'700'000ull);
 }
+
+TEST(HostPresentPacerCapsTo30And60Fps) {
+    // Simulate a fast 125 Hz (8 ms) loop with dirty frames every iteration (the
+    // exact failure mode from loader.log where 15,720 presents fired in 168 s).
+    HostPresentPacer p30;
+    CHECK_EQ(p30.fps_cap(), 30u);
+    CHECK_EQ(p30.frame_period_ns(), 33'333'333ull);
+    for (std::uint64_t t_ms = 0; t_ms < 1000; t_ms += 8) {
+        const auto d = p30.Evaluate(t_ms * 1'000'000ull, /*content_dirty=*/true);
+        if (d.should_present) {
+            p30.RecordPresent(t_ms * 1'000'000ull, /*paced=*/false);
+        } else {
+            CHECK(d.sleep_ms >= 1u && d.sleep_ms <= HostPresentPacer::kMaxSleepMs);
+            p30.RecordSkip();
+        }
+    }
+    CHECK(p30.presented() >= 28u && p30.presented() <= 31u);
+    CHECK(p30.skipped() > 90u);
+
+    HostPresentPacer p60(60);
+    for (std::uint64_t t_ms = 0; t_ms < 1000; t_ms += 4) {
+        const auto d = p60.Evaluate(t_ms * 1'000'000ull, /*content_dirty=*/true);
+        if (d.should_present) {
+            p60.RecordPresent(t_ms * 1'000'000ull, /*paced=*/false);
+        } else {
+            p60.RecordSkip();
+        }
+    }
+    CHECK(p60.presented() >= 58u && p60.presented() <= 61u);
+    CHECK(p60.skipped() > 180u);
+}
+
+TEST(HostPresentPacerSkipsIdleFramesWithWatchdogHeartbeat) {
+    // Simulate a 5-second static loading screen polled every 8 ms: must skip
+    // redundant presents while still emitting a ~4 Hz heartbeat (>= 15 presents
+    // in 5 s, well above StallWatchdog's delta_presents < 5 threshold).
+    HostPresentPacer pacer(30);
+    std::uint64_t heartbeats = 0;
+    for (std::uint64_t t_ms = 0; t_ms < 5000; t_ms += 8) {
+        const auto d = pacer.Evaluate(t_ms * 1'000'000ull, /*content_dirty=*/false);
+        if (d.should_present) {
+            if (d.is_heartbeat) ++heartbeats;
+            pacer.RecordPresent(t_ms * 1'000'000ull, /*paced=*/false);
+        } else {
+            pacer.RecordSkip();
+        }
+    }
+    CHECK(pacer.presented() >= 18u && pacer.presented() <= 22u);
+    CHECK(heartbeats >= 17u);
+    CHECK(pacer.skipped() > 590u);
+}
+
+TEST(HostPresentPacerBacksOffOnWasStillDrawing) {
+    HostPresentPacer pacer(30);
+    CHECK(pacer.Evaluate(0, true).should_present);
+    pacer.RecordPresent(0, /*paced=*/true);  // WAS_STILL_DRAWING or waitable timeout
+    CHECK_EQ(pacer.presented(), 0u);
+    CHECK_EQ(pacer.paced_backoffs(), 1u);
+    // Must refuse to spin-submit across the entire 33.3 ms cooldown.
+    CHECK(!pacer.Evaluate(8'000'000ull, true, /*prev_paced=*/true).should_present);
+    CHECK(!pacer.Evaluate(32'900'000ull, true, /*prev_paced=*/true).should_present);
+    CHECK(pacer.Evaluate(33'333'333ull, true, /*prev_paced=*/true).should_present);
+    pacer.RecordPresent(33'333'333ull, /*paced=*/false);
+    CHECK_EQ(pacer.presented(), 1u);
+}
+
+TEST(HostPresentPacerNoBurstAfterLongStall) {
+    HostPresentPacer pacer(30);
+    pacer.RecordPresent(0, false);
+    // Simulate the 2.68 s sceAjmInstanceCreate + menu load stall: one resume
+    // present fires immediately, then a full 33.3 ms gap is enforced (no burst).
+    const std::uint64_t resume_ns = 2'680'000'000ull;
+    CHECK(pacer.Evaluate(resume_ns, true).should_present);
+    pacer.RecordPresent(resume_ns, false);
+    CHECK(!pacer.Evaluate(resume_ns + 8'000'000ull, true).should_present);
+    CHECK(!pacer.Evaluate(resume_ns + 24'000'000ull, true).should_present);
+    CHECK(pacer.Evaluate(resume_ns + 33'333'333ull, true).should_present);
+}
+
+TEST(HostPresentPacerWakesImmediatelyForDirtyContentDuringIdle) {
+    HostPresentPacer pacer(30);
+    pacer.RecordPresent(0, false);
+    // At 80 ms: idle frame is skipped (heartbeat is 250 ms), but a newly arrived
+    // guest frame or button press presents immediately since > 33.3 ms elapsed.
+    CHECK(!pacer.Evaluate(80'000'000ull, /*content_dirty=*/false).should_present);
+    const auto dirty = pacer.Evaluate(80'000'000ull, /*content_dirty=*/true);
+    CHECK(dirty.should_present);
+    CHECK(!dirty.is_heartbeat);
+}
+

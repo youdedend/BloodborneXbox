@@ -22,6 +22,16 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(BBX_UWP)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #if defined(BBHOST_HAVE_FFMPEG)
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -211,6 +221,10 @@ void hold_ready(Player& p) {
 }
 
 void event_thread_main(Player* p) {
+#if defined(BBX_UWP)
+    // BBX_UWP (Playbook Rule #13): keep movie event callback worker BELOW_NORMAL.
+    (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     // A host thread that calls into the guest needs a guest TLS block; run
     // host code with host FS and let hle_call_guest6 switch for the call.
     void* tcb = hle_thread_enter_guest();
@@ -282,6 +296,10 @@ constexpr std::size_t kMaxQueuedVideo = 16;
 constexpr std::size_t kMaxQueuedAudio = 256;
 
 void decode_thread(Player* p, std::string path) {
+#if defined(BBX_UWP)
+    // BBX_UWP (Playbook Rule #13): keep software movie decode worker BELOW_NORMAL.
+    (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     AVFormatContext* fmt = nullptr;
     if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0 || avformat_find_stream_info(fmt, nullptr) < 0) {
         host_log("avplayer: cannot open %s", path.c_str());

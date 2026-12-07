@@ -971,7 +971,7 @@ Status Replay::DispatchUntile(const UntilePlan& plan, ID3D12Resource* tiled_sour
     return Status::kOk;
 }
 
-Status Replay::EndFrame(bool vsync) {
+Status Replay::EndFrame(bool vsync, std::atomic<const char*>* phase) {
     if (!in_frame_) { return Status::kInvalidArgument; }
     in_frame_ = false;
     last_frame_presented_ = false;
@@ -1012,6 +1012,7 @@ Status Replay::EndFrame(bool vsync) {
         meta.tag = (static_cast<std::uint64_t>(frame_width_) << 32) |
                    static_cast<std::uint64_t>(frame_height_);
     }
+    if (phase != nullptr) { phase->store("EndFrame_Submit", std::memory_order_relaxed); }
     const auto t_sub0 = std::chrono::steady_clock::now();
     const Status submitted = CloseAndSubmit(meta);
     const auto t_sub1 = std::chrono::steady_clock::now();
@@ -1019,6 +1020,7 @@ Status Replay::EndFrame(bool vsync) {
         std::chrono::duration_cast<std::chrono::milliseconds>(t_sub1 - t_sub0).count());
     if (submitted != Status::kOk) { return submitted; }
     if (device_->Halted()) { return Status::kDeviceLost; }
+    if (phase != nullptr) { phase->store("EndFrame_DxgiPresent", std::memory_order_relaxed); }
     const std::uint64_t presents_before = swapchain_->Presents();
     const auto t_p0 = std::chrono::steady_clock::now();
     const Status present = swapchain_->Present(vsync);

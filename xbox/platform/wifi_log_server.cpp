@@ -111,7 +111,11 @@ bool WifiLogServer::Start(const std::string& local_state, std::uint16_t port, st
     port_ = port;
     stopping_.store(false, std::memory_order_relaxed);
     running_.store(true, std::memory_order_relaxed);
-    worker_ = std::thread([this]() { ServeLoop(); });
+    worker_ = std::thread([this]() {
+        // Playbook Rule #13: HTTP log server stays below normal priority.
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        ServeLoop();
+    });
     return true;
 #else
     (void)local_state;

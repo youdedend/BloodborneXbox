@@ -328,11 +328,22 @@ bool host_gpu_mem_write(std::uint64_t va, const void* data, std::size_t bytes) {
 bool host_gpu_mem_write_serial(std::uint64_t va, const void* data, std::size_t bytes, std::uint64_t* serial) {
     if (!host_gpu_mem_write(va, data, bytes)) return false;
     if (serial) {
-        const GuestGpuBinding* gpu = GuestGpu();
-        if (gpu && gpu->fence_signal) {
-            *serial = gpu->fence_signal(gpu->user);
+        GuestGpuBinding snap{};
+        {
+            std::lock_guard<std::mutex> lock(mutex());
+            if (g_bound) snap = *g_bound;
+        }
+        if (snap.fence_signal) {
+            const std::uint64_t submitted = snap.fence_signal(snap.user);
+            // Match upstream host/gpu.h contract: the write is in memory once
+            // host_gpu_completed_submits() is strictly past `*serial` (gnm_exec
+            // computes `t_cp_writes_need = serial + 1`). Because fence_signal
+            // already submitted the write at 1-based fence `submitted`, waiting
+            // for `completed >= submitted` corresponds to `serial = submitted - 1`.
+            *serial = submitted > 0 ? (submitted - 1) : 0;
         } else {
-            *serial = host_gpu_submissions_completed();
+            const std::uint64_t completed = host_gpu_submissions_completed();
+            *serial = completed > 0 ? (completed - 1) : 0;
         }
     }
     return true;

@@ -172,6 +172,12 @@ BOOL GetLastErrorAsBool();
 DWORD GetLastError();
 void Sleep(DWORD milliseconds);
 DWORD GetCurrentThreadId();
+HANDLE GetCurrentThread();
+BOOL SetThreadPriority(HANDLE thread, int priority);
+constexpr int THREAD_PRIORITY_BELOW_NORMAL = -1;
+constexpr int THREAD_PRIORITY_NORMAL = 0;
+constexpr int THREAD_PRIORITY_ABOVE_NORMAL = 1;
+constexpr int THREAD_PRIORITY_HIGHEST = 2;
 
 using FARPROC = INT_PTR(WINAPI*)();
 HMODULE LoadPackagedLibrary(LPCWSTR lib_file_name, DWORD reserved);

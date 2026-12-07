@@ -107,7 +107,7 @@ namespace {
 std::atomic<std::uint64_t> g_flips{0};
 std::atomic<std::uint64_t> g_game_frames{0};
 std::atomic<bool> g_input_suppressed{false};
-std::atomic<int> g_target_fps{60};
+std::atomic<int> g_target_fps{30};
 std::atomic<bool> g_vsync_enabled{true};
 std::atomic<int> g_display_w{1920};
 std::atomic<int> g_display_h{1080};
@@ -835,7 +835,7 @@ bool host_frame_rate_control(int* cap_index, bool* custom, int* custom_fps, floa
 bool host_frame_rate_fit(int* cap_index, bool* custom, int* custom_fps) { return {}; }
 int host_frame_rate_warning_count(int cap_index, bool custom, int custom_fps) { return {}; }
 void host_opt_choose_effect_timing(int index) {  }
-int host_opt_default_frame_cap() { return 60; }
+int host_opt_default_frame_cap() { return 30; }
 bool host_opt_default_get(const char* key) { (void)key; return {}; }
 int host_opt_default_index(const char* key) { (void)key; return {}; }
 int host_opt_default_resolution_index() { return {}; }

@@ -164,6 +164,10 @@ public:
     // 0.2 ms on Series S, so the port keeps one queue and one fence for the
     // frame's ordering (and the labels').
     [[nodiscard]] ID3D12CommandQueue* GraphicsQueue() const { return graphics_.Get(); }
+    // Serializes IDXGISwapChain3::Present() with ExecuteCommandLists()/Signal()
+    // because ID3D12CommandQueue is not free-threaded in Direct3D 12. Never held
+    // across WaitFor() or telemetry's lock-free SampleHealth() polling.
+    std::mutex& QueueMutex() { return signal_mutex_; }
 
     // Fences: the graphics fence's value after the frame's last submission.
     [[nodiscard]] ID3D12Fence* GraphicsFence() const { return fence_.Get(); }

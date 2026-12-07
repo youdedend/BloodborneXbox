@@ -30,6 +30,9 @@ class Device;
 class Swapchain {
 public:
     static constexpr std::uint32_t kBufferCount = 3;
+    // Bound flip-queue latency via DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+    // so Present() never blocks on an exhausted compositor queue.
+    static constexpr std::uint32_t kMaxFrameLatency = 2;
     // The format the CoreWindow composite expects. R10G10B10A2 for HDR is a
     // later step; the backbuffer stays SDR-ranged for now and the present pass
     // applies the transfer.
@@ -59,6 +62,16 @@ public:
     // a wedged queue is a frozen console - see bbx_gpu_watch.h - so the only
     // blocking path left is the one-time fallback for a swapchain that refuses
     // the flag (logged, then never asked again).
+    // Bounded wait for a free swapchain flip-queue slot via the DXGI waitable
+    // object (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT). Call outside
+    // GPU mutexes before BeginFrame(). Returns true when a slot is available
+    // (or when the swapchain fell back without a waitable object); returns false
+    // on timeout so the caller skips recording/Present() without blocking.
+    bool AcquireFrameSlot(std::uint32_t timeout_ms);
+    [[nodiscard]] bool WaitableObjectEnabled() const { return waitable_object_enabled_; }
+    [[nodiscard]] std::uint64_t WaitableTimeouts() const { return waitable_timeouts_; }
+    [[nodiscard]] bool TearingAllowed() const { return tearing_allowed_; }
+
     Status Present(bool vsync);
     // Successful presents (S_OK) and flips skipped because the compositor still
     // had every buffer (DXGI_ERROR_WAS_STILL_DRAWING), for the frame diagnostic.
@@ -99,7 +112,16 @@ private:
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
     std::uint32_t buffer_count_ = kBufferCount;
+    UINT swapchain_flags_ = 0;
     bool tearing_allowed_ = false;
+    bool waitable_object_enabled_ = false;
+    HANDLE frame_latency_handle_ = nullptr;
+    // Tracks whether a waitable semaphore token was already consumed for an
+    // unpresented frame (e.g. aborted before Present or WAS_STILL_DRAWING), so
+    // the next AcquireFrameSlot() reuses it instead of leaking a token.
+    bool latency_slot_acquired_ = false;
+    std::uint64_t waitable_timeouts_ = 0;
+    int waitable_timeout_logged_ = 0;
     bool first_present_done_ = false;
     // Cleared when DXGI refuses DXGI_PRESENT_DO_NOT_WAIT, so the refusal is one
     // log line and not one per frame.

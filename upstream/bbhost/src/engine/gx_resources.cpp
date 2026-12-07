@@ -56,6 +56,14 @@
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #include <link.h>
+#elif defined(BBX_UWP)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 #include <algorithm>
@@ -659,6 +667,10 @@ std::deque<AheadJob>* const g_ahead_jobs = new std::deque<AheadJob>;  // under g
 
 void ahead_thread() {
     host_thread_set_name("bb-tex-ahead");
+#if defined(BBX_UWP)
+    // BBX_UWP (Playbook Rule #13): texture pre-decode helper stays BELOW_NORMAL.
+    (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     for (;;) {
         AheadJob job;
         {

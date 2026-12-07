@@ -25,6 +25,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -122,7 +123,7 @@ public:
                           std::uint64_t destination_bytes, std::uint32_t bytes_per_tile,
                           bool source_is_upload = false);
 
-    Status EndFrame(bool vsync);
+    Status EndFrame(bool vsync, std::atomic<const char*>* phase = nullptr);
 
     // Boot: dispatch, fence, readback, compare. `elements` is the buffer length.
     Status RunStreamSelftest(std::uint32_t elements = 64);

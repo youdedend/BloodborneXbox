@@ -256,6 +256,10 @@ int pthread_create_name_np(pthread_t* thread, const pthread_attr_t* attr, void* 
         rec->detached.store(true, std::memory_order_relaxed);
         release(rec);  // the creator is not going to join it
     }
+    // Playbook Rule #13: start all shimmed guest/worker pthreads at BELOW_NORMAL
+    // before resuming so sudden thread bursts cannot starve the Xbox OS shell,
+    // compositor, UI present thread (ABOVE_NORMAL), or audio (ABOVE_NORMAL).
+    (void)SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
     ResumeThread(h);
     return 0;
 }

@@ -1100,6 +1100,10 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     std::mutex analyse_progress_mu;
 
     auto analyse_worker = [&]() {
+#if defined(_WIN32)
+        // Playbook Rule #13: keep background shader analysis below normal priority.
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
         for (;;) {
             if (progress.CancelRequested()) break;
             const std::size_t i = next_analyse.fetch_add(1, std::memory_order_relaxed);
@@ -1438,6 +1442,10 @@ BakeResult BakeConsoleShaders(const BakeRequest& req, BakeProgressState& progres
     pool.reserve(launched);
     for (std::uint32_t w = 0; w < launched; ++w) {
         pool.emplace_back([&, w] {
+#if defined(_WIN32)
+            // Playbook Rule #13: keep background DXC bake workers below normal priority.
+            (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
             try { worker_fn(w); }
             catch (...) {

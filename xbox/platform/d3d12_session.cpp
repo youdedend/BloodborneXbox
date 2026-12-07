@@ -103,6 +103,8 @@ struct D3d12Session::Impl {
     mutable std::mutex gpu_mutex;
     std::atomic<const char*> present_phase{"idle"};
     std::atomic<const char*> gpu_mutex_owner{"none"};
+    bool last_waitable_paced = false;
+    bool last_frame_presented = false;
 
     // The guest's memory (Slice 5B-1): the page table and the lazily resident
     // slabs, and the binding host/gpu.h's implementation sees. The hooks are
@@ -142,6 +144,14 @@ struct D3d12Session::Impl {
         return desc;
     }
 
+    struct ScopedOwner {
+        std::atomic<const char*>& slot;
+        ScopedOwner(std::atomic<const char*>& s, const char* name) : slot(s) {
+            slot.store(name, std::memory_order_relaxed);
+        }
+        ~ScopedOwner() { slot.store("none", std::memory_order_relaxed); }
+    };
+
     // The binding's hooks. Each one is the device's own answer, or a plain false
     // when the thing it names does not exist: a null hook is never installed.
     static std::uint64_t FenceSubmitted(void* user) { return static_cast<Impl*>(user)->device.SubmittedValue(); }
@@ -149,13 +159,15 @@ struct D3d12Session::Impl {
     static std::uint64_t FenceSignal(void* user) {
         Impl& impl = *static_cast<Impl*>(user);
         std::lock_guard<std::mutex> lk(impl.gpu_mutex);
-        const std::uint64_t before = impl.device.SubmittedValue();
+        ScopedOwner own(impl.gpu_mutex_owner, "FenceSignal");
         impl.FlushAllLocked();
-        const std::uint64_t after = impl.device.SubmittedValue();
-        // FlushAllLocked() already calls ExecuteAndSignal(), advancing the queue
-        // fence past `before`. Avoid emitting a redundant empty Signal(N+1) right
-        // behind Signal(N) on every host_gpu_mem_write_serial / _ordered call.
-        return after > before ? after : impl.device.Signal();
+        // FlushAllLocked() calls ExecuteAndSignal() whenever any memory, compute,
+        // or graphics batch had pending ops. When no command list was open, return
+        // the latest already-submitted fence directly instead of hammering
+        // ID3D12CommandQueue::Signal() with empty `type=signal ops=0` calls on
+        // every idle CP job (host_gpu_mem_write_serial returns submitted - 1 to
+        // match upstream host/gpu.h's strictly-greater serial contract).
+        return impl.device.SubmittedValue();
     }
     static bool FenceWait(void* user, std::uint64_t value, std::uint64_t timeout_ms) {
         // Flush any open batched command lists before waiting, then release
@@ -163,6 +175,7 @@ struct D3d12Session::Impl {
         Impl& impl = *static_cast<Impl*>(user);
         {
             std::lock_guard<std::mutex> lk(impl.gpu_mutex);
+            ScopedOwner own(impl.gpu_mutex_owner, "FenceWait_Flush");
             impl.FlushAllLocked();
         }
         while (true) {
@@ -172,13 +185,6 @@ struct D3d12Session::Impl {
             timeout_ms -= slice;
         }
     }
-    struct ScopedOwner {
-        std::atomic<const char*>& slot;
-        ScopedOwner(std::atomic<const char*>& s, const char* name) : slot(s) {
-            slot.store(name, std::memory_order_relaxed);
-        }
-        ~ScopedOwner() { slot.store("none", std::memory_order_relaxed); }
-    };
 
     static bool MemWrite(void* user, std::uint64_t va, const void* data, std::size_t bytes) {
         Impl& impl = *static_cast<Impl*>(user);
@@ -468,7 +474,8 @@ void TakeGuestFrame(const bbx::platform::GuestFrame& frame) {
 }  // namespace
 
 bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t window_width,
-                                        std::uint32_t window_height, bool debug_layer) {
+                                        std::uint32_t window_height, bool debug_layer,
+                                        bool allow_tearing) {
     if (impl_ == nullptr) { return d3d12::Status::kUnavailable; }
     Impl& impl = *impl_;
     impl.ready = false;
@@ -504,8 +511,12 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
                impl.console_caps.name, impl.console_caps.max_swap_width,
                impl.console_caps.max_swap_height, DescribeOutput(impl.plan, tv).c_str());
 
+    const bool enable_tearing = allow_tearing && impl.device.TearingSupported();
+    LogMessage(Level::kInfo, "d3d12: swapchain tearing=%d (requested=%d, hw_supported=%d)",
+               enable_tearing ? 1 : 0, allow_tearing ? 1 : 0,
+               impl.device.TearingSupported() ? 1 : 0);
     impl.report.status =
-        impl.swapchain.Create(impl.device, core_window, impl.plan, impl.device.TearingSupported());
+        impl.swapchain.Create(impl.device, core_window, impl.plan, enable_tearing);
     if (impl.report.status != d3d12::Status::kOk) {
         LogMessage(Level::kError, "d3d12: swapchain creation failed (%s)",
                    d3d12::StatusName(impl.report.status));
@@ -731,6 +742,16 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
                            impl.device.DescribeHealth().c_str());
         return d3d12::Status::kDeviceLost;
     }
+    impl.last_waitable_paced = false;
+    impl.last_frame_presented = false;
+    // Gate recording & Present on the DXGI frame-latency waitable object outside
+    // all GPU mutexes so Present() never hits an exhausted compositor flip queue.
+    impl.present_phase.store("WaitFrameLatency", std::memory_order_relaxed);
+    if (!impl.swapchain.AcquireFrameSlot(16u)) {
+        impl.last_waitable_paced = true;
+        impl.present_phase.store("idle", std::memory_order_relaxed);
+        return d3d12::Status::kOk;
+    }
     impl.present_phase.store("BeginFrame", std::memory_order_relaxed);
     LogCrumb("replay: begin frame");
     d3d12::Status status = impl.replay.BeginFrame();
@@ -890,12 +911,13 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         impl.present_phase.store("idle", std::memory_order_relaxed);
         return status;
     }
-    impl.present_phase.store("EndFrame_Present", std::memory_order_relaxed);
+    impl.present_phase.store("EndFrame_Submit", std::memory_order_relaxed);
     // The span that used to freeze the console: close + submit + Present. It is
     // measured and reported, because "present 412 ms" next to the flip number is
     // the difference between a diagnosis and a five-second watchdog window.
     const auto end_frame_started = std::chrono::steady_clock::now();
-    const d3d12::Status presented = impl.replay.EndFrame(vsync);
+    const d3d12::Status presented = impl.replay.EndFrame(vsync, &impl.present_phase);
+    impl.last_frame_presented = (presented == d3d12::Status::kOk) && impl.replay.LastFramePresented();
     const std::uint64_t end_frame_ms = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - end_frame_started)
@@ -1050,8 +1072,18 @@ bool D3d12Session::DeviceLost() const {
     return impl_ != nullptr && (impl_->device.Halted() || impl_->device.DeviceLost());
 }
 
+bool D3d12Session::HasPendingGuestFrame() const {
+    if (impl_ == nullptr) { return false; }
+    std::lock_guard<std::mutex> lk(impl_->frame_mutex);
+    return impl_->frame_pending || impl_->frame_direct_pending;
+}
+
 bool D3d12Session::LastFramePaced() const {
-    return impl_ != nullptr && impl_->replay.LastFramePaced();
+    return impl_ != nullptr && (impl_->last_waitable_paced || impl_->replay.LastFramePaced());
+}
+
+bool D3d12Session::LastFramePresented() const {
+    return impl_ != nullptr && impl_->last_frame_presented;
 }
 
 void D3d12Session::PollHealth() {

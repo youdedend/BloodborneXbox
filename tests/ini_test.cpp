@@ -52,7 +52,10 @@ TEST(IniIgnoresCommentsAndCase) {
 
 TEST(DefaultIniIncludesGameplayGraphicsAndControlKeys) {
     const IniMap ini = ParseIni(DefaultIni());
-    CHECK(IniGet(ini, "video.fps_cap") == "60");
+    CHECK(IniFlag(ini, "video.vsync", false));
+    CHECK(!IniFlag(ini, "video.allow_tearing", true));
+    CHECK(IniGet(ini, "video.fps_cap") == "30");
+    CHECK(IniFlag(ini, "video.pacing_v2", false));
     CHECK(IniFlag(ini, "video.sharp_upscale", false));
     CHECK(!IniFlag(ini, "video.perf_hud", true));
     CHECK(IniFlag(ini, "gameplay.skip_logos", false));

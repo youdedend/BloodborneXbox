@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "src/host/d3d12/bbx_cache.h"
+#include "src/host/d3d12/bbx_present.h"
 #include "xbox/platform/boot_guard.h"
 #include "xbox/platform/boot_steps.h"
 #include "xbox/platform/d3d12_session.h"
@@ -850,6 +851,9 @@ void SaveLayoutSettings() {
     (void)bbx::platform::IniSet(g_session.ini_text, "video", "render_res_mode",
                                 std::to_string(std::clamp(g_session.model.render_res_mode, 0, 3)));
     (void)bbx::platform::IniSet(g_session.ini_text, "video", "vsync", g_session.model.vsync ? "1" : "0");
+    (void)bbx::platform::IniSet(g_session.ini_text, "video", "allow_tearing",
+                                g_session.model.allow_tearing ? "1" : "0");
+    (void)bbx::platform::IniSet(g_session.ini_text, "video", "pacing_v2", "1");
     (void)bbx::platform::IniSet(g_session.ini_text, "video", "sharp_upscale",
                                 g_session.model.sharp_upscale ? "1" : "0");
     (void)bbx::platform::IniSet(g_session.ini_text, "video", "perf_hud",
@@ -1028,6 +1032,9 @@ void StartShaderBake(bool start_after, bool force_rebuild) {
     RefreshLauncher();
 
     g_session.bake_thread = std::thread([bake_req]() {
+        // Playbook Rule #13: keep background workers below normal priority so
+        // Xbox OS, compositor, present (ABOVE_NORMAL), and audio keep headroom.
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
         (void)pthread_setname_np(pthread_self(), "shader-baker");
         Steps().RegisterThread(tid, "shader-baker");
@@ -1115,6 +1122,7 @@ void StartUsbTask(UsbTaskKind kind) {
 
     g_session.usb_sync_thread = std::thread(
         [kind, local_state, data_dir, usb_root, import_roots = std::move(import_roots)]() {
+            ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
             (void)pthread_setname_np(pthread_self(), "usb-sync");
             Steps().RegisterThread(tid, "usb-sync");
@@ -1163,6 +1171,7 @@ void LaunchGuestAsync(bbx::bridge::GuestRequest req, bool clear_banner_on_ok) {
     g_session.launch_ok = false;
     g_session.launch_clear_banner = clear_banner_on_ok;
     g_session.launch_thread = std::thread([req = std::move(req)]() {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         const std::uint32_t tid = ::GetCurrentThreadId();
         Steps().RegisterThread(tid, "guest-launch");
         bbx::platform::BootGuardStage(bbx::platform::boot_stage::kGuest);
@@ -2292,19 +2301,21 @@ void DrawFrame() {
         const bbx::d3d12::Status status =
             g_session.gpu->Present(hud, vsync, g_session.model.sharp_upscale);
         if (status == bbx::d3d12::Status::kOk) {
-            g_present_count.fetch_add(1, std::memory_order_relaxed);
-            (void)Steps().FirstFramePresented();
-            // The guard's only evidence of health is frames reaching the display:
-            // a launch that gets here and stays here for kBootGuardHealthySeconds
-            // clears its marker, so the next launch is not treated as a crash.
-            const double seconds = static_cast<double>(bbx::platform::LogElapsedMs()) / 1000.0;
-            if (bbx::platform::BootGuardHealthyTick(seconds)) {
-                bbx::platform::LogMirroredMessage(
-                    bbx::platform::Level::kInfo,
-                    "boot guard: cleared after %.1f s of presented frames (%llu presents)",
-                    seconds, static_cast<unsigned long long>(g_present_count.load()));
-            } else if (g_present_count.load(std::memory_order_relaxed) == 1) {
-                bbx::platform::BootGuardStage(bbx::platform::boot_stage::kPresent);
+            if (g_session.gpu->LastFramePresented()) {
+                g_present_count.fetch_add(1, std::memory_order_relaxed);
+                (void)Steps().FirstFramePresented();
+                // The guard's only evidence of health is frames reaching the display:
+                // a launch that gets here and stays here for kBootGuardHealthySeconds
+                // clears its marker, so the next launch is not treated as a crash.
+                const double seconds = static_cast<double>(bbx::platform::LogElapsedMs()) / 1000.0;
+                if (bbx::platform::BootGuardHealthyTick(seconds)) {
+                    bbx::platform::LogMirroredMessage(
+                        bbx::platform::Level::kInfo,
+                        "boot guard: cleared after %.1f s of presented frames (%llu presents)",
+                        seconds, static_cast<unsigned long long>(g_present_count.load()));
+                } else if (g_present_count.load(std::memory_order_relaxed) == 1) {
+                    bbx::platform::BootGuardStage(bbx::platform::boot_stage::kPresent);
+                }
             }
             return;
         }
@@ -2337,6 +2348,27 @@ void DrawFrame() {
 // UWP, so a fallback to it is not a fallback - it is a guaranteed failure that
 // hides the real reason. When D3D12 cannot come up the reason is logged in plain
 // English, the window stays alive, and the 1 Hz gate line keeps saying so.
+std::uint64_t SteadyNowNs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+bool ReadAllowTearingForSwapchain() {
+    std::string text;
+    if (!bbx::platform::ReadText(bbx::platform::Local("bbxbox.ini"), text) || text.empty()) {
+        return false;  // Xbox default: vsync=1, allow_tearing=0
+    }
+    const bbx::platform::IniMap ini = bbx::platform::ParseIni(text);
+    // Legacy pre-pacing_v2 bbxbox.ini defaulted allow_tearing=1; keep tearing off
+    // until LoadSettings completes the one-time migration and a user explicitly opts in.
+    if (!bbx::platform::IniFlag(ini, "video.pacing_v2", false)) {
+        return false;
+    }
+    return bbx::platform::IniFlag(ini, "video.allow_tearing", false);
+}
+
 bool AcquireDisplay(const winrt::Windows::UI::Core::CoreWindow& stored_window) {
     IUnknown* window_abi = nullptr;
     std::uint32_t window_width = 1920;
@@ -2366,9 +2398,10 @@ bool AcquireDisplay(const winrt::Windows::UI::Core::CoreWindow& stored_window) {
 
     SetUiBlocker("D3d12Session::Create");
     bbx::platform::BootGuardStage(bbx::platform::boot_stage::kDevice);
+    const bool allow_tearing = ReadAllowTearingForSwapchain();
     g_session.gpu = std::make_unique<bbx::platform::D3d12Session>();
     const bbx::d3d12::Status status =
-        g_session.gpu->Create(window_abi, window_width, window_height, false);
+        g_session.gpu->Create(window_abi, window_width, window_height, false, allow_tearing);
     if (status == bbx::d3d12::Status::kOk) {
         g_session.gpu->SetHangCallback(&OnGpuHangCallback, nullptr);
         bbx::bridge::SetDisplayMetrics(static_cast<int>(g_session.gpu->OutputWidth()),
@@ -2520,17 +2553,55 @@ void LoadSettings() {
     }
     g_session.ini_text = text;
     g_session.ini = bbx::platform::ParseIni(text);
+    // One-time migration for pre-existing bbxbox.ini files from builds that
+    // defaulted to allow_tearing=1 or left vsync=0 unthrottled (flooding the
+    // Xbox compositor at 100+ FPS). Users can still toggle VSync afterwards;
+    // video.pacing_v2=1 marks migration complete so future choices persist.
+    if (!first_run && !bbx::platform::IniFlag(g_session.ini, "video.pacing_v2", false)) {
+        const bool had_vsync = bbx::platform::IniFlag(g_session.ini, "video.vsync", true);
+        const bool had_tearing = bbx::platform::IniFlag(g_session.ini, "video.allow_tearing", false);
+        bool changed = false;
+        if (!had_vsync && bbx::platform::IniSet(text, "video", "vsync", "1")) {
+            changed = true;
+        }
+        if (had_tearing && bbx::platform::IniSet(text, "video", "allow_tearing", "0")) {
+            changed = true;
+        }
+        if (bbx::platform::IniSet(text, "video", "pacing_v2", "1")) {
+            changed = true;
+        }
+        if (changed) {
+            g_session.ini_text = text;
+            g_session.ini = bbx::platform::ParseIni(text);
+            (void)bbx::platform::WriteText(path, text);
+            if (!had_vsync || had_tearing) {
+                bbx::platform::LogMirroredMessage(
+                    bbx::platform::Level::kInfo,
+                    "video: migrated legacy bbxbox.ini (vsync=%d allow_tearing=%d -> vsync=1 "
+                    "allow_tearing=0) to prevent unthrottled compositor flood",
+                    had_vsync ? 1 : 0, had_tearing ? 1 : 0);
+            }
+        }
+    }
     // Modded/localized eboots are allowed by default (v1.09 anchor verification
     // still runs automatically and enables full patches whenever anchors match).
     g_session.model.mods_enabled = bbx::platform::IniFlag(g_session.ini, "dump.mods", true);
     g_session.model.modded_eboot_ok = bbx::platform::IniFlag(g_session.ini, "dump.modded_eboot", true);
 
-    // Video & overlay settings persisted across launches.
-    const std::string fps_str = bbx::platform::IniGet(g_session.ini, "video.fps_cap", "60");
-    g_session.model.fps_cap = (fps_str == "30") ? 30 : 60;
+    // Video & overlay settings persisted across launches (Xbox defaults:
+    // vsync=1, allow_tearing=0, fps_cap=30).
+    const std::string fps_str = bbx::platform::IniGet(g_session.ini, "video.fps_cap", "30");
+    g_session.model.fps_cap = (fps_str == "60") ? 60 : 30;
     g_session.model.render_res_mode = ParseIntClamped(
         bbx::platform::IniGet(g_session.ini, "video.render_res_mode", "0"), 0, 0, 3);
     g_session.model.vsync = bbx::platform::IniFlag(g_session.ini, "video.vsync", true);
+    g_session.model.allow_tearing =
+        bbx::platform::IniFlag(g_session.ini, "video.allow_tearing", false);
+    bbx::platform::LogMirroredMessage(
+        bbx::platform::Level::kInfo,
+        "video: pacing configured (vsync=%d, allow_tearing=%d, fps_cap=%d)",
+        g_session.model.vsync ? 1 : 0, g_session.model.allow_tearing ? 1 : 0,
+        g_session.model.fps_cap);
     g_session.model.sharp_upscale =
         bbx::platform::IniFlag(g_session.ini, "video.sharp_upscale", true);
     g_session.model.perf_hud = bbx::platform::IniFlag(g_session.ini, "video.perf_hud", false);
@@ -3214,6 +3285,19 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         constexpr std::size_t kQuickMenuCount = 20;
 
         std::uint64_t last_bake_ui_telemetry = 0;
+        bbx::d3d12::HostPresentPacer present_pacer(
+            static_cast<std::uint32_t>(std::max(1, g_session.model.fps_cap)));
+        bool prev_present_paced = false;
+        bool prev_running = false;
+        bool prev_quick_menu = false;
+        bool prev_ime = false;
+        bool prev_keyboard = false;
+        bool prev_controller_lost = false;
+        bool prev_baking = false;
+        bool prev_launching = false;
+        bool prev_usb_sync = false;
+        std::string prev_toast;
+        bool force_redraw = true;
         while (!g_session.quit && !g_window_closed.load(std::memory_order_relaxed)) {
             // No bake mutex, checkpoint, logger, or disk wait on this path.
             // The background 5s sampler persists the same fields through its
@@ -3262,6 +3346,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                     rh = 1080u;
                 }
                 if (g_session.gpu->OnModeChanged(rw, rh) == bbx::d3d12::Status::kOk) {
+                    force_redraw = true;
                     bbx::bridge::SetDisplayMetrics(static_cast<int>(g_session.gpu->OutputWidth()),
                                                    static_cast<int>(g_session.gpu->OutputHeight()),
                                                    g_session.gpu->RefreshHz());
@@ -3634,7 +3719,67 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                 PollUsbSync();
             }
 
-            DrawFrame();
+            const bool running_now = bbx::bridge::Running();
+            const std::uint32_t target_cap =
+                running_now ? static_cast<std::uint32_t>(std::max(1, bbx::bridge::TargetFps()))
+                            : bbx::d3d12::HostPresentPacer::kDefaultFpsCap;
+            present_pacer.SetFpsCap(target_cap);
+
+            const bool has_pending_guest =
+                running_now && g_session.gpu != nullptr && g_session.gpu->HasPendingGuestFrame();
+            const bool ctrl_lost_now = g_controller_lost.load(std::memory_order_relaxed);
+            const std::string toast_now =
+                running_now ? bbx::bridge::ActiveToastMessage() : std::string{};
+            const bool state_changed =
+                (running_now != prev_running) ||
+                (g_session.quick_menu_open != prev_quick_menu) ||
+                (g_session.ime_open != prev_ime) ||
+                (g_session.keyboard_open != prev_keyboard) ||
+                (ctrl_lost_now != prev_controller_lost) ||
+                (g_session.baking != prev_baking) ||
+                (g_session.launching != prev_launching) ||
+                (g_session.usb_sync_running != prev_usb_sync) ||
+                (toast_now != prev_toast);
+            const bool ui_input =
+                (pressed != 0u) || (released != 0u) || !typed_chars.empty() ||
+                key_back || key_enter || key_esc || key_quick_menu;
+            if (ui_input || state_changed) {
+                force_redraw = true;
+            }
+            const bool active_animation =
+                g_session.baking || g_session.launching || g_session.usb_sync_running ||
+                emergency_holding;
+            const bool content_dirty =
+                force_redraw || has_pending_guest || active_animation;
+
+            // Strictly enforce fps_cap (30 FPS = 33.3 ms default, 60 FPS = 16.7 ms)
+            // and skip redundant host presents when no new guest frame arrived and
+            // no UI animation/input is active (retaining a 4 Hz heartbeat so
+            // StallWatchdog and the Xbox compositor stay healthy).
+            const std::uint64_t loop_now_ns = SteadyNowNs();
+            const bbx::d3d12::HostPresentDecision pace =
+                present_pacer.Evaluate(loop_now_ns, content_dirty, prev_present_paced);
+            if (pace.should_present) {
+                DrawFrame();
+                const bool was_paced =
+                    g_session.gpu != nullptr && g_session.gpu->LastFramePaced();
+                present_pacer.RecordPresent(SteadyNowNs(), was_paced);
+                prev_present_paced = was_paced;
+                if (!was_paced) {
+                    force_redraw = false;
+                    prev_running = running_now;
+                    prev_quick_menu = g_session.quick_menu_open;
+                    prev_ime = g_session.ime_open;
+                    prev_keyboard = g_session.keyboard_open;
+                    prev_controller_lost = ctrl_lost_now;
+                    prev_baking = g_session.baking;
+                    prev_launching = g_session.launching;
+                    prev_usb_sync = g_session.usb_sync_running;
+                    prev_toast = toast_now;
+                }
+            } else {
+                present_pacer.RecordSkip();
+            }
 
             if (g_session.start_requested && !g_session.baking && !g_session.usb_sync_running &&
                 !g_session.launching) {
@@ -3677,14 +3822,40 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                     StartShaderBake(/*start_after=*/true, /*force_rebuild=*/false);
                 }
             }
-            if (bbx::bridge::Running() && !g_session.quick_menu_open && !g_session.ime_open &&
-                g_session.gpu != nullptr) {
-                const std::uint32_t wait_ms = g_session.gpu->LastFramePaced() ? 16u : 8u;
-                (void)g_session.gpu->WaitForGuestFrame(wait_ms);
-            } else if (g_session.baking || g_session.launching) {
-                ::Sleep(16);
+            if (!pace.should_present) {
+                const std::uint32_t wait_ms = pace.sleep_ms > 0u ? pace.sleep_ms : 1u;
+                // Only WaitForGuestFrame when awaiting a *new* guest flip; if a
+                // guest frame is already pending (ahead of fps_cap) or we are in
+                // WAS_STILL_DRAWING backoff, sleep directly so we never busy-spin.
+                if (running_now && !has_pending_guest && !prev_present_paced &&
+                    !g_session.quick_menu_open && !g_session.ime_open &&
+                    g_session.gpu != nullptr) {
+                    (void)g_session.gpu->WaitForGuestFrame(wait_ms);
+                } else {
+                    ::Sleep(wait_ms);
+                }
             } else {
-                ::Sleep(8);
+                // Immediately yield/sleep after a present (or paced backoff) when
+                // ahead of the next fps_cap deadline to leave CPU headroom for the
+                // Xbox OS shell, compositor, audio, and guest threads.
+                const std::uint64_t post_ns = SteadyNowNs();
+                const bbx::d3d12::HostPresentDecision next_pace =
+                    present_pacer.Evaluate(post_ns, /*content_dirty=*/false, prev_present_paced);
+                if (!next_pace.should_present && next_pace.sleep_ms > 0u) {
+                    if (running_now && !prev_present_paced &&
+                        !g_session.quick_menu_open && !g_session.ime_open &&
+                        g_session.gpu != nullptr) {
+                        const std::uint32_t half_period_ms = static_cast<std::uint32_t>(
+                            std::max<std::uint64_t>(
+                                1ull, present_pacer.frame_period_ns() / 2'000'000ull));
+                        (void)g_session.gpu->WaitForGuestFrame(
+                            std::min<std::uint32_t>(next_pace.sleep_ms, half_period_ms));
+                    } else {
+                        ::Sleep(next_pace.sleep_ms);
+                    }
+                } else {
+                    ::SwitchToThread();
+                }
             }
         }
         bbx::bridge::StopPadRumble();

@@ -963,6 +963,11 @@ struct GuestCompute::Impl {
         prewarm_threads.reserve(workers);
         for (std::size_t w = 0; w < workers; ++w) {
             prewarm_threads.emplace_back([this, byte_cap]() {
+#if defined(_WIN32)
+                // Playbook Rule #13: keep background compute PSO compilation below
+                // normal priority so Xbox OS, compositor, present, and audio keep headroom.
+                (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                 std::vector<std::uint8_t> dxil;
                 while (!prewarm_stop.load(std::memory_order_relaxed)) {
                     const std::size_t idx = prewarm_next.fetch_add(1, std::memory_order_relaxed);

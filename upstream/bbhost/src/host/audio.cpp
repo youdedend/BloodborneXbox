@@ -20,6 +20,13 @@
 #if defined(BBHOST_HAVE_SDL3)
 #include <SDL3/SDL.h>
 #if defined(BBX_UWP)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #ifndef SDL_MAIN_HANDLED
 #define SDL_MAIN_HANDLED
 #endif
@@ -71,6 +78,15 @@ struct Out {
 };
 
 void SDLCALL on_device_get(void* userdata, SDL_AudioStream*, int additional_amount, int total_amount) {
+#if defined(BBX_UWP)
+    // BBX_UWP (Playbook Rule #13): keep the host audio pull thread at ABOVE_NORMAL
+    // so guest CPU bursts (e.g. sceAjmInstanceCreate / menu loads) cannot starve audio.
+    thread_local bool prio_set = false;
+    if (!prio_set) {
+        prio_set = true;
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+#endif
     Out* o = static_cast<Out*>(userdata);
     if (total_amount > o->max_pull.load(std::memory_order_relaxed)) o->max_pull.store(total_amount, std::memory_order_relaxed);
     if (additional_amount > 0 && o->started.load(std::memory_order_relaxed)) {

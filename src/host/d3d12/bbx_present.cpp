@@ -88,4 +88,109 @@ void FramePacer::OnPresented(std::uint32_t count, std::uint64_t now_ns) {
     (void)max_in_flight_;
 }
 
+namespace {
+std::uint32_t BoundedSleepMs(std::uint64_t remaining_ns, std::uint32_t max_sleep_ms) {
+    if (remaining_ns == 0) return 0;
+    // Sleep until at least 1 ms boundary (never busy-spin while waiting > 0.5 ms).
+    const std::uint64_t ms = remaining_ns / 1'000'000ull;
+    if (ms == 0) return 1u;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(ms, max_sleep_ms));
+}
+}  // namespace
+
+HostPresentPacer::HostPresentPacer(std::uint32_t fps_cap, std::uint64_t heartbeat_ns)
+    : heartbeat_ns_(heartbeat_ns == 0 ? kDefaultHeartbeatNs : heartbeat_ns) {
+    SetFpsCap(fps_cap);
+}
+
+void HostPresentPacer::SetFpsCap(std::uint32_t fps_cap) {
+    if (fps_cap == 0) fps_cap = kDefaultFpsCap;
+    if (fps_cap > 120u) fps_cap = 120u;
+    if (fps_cap_ == fps_cap && frame_period_ns_ != 0) return;
+    fps_cap_ = fps_cap;
+    frame_period_ns_ = 1'000'000'000ull / fps_cap_;
+    if (started_) {
+        // Re-clamp pending deadline immediately when toggling 30 <-> 60 FPS so
+        // lowering the cap takes effect on the very next frame and raising it
+        // does not stall on the longer old period.
+        next_deadline_ns_ = last_present_ns_ + frame_period_ns_;
+    }
+}
+
+HostPresentDecision HostPresentPacer::Evaluate(std::uint64_t now_ns,
+                                               bool content_dirty,
+                                               bool prev_paced) const {
+    HostPresentDecision d{};
+    if (!started_) {
+        d.should_present = true;
+        return d;
+    }
+
+    // Small 0.5 ms slack absorbs OS Sleep() jitter without allowing fps_cap overshoot.
+    constexpr std::uint64_t kJitterSlackNs = 500'000ull;
+
+    // After a WAS_STILL_DRAWING / waitable timeout, enforce a full frame_period_ns_
+    // cooldown strictly (zero slack) so Present() is never spin-submitted.
+    if (prev_paced || last_was_paced_) {
+        const std::uint64_t cooldown_end = last_present_ns_ + frame_period_ns_;
+        if (now_ns < cooldown_end) {
+            d.should_present = false;
+            d.sleep_ms = BoundedSleepMs(cooldown_end - now_ns, kMaxSleepMs);
+            return d;
+        }
+    }
+
+    const std::uint64_t target_deadline = next_deadline_ns_;
+    if (content_dirty) {
+        if (now_ns + kJitterSlackNs < target_deadline) {
+            d.should_present = false;
+            d.sleep_ms = BoundedSleepMs(target_deadline - now_ns, kMaxSleepMs);
+            return d;
+        }
+        d.should_present = true;
+        return d;
+    }
+
+    // Idle / static screen: skip redundant presents until the heartbeat period
+    // elapses (4 Hz keeps the Xbox compositor and 5 s StallWatchdog healthy).
+    const std::uint64_t effective_heartbeat = std::max(heartbeat_ns_, frame_period_ns_);
+    const std::uint64_t heartbeat_due = last_present_ns_ + effective_heartbeat;
+    const std::uint64_t due = std::max(target_deadline, heartbeat_due);
+    if (now_ns + kJitterSlackNs < due) {
+        d.should_present = false;
+        d.sleep_ms = BoundedSleepMs(due - now_ns, kMaxSleepMs);
+        return d;
+    }
+    d.should_present = true;
+    d.is_heartbeat = true;
+    return d;
+}
+
+void HostPresentPacer::RecordPresent(std::uint64_t now_ns, bool paced) {
+    if (paced) {
+        ++paced_backoffs_;
+        last_was_paced_ = true;
+        started_ = true;
+        last_present_ns_ = now_ns;
+        next_deadline_ns_ = now_ns + frame_period_ns_;
+        return;
+    }
+    ++presented_;
+    last_was_paced_ = false;
+    if (started_) {
+        const std::uint64_t next_fixed = next_deadline_ns_ + frame_period_ns_;
+        // Preserve steady drift-free cadence when close to deadline, but never
+        // accumulate burst catch-up debt if a frame stalled past one period.
+        if (next_fixed > now_ns && (next_fixed - now_ns) <= frame_period_ns_) {
+            next_deadline_ns_ = next_fixed;
+        } else {
+            next_deadline_ns_ = now_ns + frame_period_ns_;
+        }
+    } else {
+        started_ = true;
+        next_deadline_ns_ = now_ns + frame_period_ns_;
+    }
+    last_present_ns_ = now_ns;
+}
+
 }  // namespace bbx::d3d12
