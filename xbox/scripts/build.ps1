@@ -127,6 +127,11 @@ if ($LASTEXITCODE -ne 0) {
 $buildLog = Join-Path $Root "build\xbox-build.log"
 $buildArgs = @("--build", $build, "--parallel", "$([Environment]::ProcessorCount)")
 if ($SyntaxOnly) { $buildArgs += "--target", "bbxbox_syntax" }
+# `-k 0`: keep going past the first failing object. One CI run that reports every
+# broken translation unit is a run that can be fixed once; ninja's default takes
+# the build down at the first one, and every extra error costs a three-minute
+# round trip. The exit code is still non-zero, which is what CI reads.
+$buildArgs += "--", "-k", "0"
 & cmake @buildArgs *> $buildLog
 if ($LASTEXITCODE -ne 0) {
     $lines = @(Get-Content $buildLog)

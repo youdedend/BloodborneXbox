@@ -363,6 +363,24 @@ if ! python3 tools/check_console_memory.py --self-test; then
   fail "a driver-crashing reserved-buffer or PSO blob API was reintroduced"
 fi
 
+# --- 5h2. the CI shape the playbook asks for ----------------------------------
+# `-k 0` keeps ninja going past the first failing object, so one run reports every
+# broken translation unit instead of one per three-minute round trip.
+if ! grep -q '"-k", "0"' xbox/scripts/build.ps1; then
+  fail "xbox/scripts/build.ps1 no longer builds with ninja -k 0 (one error per CI run)"
+fi
+# The playbook's audit has to run against the *packed* manifest too: makeappx
+# tolerates an element order the console refuses, and packaging is where that is
+# cheap to catch.
+if ! grep -q 'xbox_preflight_audit.py --root . --manifest build/package/AppxManifest.xml' .github/workflows/ci.yml; then
+  fail "ci.yml does not run the pre-flight audit on the packaged manifest"
+fi
+# In-place upgrades: the package version moves with the run number, and the key
+# that signs it does not move at all (checked in 5d).
+if ! grep -q '0.1.\${{ github.run_number }}.0' .github/workflows/ci.yml; then
+  fail "ci.yml no longer stamps 0.1.<run_number>.0 into the package"
+fi
+
 # --- 5i. the playbook's pre-flight audit --------------------------------------
 # docs/XBOX_LANDMINES.md is a checklist a human reads; scripts/xbox_preflight_audit.py
 # is the same checklist as a grep. The audit is the weaker of the two (it cannot

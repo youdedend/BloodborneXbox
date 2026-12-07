@@ -321,6 +321,23 @@ jobs:
             Write-Output "::error title=package step failed::$enc"
             exit 1
           }
+      - name: pre-flight audit of the packaged manifest
+        shell: pwsh
+        # scripts/xbox_preflight_audit.py is the playbook's guardrail, and the
+        # manifest half of it is checked here against the copy that was actually
+        # packed (build/package/AppxManifest.xml), not the source: an element order
+        # that makeappx tolerates and the console does not is caught at packaging
+        # time instead of at install time. The source scan and the scorecard run in
+        # the host job through tools/local_precheck.sh.
+        run: |
+          $py = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $py) { $py = Get-Command py -ErrorAction SilentlyContinue }
+          if (-not $py) {
+            Write-Output "::warning title=pre-flight audit::no python on this runner; the audit ran in the host job"
+            exit 0
+          }
+          & $py.Source scripts/xbox_preflight_audit.py --root . --manifest build/package/AppxManifest.xml --scorecard
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: package is an in-place upgrade of the last one
         shell: pwsh
         # The upgrade path is a promise CI has to keep, not a comment: the packed
