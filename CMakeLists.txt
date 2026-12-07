@@ -103,6 +103,7 @@ add_library(bbx_platform_core STATIC
     xbox/platform/display.cpp
     xbox/platform/hud.cpp
     xbox/platform/boot_guard.cpp
+    xbox/platform/wifi_log_page.cpp
     xbox/platform/protocol_uri.cpp
 )
 target_include_directories(bbx_platform_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -177,6 +178,7 @@ if(BBX_BUILD_TESTS)
         tests/protocol_uri_test.cpp
         tests/hud_test.cpp
         tests/boot_guard_test.cpp
+        tests/wifi_log_page_test.cpp
         tests/self_test.cpp
         tests/host_fs_test.cpp
         tests/hostfs_tree_test.cpp

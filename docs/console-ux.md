@@ -175,6 +175,32 @@ next launch starts from zero. The policy is a pure function of the record and ha
 (`tests/boot_guard_test.cpp`); the file half runs over `host_fs.h`, which is the seam that works
 both in the AppContainer and on the build machine.
 
+### The log on a phone: `http://<xbox-ip>:8080/logs`
+
+A black screen on a TV has no log viewer. Dev Home's file browser needs a PC, the USB mirror needs
+the player to have plugged a stick in before the crash, and a phone is the screen that is already
+in their hand. So the launcher serves its own tail (`xbox/platform/wifi_log_server.{h,cpp}`, page and
+request parsing in `wifi_log_page.{h,cpp}`):
+
+| path | what it is |
+| --- | --- |
+| `/logs` | the last 400 lines of `loader.log`, then the tail of `errors.log`, as a dark page sized for a phone |
+| `/loader.log` | the raw tail (256 KiB, starting on a line boundary) |
+| `/errors.log` | the same for the error log |
+| `/health` | `ok`, for a script that only wants to know whether the console is alive |
+
+It is read-only by construction, not by convention: GET only (a POST is a 405), a fixed set of
+routes (everything else is a 404, and `..` in a target is refused before the query is stripped), one
+connection at a time with 3 s socket timeouts, a `select` loop with a 200 ms timeout so `Stop()`
+is a flag and a join rather than a close on a blocked `accept`, and a bounded read of the request
+(1 KiB) and of the response (256 KiB). It binds the port only after the first frame has been
+presented, because a diagnostics server that delayed frame 1 would be a new way to fail the
+activation watchdog, and it is off with `[debug] wifi_log=0` in `bbxbox.ini`. The URL is written to
+`loader.log` and shown on the launcher's status line, so nobody has to guess the console's address.
+
+Requires `<uap:Capability Name="privateNetworkClientServer" />` — inbound listening sockets do not
+need `internetClient`, and this app deliberately does not declare it.
+
 ## 7. Lifecycle (PLM)
 
 Suspending (5 s to comply):

@@ -187,6 +187,10 @@ std::string DefaultIni() {
         "\n"
         "[debug]\n"
         "log_level=info\n"
+        "; Serve the log tail to a phone on the same Wi-Fi: http://<xbox-ip>:8080/logs.\n"
+        "; Read-only, one request at a time, and the URL is printed in loader.log.\n"
+        "wifi_log=1\n"
+        "wifi_log_port=8080\n"
         "d3d12_markers=0\n"
         "d3d12_validation=0\n";
 }

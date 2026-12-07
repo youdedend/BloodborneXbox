@@ -43,6 +43,7 @@ sources=(
   "$root"/xbox/platform/protocol_uri.cpp
   "$root"/xbox/platform/hud.cpp
   "$root"/xbox/platform/boot_guard.cpp
+  "$root"/xbox/platform/wifi_log_page.cpp
   "$root"/src/host/d3d12/bbx_psocache.cpp
   "$root"/src/host/d3d12/bbx_tess.cpp
   "$root"/src/host/d3d12/bbx_gpu_watch.cpp
@@ -87,6 +88,7 @@ sources=(
   "$root"/tests/protocol_uri_test.cpp
   "$root"/tests/hud_test.cpp
   "$root"/tests/boot_guard_test.cpp
+  "$root"/tests/wifi_log_page_test.cpp
   "$root"/tests/self_test.cpp
   "$root"/tests/host_fs_test.cpp
   "$root"/tests/hostfs_tree_test.cpp

@@ -580,11 +580,14 @@ run has to show before "boots" may be written down.
 
 ## Verified here (build machine)
 
-* **432 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
+* **440 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
   stream, untile, precompile, barriers, dump layout, ini, launcher, chords/keyboard, overlay, spill,
   guest-memory ledger (W^X), caps, PSO cache, tessellation policy, display plan, the shader manifest,
   the GPU-progress watch (`tests/gpu_watch_test.cpp`: stall, hang, idle-is-not-silence, the present
-  gate, the frame diagnostic's thresholds and its format),
+  gate, the frame diagnostic's thresholds and its format), the phone log page's request parsing
+  and escaping (`tests/wifi_log_page_test.cpp`: GET-only, traversal refused before the query is
+  stripped, the routes that are served and the ones that are not, a tail that starts on a line
+  boundary, and markup that cannot be injected by a log line),
   and the guest core's own invariants (SHA-256 against the NIST vectors, the NID table, the TEB slot
   arithmetic, the `fs:[0]` → `gs:[disp]` rewrite over a synthetic segment including the stack-cookie
   read it must not touch, and `HostPacedFile` committing by rename), the crash-loop guard

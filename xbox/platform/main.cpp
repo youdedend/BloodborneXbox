@@ -66,6 +66,7 @@
 #include "xbox/platform/shader_baker.h"
 #include "xbox/platform/storage.h"
 #include "xbox/platform/ux.h"
+#include "xbox/platform/wifi_log_server.h"
 
 namespace {
 
@@ -148,6 +149,10 @@ std::atomic<const char*> g_ui_blocker{"none"};
 std::atomic<const char*> g_display_fault{""};
 std::atomic<std::uint64_t> g_present_count{0};
 
+// The zero-PC log page. Process lifetime, started once the first frame is up and
+// stopped on the way out; the ini's `[debug] wifi_log` decides whether it runs.
+bbx::platform::WifiLogServer g_wifi_log;
+
 // Physical USB keyboard queue populated by CoreWindow::CharacterReceived / KeyDown
 // and drained on ui-main for Hunter Name IME and menu navigation.
 std::mutex g_key_mu;
@@ -217,6 +222,7 @@ bbx::platform::BootStepTracker& Steps() {
 
 void OnBootAtExit() noexcept {
     try {
+        g_wifi_log.Stop();
         Steps().Shutdown("atexit");
         // Reaching a clean exit is proof enough that this launch did not crash, so
         // the crash-loop guard forgets it. A launch that dies does not get here:
@@ -856,6 +862,43 @@ void RefreshLauncher(bool probe_storage = false) {
         }
     }
     g_session.model.Rebuild();
+}
+
+// Zero-PC diagnostics: the log page on the LAN. Called once, after the first
+// frame has been presented and after bbxbox.ini has been read, so `[debug]
+// wifi_log` is honoured and nothing here can delay frame 1. A bind failure is one
+// logged line, never a launcher that does not come up.
+void StartWifiLogOnce() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        if (!bbx::platform::IniFlag(g_session.ini, "debug.wifi_log", true)) {
+            bbx::platform::LogMessage(bbx::platform::Level::kInfo,
+                                      "wifi log: disabled in bbxbox.ini ([debug] wifi_log=0)");
+            return;
+        }
+        const int port = ParseIntClamped(
+            bbx::platform::IniGet(g_session.ini, "debug.wifi_log_port", "8080"), 8080, 1024, 65535);
+        std::string why;
+        if (!g_wifi_log.Start(bbx::platform::Paths().local_state,
+                              static_cast<std::uint16_t>(port), &why)) {
+            // The reason names the capability when that is what is missing: this is
+            // the one place where "the manifest is wrong" is a run-time answer.
+            bbx::platform::LogMirroredMessage(bbx::platform::Level::kWarn,
+                                              "wifi log: not started (%s)", why.c_str());
+            return;
+        }
+        bbx::platform::LogMirroredMessage(bbx::platform::Level::kInfo,
+                                          "wifi log: serving on %s (addresses: %s)",
+                                          g_wifi_log.LogsUrl().c_str(),
+                                          g_wifi_log.Addresses().c_str());
+        // On the TV too: the page is only useful if the player knows it exists. A
+        // banner that is already saying something more urgent (safe mode) keeps it.
+        if (g_session.model.status_banner.empty()) {
+            g_session.model.status_banner =
+                "Log page: " + g_wifi_log.LogsUrl() + " (open it on a phone on this Wi-Fi)";
+            g_session.model.Rebuild();
+        }
+    });
 }
 
 void StartShaderBake(bool start_after, bool force_rebuild) {
@@ -2935,6 +2978,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         LoadSettings();
         RestoreDump();
         RefreshLauncher(/*probe_storage=*/true);
+        StartWifiLogOnce();
         {
             bool protocol_autoboot = false;
             {
@@ -3470,6 +3514,9 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
     }
 
     void Uninitialize() {
+        // The socket closes before the log does: the worker thread may be reading
+        // loader.log when the close would truncate its view of it.
+        g_wifi_log.Stop();
         Steps().LogUninitialize();
         bbx::platform::Guard().Clear();
     }
