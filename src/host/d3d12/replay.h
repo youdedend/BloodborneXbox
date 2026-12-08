@@ -60,12 +60,14 @@ struct ReplayStats {
 
 class Replay {
 public:
-    // One vertex of the overlay pass; 32 bytes, the same layout pipeline.cpp's
+    // One vertex of the overlay pass; 36 bytes, the same layout pipeline.cpp's
     // input layout describes and overlay.hlsl's OverlayVertex expects.
+    // The trailing texsel picks the coverage atlas: 0 = glyphs (t0), 1 = icons (t1).
     struct OverlayVertex {
         float x = 0, y = 0;
         float u = 0, v = 0;
         float r = 1, g = 1, b = 1, a = 1;
+        float texsel = 0;
     };
 
     Replay() = default;
@@ -106,9 +108,15 @@ public:
 
     // The glyph atlas is uploaded once (an R8_UNORM coverage texture).
     Status UploadGlyphAtlas(const std::uint8_t* coverage, std::uint32_t width, std::uint32_t height);
+    // The icon atlas (Kenney Xbox Series button sprites) is a second R8_UNORM
+    // coverage texture, sampled via texsel=1 in the overlay shader.
+    Status UploadIconAtlas(const std::uint8_t* coverage, std::uint32_t width, std::uint32_t height);
     void ResetOverlay();
     void AddOverlayQuad(float x, float y, float width, float height, float u0, float v0, float u1,
                         float v1, const float rgba[4]);
+    // Same as AddOverlayQuad but samples the icon atlas (texsel = 1).
+    void AddOverlayIconQuad(float x, float y, float width, float height, float u0, float v0,
+                            float u1, float v1, const float rgba[4]);
     void AddOverlaySolid(float x, float y, float width, float height, const float rgba[4]);
 
     // Permanent CBV/SRV/UAV descriptor slots owned by Replay at the start of the
@@ -191,9 +199,11 @@ private:
     void* frame_staging_mapped_ = nullptr;
     std::uint64_t frame_staging_bytes_ = 0;
     ComPtr<ID3D12Resource> atlas_;          // R8_UNORM glyph coverage
+    ComPtr<ID3D12Resource> icon_atlas_;     // R8_UNORM icon coverage (Kenney buttons)
     ComPtr<ID3D12Resource> white_;          // 1x1 white: solid overlay panels
     Slice frame_srv_{};
     Slice atlas_srv_{};
+    Slice icon_atlas_srv_{};
     Slice white_srv_{};
     Slice untile_srv_{};
     Slice untile_uav_{};

@@ -33,6 +33,7 @@
 #include "xbox/platform/png_decode.h"
 #include "xbox/platform/storage.h"
 #include "xbox/platform/ui_font_atlas.h"
+#include "xbox/platform/ui_icon_atlas.h"
 
 namespace bbx::platform {
 namespace {
@@ -570,6 +571,19 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
         }
     }
 
+    // Upload the 1024x1024 anti-aliased R8_UNORM icon atlas (Kenney Xbox Series
+    // controller-button sprites) once at boot.  Sampled via texsel=1 in the
+    // overlay shader; tinted through the vertex colour like the glyph atlas.
+    {
+        const std::vector<std::uint8_t> icon_atlas = DecodeUiIconAtlas();
+        const d3d12::Status icon_status =
+            impl.replay.UploadIconAtlas(icon_atlas.data(), kUiIconAtlasW, kUiIconAtlasH);
+        if (icon_status != d3d12::Status::kOk) {
+            LogMessage(Level::kWarn, "d3d12: UI icon atlas upload failed (%s)",
+                       d3d12::StatusName(icon_status));
+        }
+    }
+
     // Load the bundled 4K launcher background artwork from the package Assets
     // folder; it will be uploaded to the GPU on the first Present() call.
     {
@@ -927,6 +941,10 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
             impl.replay.AddOverlayQuad(quad.x, quad.y, quad.width, quad.height,
                                        kUiFontWhiteU0, kUiFontWhiteV0, kUiFontWhiteU1, kUiFontWhiteV1,
                                        rgba);
+        } else if (quad.texsel >= 0.5f) {
+            // Icon atlas quad (Kenney controller-button sprite).
+            impl.replay.AddOverlayIconQuad(quad.x, quad.y, quad.width, quad.height,
+                                           quad.u0, quad.v0, quad.u1, quad.v1, rgba);
         } else {
             impl.replay.AddOverlayQuad(quad.x, quad.y, quad.width, quad.height,
                                        quad.u0, quad.v0, quad.u1, quad.v1, rgba);

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "xbox/platform/theme_tokens.h"
+#include "xbox/platform/ui_icon_atlas.h"
 
 #include <cstdint>
 #include <string>
@@ -19,12 +20,14 @@ namespace bbx::platform {
 // A vertex color is the same sRGB RGBA type used by the measured palette.
 using HudColor = ThemeColor;
 
-// One quad: position, UV rect (0..1 for solid fills; sub-rect for font glyphs),
-// and RGBA colour. Matches pipeline.cpp's overlay vertex layout.
+// One quad: position, UV rect (0..1 for solid fills; sub-rect for font glyphs
+// or icon atlas sprites), RGBA colour, and a texture selector (0 = glyph
+// atlas, 1 = icon atlas).  Matches pipeline.cpp's overlay vertex layout.
 struct HudQuad {
     float x = 0.0f, y = 0.0f, width = 0.0f, height = 0.0f;
     float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
     float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+    float texsel = 0.0f;
 };
 
 class Hud {
@@ -61,6 +64,11 @@ public:
     void ToggleSwitch(float x, float y, float height, bool on, bool focused = false);
     // Crisp vector Xbox button glyph (A/B/X/Y circles or LB/RB shoulder pills).
     void ButtonGlyph(float x, float y, float size, std::string_view label);
+    // Draw a real Kenney Xbox Series PNG icon from the icon atlas (texsel=1).
+    // Wide glyphs (menu/view/lb/rb/ls/rs) get ~1.45x width so they are not
+    // squished into circles.  Returns the rendered width.
+    float ButtonIcon(float x, float y, float size, std::string_view icon_name,
+                     HudColor tint = ThemeTokens::antique_gold);
     // Capsule pill badge with centered UiText; returns rendered width.
     float PillBadge(float x, float y, float height, std::string_view text, float scale,
                     HudColor bg, HudColor fg);

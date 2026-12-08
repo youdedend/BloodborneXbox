@@ -20,12 +20,14 @@ struct OverlayVertex {
     float2 position : POSITION;   // pixels, origin top-left
     float2 uv : TEXCOORD0;        // atlas coordinates
     float4 color : COLOR0;        // straight alpha
+    float texsel : TEXCOORD1;     // 0 = glyph atlas (t0), 1 = icon atlas (t1)
 };
 
 struct OverlayOut {
     float4 position : SV_Position;
     float2 uv : TEXCOORD0;
     float4 color : COLOR0;
+    float texsel : TEXCOORD1;
 };
 
 OverlayOut OverlayVs(OverlayVertex input) {
@@ -38,11 +40,16 @@ OverlayOut OverlayVs(OverlayVertex input) {
     return output;
 }
 
-// One channel: the glyph atlas is coverage, and the vertex colour is the ink.
+// Two coverage atlases: the glyph atlas (t0) and the icon atlas (t1).
+// Both are R8_UNORM coverage textures; the vertex colour is the ink.
+// texsel selects which atlas to sample: 0 = glyphs, 1 = controller icons.
 Texture2D<float> atlas : register(t0);
+Texture2D<float> icon_atlas : register(t1);
 SamplerState atlas_sampler : register(s0);
 
 float4 OverlayPs(OverlayOut input) : SV_Target {
-    const float coverage = atlas.Sample(atlas_sampler, input.uv);
+    const float coverage = (input.texsel < 0.5f)
+                               ? atlas.Sample(atlas_sampler, input.uv)
+                               : icon_atlas.Sample(atlas_sampler, input.uv);
     return float4(input.color.rgb, input.color.a * coverage);
 }

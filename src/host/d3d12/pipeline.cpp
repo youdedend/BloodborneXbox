@@ -11,13 +11,16 @@
 namespace bbx::d3d12 {
 namespace {
 
-// The overlay's vertex, as a console reads it: 32 bytes, matching
-// xbox/shaders/overlay.hlsl's OverlayVertex.
+// The overlay's vertex, as a console reads it: 36 bytes, matching
+// xbox/shaders/overlay.hlsl's OverlayVertex.  The trailing TEXCOORD1 is the
+// texture selector (0 = glyph atlas, 1 = icon atlas).
 struct OverlayVertexLayout {
     static constexpr D3D12_INPUT_ELEMENT_DESC kElements[] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
         {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
         {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16,
+         D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 32,
          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
     };
 };
@@ -135,19 +138,26 @@ Status PipelineSet::CreateRootSignature(PassKind kind) {
                                kind == PassKind::kOverlay;
     const bool writes_uav = kind == PassKind::kUntile || kind == PassKind::kSelftest;
 
-    D3D12_DESCRIPTOR_RANGE ranges[2]{};
+    D3D12_DESCRIPTOR_RANGE ranges[3]{};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     ranges[0].NumDescriptors = 1;  // t0; a guest's arrays are P3's business
     ranges[0].BaseShaderRegister = 0;
     ranges[0].RegisterSpace = 0;
     ranges[0].OffsetInDescriptorsFromTableStart = D3D12_APPEND_ALIGNED_ELEMENT;
-    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-    ranges[1].NumDescriptors = 1;  // u0
-    ranges[1].BaseShaderRegister = 0;
+    // t1: the overlay samples a second coverage atlas (Kenney icon sprites).
+    // Only the overlay pass binds it; the other passes leave t1 unbound.
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[1].NumDescriptors = 1;
+    ranges[1].BaseShaderRegister = 1;
     ranges[1].RegisterSpace = 0;
     ranges[1].OffsetInDescriptorsFromTableStart = D3D12_APPEND_ALIGNED_ELEMENT;
+    ranges[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[2].NumDescriptors = 1;  // u0
+    ranges[2].BaseShaderRegister = 0;
+    ranges[2].RegisterSpace = 0;
+    ranges[2].OffsetInDescriptorsFromTableStart = D3D12_APPEND_ALIGNED_ELEMENT;
 
-    D3D12_ROOT_PARAMETER parameters[3]{};
+    D3D12_ROOT_PARAMETER parameters[4]{};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameters[0].Constants.ShaderRegister = 0;  // b0
     parameters[0].Constants.RegisterSpace = 0;
@@ -156,6 +166,7 @@ Status PipelineSet::CreateRootSignature(PassKind kind) {
 
     // Parameter 1 is always the read table (t0) where the pass reads one, else the
     // write table (u0); parameter 2, when present, is the write table.
+    // The overlay pass adds a second read table (t1) for the icon atlas.
     std::uint32_t count = 1;
     auto add_table = [&](D3D12_DESCRIPTOR_RANGE* range) {
         parameters[count].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -165,7 +176,9 @@ Status PipelineSet::CreateRootSignature(PassKind kind) {
         ++count;
     };
     if (reads_texture) { add_table(&ranges[0]); }
-    if (writes_uav) { add_table(&ranges[1]); }
+    // The overlay pass also binds the icon atlas (t1) as a second SRV table.
+    if (kind == PassKind::kOverlay) { add_table(&ranges[1]); }
+    if (writes_uav) { add_table(&ranges[2]); }
 
     D3D12_STATIC_SAMPLER_DESC samplers[1]{};
     samplers[0].ShaderRegister = 0;

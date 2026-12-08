@@ -115,7 +115,7 @@ struct Session {
     bool launch_clear_banner = true;
     std::thread launch_thread;
 
-    // In-game L3+R3 Quick Menu & guest IME text-entry overlay state.
+    // In-game LS + RS Quick Menu & guest IME text-entry overlay state.
     bool quick_menu_open = false;
     bool debug_overlay_open = false;
     std::size_t quick_menu_selected = 0;
@@ -1924,9 +1924,9 @@ void OnAction(PadAction action) {
         OpenHunterNameKeyboard();
         return;
     case PadAction::kOpenPcSettings:
-        bbx::platform::LogF("PC settings menu requested (L3+R3)");
+        bbx::platform::LogF("PC settings menu requested (LS + RS)");
         g_session.model.status_banner =
-            "In-game quick menu (L3+R3) opens once Bloodborne starts; configure settings here.";
+            "In-game quick menu (LS + RS) opens once Bloodborne starts; configure settings here.";
         RefreshLauncher();
         return;
     case PadAction::kPersonalEffects:
@@ -2096,6 +2096,7 @@ void DrawVirtualKeyboard(bbx::platform::Hud& hud, float x, float y, float inner_
                        const std::string& displayed_text, const std::string& footer_hint) {
     using bbx::platform::Hud;
     using bbx::platform::HudColor;
+    using bbx::platform::ThemeTokens;
     const float title_s = u * 3.4f;
     const float body_s = u * 2.5f;
     const float small_s = u * 2.0f;
@@ -2147,9 +2148,22 @@ void DrawVirtualKeyboard(bbx::platform::Hud& hud, float x, float y, float inner_
 float DrawControllerHint(bbx::platform::Hud& hud, float x, float y, float u,
                          const char* glyph, const char* label) {
     const float size = u * 24.0f;
+    // Map the short glyph name to the Kenney icon atlas name.
     const std::string key = glyph != nullptr ? glyph : "";
-    hud.ButtonGlyph(x, y, size, key);
-    const float glyph_w = key.size() == 1u ? size : size * 1.52f;
+    std::string icon_name;
+    if (key == "A") icon_name = "xbox_a";
+    else if (key == "B") icon_name = "xbox_b";
+    else if (key == "X") icon_name = "xbox_x";
+    else if (key == "Y") icon_name = "xbox_y";
+    else if (key == "LB") icon_name = "xbox_lb";
+    else if (key == "RB") icon_name = "xbox_rb";
+    else if (key == "Menu") icon_name = "xbox_menu";
+    else if (key == "View") icon_name = "xbox_view";
+    else if (key == "LS") icon_name = "xbox_ls";
+    else if (key == "RS") icon_name = "xbox_rs";
+    else icon_name = "xbox_a";
+    const float glyph_w = hud.ButtonIcon(x, y, size, icon_name,
+                                         bbx::platform::ThemeTokens::antique_gold);
     const float text_scale = u * 1.8f;
     const float text_y = y + (size - bbx::platform::Hud::UiTextHeight(text_scale)) * 0.5f;
     x += glyph_w + u * 7.0f;
@@ -2171,7 +2185,7 @@ void DrawLauncherTabs(bbx::platform::Hud& hud, float x, float y, float width, fl
         if (active) {
             hud.RoundedPanel(tx, y + inset, tab_w, height - inset * 2.0f, u * 7.0f,
                              bbx::platform::ThemeTokens::surface_selected);
-            hud.Rect(tx + u * 14.0f, y + height - inset - u * 2.0f,
+            hud.Panel(tx + u * 14.0f, y + height - inset - u * 2.0f,
                      std::max(u * 18.0f, tab_w - u * 28.0f), u * 2.0f,
                      bbx::platform::ThemeTokens::accent);
         }
@@ -2271,7 +2285,8 @@ void DrawLauncherItemRow(bbx::platform::Hud& hud, const bbx::platform::Item& ite
             const std::string fitted = FitTextToWidth(item.label, body_s,
                                                        std::max(0.0f, gx - left - u * 12.0f));
             hud.UiText(left, text_y, body_s, fitted, label_color);
-            hud.ButtonGlyph(gx, y + (row_h - glyph_size) * 0.5f, glyph_size, "A");
+            hud.ButtonIcon(gx, y + (row_h - glyph_size) * 0.5f, glyph_size, "xbox_a",
+                           ThemeTokens::antique_gold);
             hud.UiText(gx + glyph_size + u * 8.0f, text_y, run_s, "Run",
                        ThemeTokens::text_primary);
         } else {
@@ -2448,7 +2463,6 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
                   recent.size());
     hud.UiText(x + u * 4.0f, y, log_title_s, log_title, ThemeTokens::antique_gold);
     y += Hud::UiTextHeight(log_title_s) + u * 3.0f;
-    constexpr std::size_t kVisibleLogLines = 7u;
     const std::size_t max_scroll = recent.size() > kVisibleLogLines ? recent.size() - kVisibleLogLines : 0u;
     g_session.debug_log_scroll = std::min(g_session.debug_log_scroll, max_scroll);
     const std::size_t first = recent.size() > kVisibleLogLines
@@ -2479,6 +2493,7 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
 void AppendLauncherToHud(bbx::platform::Hud& hud) {
     using bbx::platform::Hud;
     using bbx::platform::HudColor;
+    using bbx::platform::ThemeTokens;
     if (bbx::bridge::Flips() != 0) return;
 
     const float width = hud.Width();
@@ -2810,7 +2825,7 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
         const bbx::platform::TelemetrySample mem = QueryTelemetrySample();
         char stats[192];
         std::snprintf(stats, sizeof(stats),
-                      "%.1f FPS (%.1f ms)  |  %s  |  RAM %llu/%llu MiB  |  L3+R3 Menu",
+                      "%.1f FPS (%.1f ms)  |  %s  |  RAM %llu/%llu MiB  |  LS + RS Menu",
                       static_cast<double>(perf.fps), static_cast<double>(perf.frame_ms),
                       RenderResShortLabel(g_session.model.render_res_mode),
                       static_cast<unsigned long long>(mem.used_mib),
@@ -2876,7 +2891,7 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
         return;
     }
 
-    // 4. In-game L3+R3 Xbox quick-menu sheet.
+    // 4. In-game LS + RS Xbox quick-menu sheet.
     if (g_session.quick_menu_open) {
         struct QuickRow {
             std::string label;
@@ -3008,7 +3023,7 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
         }
         y += list_h + u * 14.0f;
 
-        hud.UiText(x + u * 4.0f, y, sub_s, "A / Left-Right: Adjust   |   B or L3+R3: Resume",
+        hud.UiText(x + u * 4.0f, y, sub_s, "A / Left-Right: Adjust   |   B or LS + RS: Resume",
                    ThemeTokens::text_dim);
         char sc[48];
         std::snprintf(sc, sizeof(sc), "%zu-%zu of %zu", first_row + 1u, end_row, total_rows);
@@ -3068,7 +3083,7 @@ void DrawFrame() {
         // over Bloodborne's HUD is furniture, not help.
         if (bbx::bridge::Flips() == 0 && !bbx::bridge::Running()) {
             const float u = std::clamp(hud.Height() / bbx::platform::kReferenceHeightPx, 0.65f, 2.2f);
-            hud.HintBar("A  Select     B  Back     Menu  Tabs     View  Detail     L3+R3  Quick Menu",
+            hud.HintBar("A  Select     B  Back     Menu  Tabs     View  Detail     LS + RS  Quick Menu",
                         2.15f * u);
         }
         AppendControllerLostCard(hud);
@@ -4366,7 +4381,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                         OnAction(PadAction::kConfirm);
                     }
                 } else {
-                    // Toggle the in-game L3+R3 Quick Menu (or F1 on USB keyboard).
+                    // Toggle the in-game LS + RS Quick Menu (or F1 on USB keyboard).
                     if (((held & kQuickMenuMask) == kQuickMenuMask && (pressed & kQuickMenuMask) != 0) ||
                         key_quick_menu) {
                         g_session.quick_menu_open = !g_session.quick_menu_open;

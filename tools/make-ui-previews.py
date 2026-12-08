@@ -4,9 +4,12 @@
 
 These are static design comps, not captures from a running Xbox. The launcher
 background and palette are from the package/source, the controls and sample
-values mirror the current UI model, and the text uses a local DejaVu fallback
-rather than the app's packed Inter glyph atlas. The native FolderPicker is not
-redrawn: the USB preview shows the existing app-side handoff.
+values mirror the current UI model, and the text uses bundled OFL fonts
+(Cinzel for Victorian-Gothic display, Source Sans 3 for body, DejaVu Sans Mono
+for logs/hex masks) rather than the app's packed Inter glyph atlas. Real CC0
+Kenney Xbox Series controller-button PNG sprites are composited for the hint
+bar and controller hints. The native FolderPicker is not redrawn: the USB
+preview shows the existing app-side handoff.
 
 Requires Pillow (see tools/ui-previews/requirements.txt):
     python3 -m pip install -r tools/ui-previews/requirements.txt
@@ -24,6 +27,7 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "ui-previews"
 BACKGROUND = ROOT / "xbox" / "Assets" / "LauncherBackground.png"
+ICONS_DIR = ROOT / "xbox" / "Assets" / "icons"
 WIDTH, HEIGHT = 1920, 1080
 SCALE = 2
 CANVAS_SIZE = (WIDTH * SCALE, HEIGHT * SCALE)
@@ -42,16 +46,30 @@ DIM = (153, 143, 130)
 POSITIVE = (130, 194, 143)
 WARNING = (227, 168, 92)
 DIVIDER = (112, 89, 57)
+MONO = (198, 190, 178)
 
-FONT_REGULAR_PATHS = [
-    os.environ.get("BBX_UI_PREVIEW_FONT", ""),
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+# --- Fonts ---------------------------------------------------------------
+# Cinzel (OFL) for Victorian-Gothic display: "Bloodborne", tab headers,
+# section headings.  Source Sans 3 (OFL) for body text/values.
+# DejaVu Sans Mono for logs and hex masks (strictly monospace).
+FONT_SERIF_PATHS = [
+    os.environ.get("BBX_UI_PREVIEW_SERIF", ""),
+    str(ROOT / "xbox" / "Assets" / "fonts" / "cinzel.ttf"),
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
 ]
-FONT_BOLD_PATHS = [
-    os.environ.get("BBX_UI_PREVIEW_FONT_BOLD", ""),
+FONT_SANS_PATHS = [
+    os.environ.get("BBX_UI_PREVIEW_SANS", ""),
+    str(ROOT / "xbox" / "Assets" / "fonts" / "sourcesans3.ttf"),
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
+FONT_SANS_BOLD_PATHS = [
+    os.environ.get("BBX_UI_PREVIEW_SANS_BOLD", ""),
+    str(ROOT / "xbox" / "Assets" / "fonts" / "sourcesans3.ttf"),
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+]
+FONT_MONO_PATHS = [
+    os.environ.get("BBX_UI_PREVIEW_MONO", ""),
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
 ]
 
 
@@ -59,20 +77,30 @@ def find_font(paths: list[str]) -> str:
     for path in paths:
         if path and Path(path).is_file():
             return path
-    raise SystemExit("No TrueType font found; set BBX_UI_PREVIEW_FONT[_BOLD] to a local sans font")
+    raise SystemExit("No TrueType font found; set BBX_UI_PREVIEW_* to a local font")
 
 
-FONT_REGULAR = find_font(FONT_REGULAR_PATHS)
-FONT_BOLD = find_font(FONT_BOLD_PATHS)
-_FONT_CACHE: dict[tuple[int, bool], ImageFont.FreeTypeFont] = {}
+FONT_SERIF = find_font(FONT_SERIF_PATHS)
+FONT_SANS = find_font(FONT_SANS_PATHS)
+FONT_SANS_BOLD = find_font(FONT_SANS_BOLD_PATHS)
+FONT_MONO = find_font(FONT_MONO_PATHS)
+
+_FONT_CACHE: dict[tuple[int, str], ImageFont.FreeTypeFont] = {}
 _MEASURE_DRAW = ImageDraw.Draw(Image.new("L", (1, 1)))
 
 
-def font(size: float, bold: bool = False) -> ImageFont.FreeTypeFont:
+def font(size: float, style: str = "sans") -> ImageFont.FreeTypeFont:
     px = max(1, int(round(size * SCALE)))
-    key = (px, bold)
+    key = (px, style)
     if key not in _FONT_CACHE:
-        _FONT_CACHE[key] = ImageFont.truetype(FONT_BOLD if bold else FONT_REGULAR, px)
+        if style == "serif":
+            _FONT_CACHE[key] = ImageFont.truetype(FONT_SERIF, px)
+        elif style == "bold":
+            _FONT_CACHE[key] = ImageFont.truetype(FONT_SANS_BOLD, px)
+        elif style == "mono":
+            _FONT_CACHE[key] = ImageFont.truetype(FONT_MONO, px)
+        else:
+            _FONT_CACHE[key] = ImageFont.truetype(FONT_SANS, px)
     return _FONT_CACHE[key]
 
 
@@ -80,17 +108,17 @@ def p(value: float) -> int:
     return int(round(value * SCALE))
 
 
-def measure(text: str, size: float, bold: bool = False) -> float:
-    return _MEASURE_DRAW.textlength(text, font=font(size, bold)) / SCALE
+def measure(text: str, size: float, style: str = "sans") -> float:
+    return _MEASURE_DRAW.textlength(text, font=font(size, style)) / SCALE
 
 
-def fit(text: str, size: float, max_width: float, bold: bool = False) -> str:
+def fit(text: str, size: float, max_width: float, style: str = "bold") -> str:
     if max_width <= 0:
         return ""
-    if measure(text, size, bold) <= max_width:
+    if measure(text, size, style) <= max_width:
         return text
     value = text
-    while value and measure(value, size, bold) > max_width:
+    while value and measure(value, size, style) > max_width:
         if len(value) > 3:
             value = value[:-4] + "..."
         else:
@@ -98,6 +126,62 @@ def fit(text: str, size: float, max_width: float, bold: bool = False) -> str:
     return value
 
 
+# --- Icons --------------------------------------------------------------
+# Real CC0 Kenney Xbox Series "Double" 128x128 PNG sprites.  Loaded once and
+# tinted to the theme accent so they read as part of the Bloodborne palette.
+_ICON_CACHE: dict[str, Image.Image] = {}
+
+
+def load_icon(name: str) -> Image.Image:
+    if name not in _ICON_CACHE:
+        path = ICONS_DIR / f"{name}.png"
+        if not path.is_file():
+            raise SystemExit(f"Missing Kenney icon: {path}")
+        img = Image.open(path).convert("RGBA")
+        _ICON_CACHE[name] = img
+    return _ICON_CACHE[name]
+
+
+def tint_icon(name: str, color: tuple[int, int, int]) -> Image.Image:
+    """Return a tinted copy of the icon, preserving alpha."""
+    base = load_icon(name)
+    r, g, b = color
+    tinted = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    tinted.paste(base, (0, 0), base)
+    # Multiply RGB by the tint color, keep alpha
+    px = tinted.load()
+    for y in range(tinted.height):
+        for x in range(tinted.width):
+            a = px[x, y][3]
+            if a == 0:
+                continue
+            nr = (px[x, y][0] * r) // 255
+            ng = (px[x, y][1] * g) // 255
+            nb = (px[x, y][2] * b) // 255
+            px[x, y] = (nr, ng, nb, a)
+    return tinted
+
+
+def icon(screen: Image.Image, x: float, y: float, name: str, size: float = 24,
+         tint: tuple[int, int, int] | None = None) -> float:
+    """Composite a real Kenney PNG icon at (x, y) scaled to `size` px.
+
+    Returns the width actually rendered.  Wide glyphs (menu/view/lb/rb) get
+    ~1.45x width so they are not squished into circles.
+    """
+    base = load_icon(name)
+    # Wide glyphs: give them extra horizontal room
+    wide = name in ("xbox_menu", "xbox_view", "xbox_lb", "xbox_rb", "xbox_ls", "xbox_rs")
+    w = size * 1.45 if wide else size
+    h = size
+    img = base.resize((p(w), p(h)), Image.Resampling.LANCZOS)
+    if tint is not None:
+        img = tint_icon(name, tint).resize((p(w), p(h)), Image.Resampling.LANCZOS)
+    screen.alpha_composite(img, (p(x), p(y)))
+    return w
+
+
+# --- Drawing primitives -------------------------------------------------
 def new_screen() -> Image.Image:
     source = Image.open(BACKGROUND).convert("RGB")
     if source.size != (3840, 2160):
@@ -126,17 +210,17 @@ def rounded(screen: Image.Image, box: tuple[float, float, float, float], radius:
 
 
 def text(screen: Image.Image, x: float, y: float, value: str, size: float,
-         color: tuple[int, int, int], bold: bool = False,
+         color: tuple[int, int, int], style: str = "sans",
          anchor: str = "lt") -> None:
     if not value:
         return
     draw = ImageDraw.Draw(screen)
-    draw.text((p(x), p(y)), value, font=font(size, bold), fill=(*color, 255), anchor=anchor)
+    draw.text((p(x), p(y)), value, font=font(size, style), fill=(*color, 255), anchor=anchor)
 
 
 def text_center(screen: Image.Image, cx: float, cy: float, value: str, size: float,
-                color: tuple[int, int, int], bold: bool = False) -> None:
-    text(screen, cx, cy, value, size, color, bold, "mm")
+                color: tuple[int, int, int], style: str = "sans") -> None:
+    text(screen, cx, cy, value, size, color, style, "mm")
 
 
 def panel(screen: Image.Image, x: float, y: float, w: float, h: float,
@@ -160,11 +244,11 @@ def panel(screen: Image.Image, x: float, y: float, w: float, h: float,
 def pill(screen: Image.Image, x: float, y: float, value: str, size: float,
          fg: tuple[int, int, int], bg: tuple[int, int, int],
          max_width: float | None = None) -> float:
-    label = fit(value, size, max_width - 18 if max_width is not None else 10000, True)
-    w = measure(label, size, True) + 20
+    label = fit(value, size, max_width - 18 if max_width is not None else 10000, "bold")
+    w = measure(label, size, "bold") + 20
     h = size + 12
     rounded(screen, (x, y, x + w, y + h), h / 2, (*bg, 245))
-    text_center(screen, x + w / 2, y + h / 2, label, size, fg, True)
+    text_center(screen, x + w / 2, y + h / 2, label, size, fg, "bold")
     return w
 
 
@@ -176,24 +260,14 @@ def chevron_right(screen: Image.Image, x: float, y: float, size: float,
     draw.line(points, fill=(*color, 255), width=max(2, p(size * 0.18)), joint="curve")
 
 
-def button_glyph(screen: Image.Image, x: float, y: float, label: str, size: float = 24) -> float:
-    if len(label) == 1:
-        tint = {"A": (47, 167, 96), "B": ACCENT, "X": (77, 142, 199), "Y": (217, 170, 77)}.get(label, GOLD)
-        rounded(screen, (x, y, x + size, y + size), size / 2, (*tint, 255))
-        inset = max(2, size * 0.11)
-        rounded(screen, (x + inset, y + inset, x + size - inset, y + size - inset),
-                size / 2 - inset, (*TRACK, 245))
-        text_center(screen, x + size / 2, y + size / 2, label,
-                    max(9, size * 0.60), tint, True)
-        return size
-    h = size * 0.62
-    w = size * 1.52
-    rounded(screen, (x, y + (size - h) / 2, x + w, y + (size + h) / 2), h * 0.25,
-            (*GOLD, 255))
-    rounded(screen, (x + 2, y + (size - h) / 2 + 2, x + w - 2, y + (size + h) / 2 - 2),
-            h * 0.2, (*TRACK, 245))
-    text_center(screen, x + w / 2, y + size / 2, label, max(8, h * 0.5), GOLD, True)
-    return w
+def button_icon(screen: Image.Image, x: float, y: float, name: str,
+                size: float = 24) -> float:
+    """Draw a real Kenney Xbox Series PNG icon for a controller button.
+
+    Wide glyphs (menu/view/lb/rb/ls/rs) get ~1.45x width so they are not
+    squished into circles.
+    """
+    return icon(screen, x, y, name, size)
 
 
 def safe_base(screen: Image.Image) -> None:
@@ -202,11 +276,11 @@ def safe_base(screen: Image.Image) -> None:
     y = 54 + 15.75
     label = "Xbox Series S  |  D3D12 SM 6.4  |  1080p SDR"
     size = 22.5
-    w = measure(label, size, True) + 40
+    w = measure(label, size, "bold") + 40
     x = (WIDTH - w) / 2
     rounded(screen, (x, y, x + w, y + 45), 22, (*SURFACE, 245))
     rounded(screen, (x + 22, y, x + w - 22, y + 1), 0.5, (*GOLD, 80))
-    text_center(screen, WIDTH / 2, y + 22.5, label, size, MUTED, True)
+    text_center(screen, WIDTH / 2, y + 22.5, label, size, MUTED, "bold")
 
 
 def tab_bar(screen: Image.Image, x: float, y: float, width: float,
@@ -222,18 +296,26 @@ def tab_bar(screen: Image.Image, x: float, y: float, width: float,
             rounded(screen, (tx, y + inset, tx + tab_w, y + h - inset), 7, (*ACTIVE, 250))
             rounded(screen, (tx + 14, y + h - 5, tx + tab_w - 14, y + h - 3), 1,
                     (*ACCENT, 255))
+        # Tab headers use the Victorian-Gothic serif
         text_center(screen, tx + tab_w / 2, y + h / 2 - 1, label, size,
-                    LABEL if i == active else MUTED, i == active)
+                    LABEL if i == active else MUTED, "serif" if i == active else "sans")
     return h
 
 
-def controller_hint(screen: Image.Image, x: float, y: float, label: str, caption: str) -> float:
-    glyph_w = button_glyph(screen, x, y, label, 24)
+def controller_hint(screen: Image.Image, x: float, y: float, icon_name: str,
+                    caption: str) -> float:
+    """A controller hint: real Kenney PNG icon + label."""
+    glyph_w = button_icon(screen, x, y, icon_name, 24)
     text(screen, x + glyph_w + 7, y + 2, caption, 18, MUTED)
     return x + glyph_w + 7 + measure(caption, 18) + 18
 
 
 def hint_bar(screen: Image.Image) -> None:
+    """The single clean bottom Xbox hint bar with real button icons.
+
+    This is the ONLY hint bar on the screen — no duplicate inside the card.
+    Uses real Kenney Xbox Series PNG sprites and LS + RS naming.
+    """
     safe_x, safe_w = 96, 1728
     size = 21.5
     height = 45.15
@@ -242,8 +324,32 @@ def hint_bar(screen: Image.Image) -> None:
             (*SURFACE, 245))
     rounded(screen, (safe_x + height / 2, y, safe_x + safe_w - height / 2, y + 1),
             0.5, (*GOLD, 115))
-    label = "A Select     B Back     Menu Tabs     View Detail     L3+R3 Quick Menu"
-    text_center(screen, WIDTH / 2, y + height / 2, label, size, MUTED)
+
+    # Real Kenney icons + labels, centered
+    bar_y = y + (height - 24) / 2
+    cx = WIDTH / 2
+
+    # Compute total width to center
+    items = [
+        ("xbox_a", "Select"),
+        ("xbox_b", "Back"),
+        ("xbox_menu", "Tabs"),
+        ("xbox_view", "Detail"),
+        ("xbox_ls", "LS + RS"),
+        ("xbox_rs", "Quick Menu"),
+    ]
+    spacing = 28.0
+    total_w = 0
+    for name, label in items:
+        glyph_w = 24 * (1.45 if name in ("xbox_menu", "xbox_view", "xbox_ls", "xbox_rs") else 1.0)
+        total_w += glyph_w + 7 + measure(label, 18) + spacing
+    total_w -= spacing
+
+    x = cx - total_w / 2
+    for name, label in items:
+        glyph_w = button_icon(screen, x, bar_y, name, 24)
+        text(screen, x + glyph_w + 7, bar_y + 2, label, 18, MUTED)
+        x += glyph_w + 7 + measure(label, 18) + spacing
 
 
 def fit_row(screen: Image.Image, x: float, y: float, w: float, h: float,
@@ -262,7 +368,7 @@ def fit_row(screen: Image.Image, x: float, y: float, w: float, h: float,
     if value:
         if toggle:
             max_label = right - left - 54
-            text(screen, left, yy, fit(label, 27.5, max_label, True), 27.5, color)
+            text(screen, left, yy, fit(label, 27.5, max_label, "bold"), 27.5, color, "bold")
             sw_h, sw_w = 24, 42
             sx, sy = right - sw_w, y + (h - sw_h) / 2
             on = value.lower() in ("on", "true", "yes")
@@ -275,26 +381,26 @@ def fit_row(screen: Image.Image, x: float, y: float, w: float, h: float,
             has_chevron = not disabled
             chevron_w = 12 if has_chevron else 0
             value_right = right - chevron_w - (9 if has_chevron else 0)
-            value = fit(value, 27.5, (right - left) * 0.48, True)
-            value_w = measure(value, 27.5, True)
+            value = fit(value, 27.5, (right - left) * 0.48, "bold")
+            value_w = measure(value, 27.5, "bold")
             name_limit = value_right - value_w - left - 12
-            text(screen, left, yy, fit(label, 27.5, name_limit, True), 27.5, color)
+            text(screen, left, yy, fit(label, 27.5, name_limit, "bold"), 27.5, color, "bold")
             text(screen, value_right - value_w, yy, value, 27.5,
-                 LABEL if selected else MUTED, True)
+                 LABEL if selected else MUTED, "bold")
             if has_chevron:
                 chevron_right(screen, right - chevron_w, y + (h - chevron_w) / 2,
                               chevron_w, ACCENT if selected else DIM)
     elif primary and selected:
-        text(screen, left, yy, fit(label, 27.5, w - 140, True), 27.5, LABEL, True)
-        button_glyph(screen, right - 80, y + (h - 22) / 2, "A", 22)
-        text(screen, right - 50, yy + 3, "Run", 20, LABEL, True)
+        text(screen, left, yy, fit(label, 27.5, w - 140, "bold"), 27.5, LABEL, "bold")
+        button_icon(screen, right - 80, y + (h - 22) / 2, "xbox_a", 22)
+        text(screen, right - 50, yy + 3, "Run", 20, LABEL, "bold")
     else:
         has_chevron = not disabled and not selected
         chev_w = 12 if has_chevron else 0
-        text(screen, left, yy, fit(label, 27.5, right - left - chev_w - 12, True),
-             27.5, color, True)
+        text(screen, left, yy, fit(label, 27.5, right - left - chev_w - 12, "bold"),
+             27.5, color, "bold")
         if selected:
-            button_glyph(screen, right - 24, y + (h - 24) / 2, "A", 24)
+            button_icon(screen, right - 24, y + (h - 24) / 2, "xbox_a", 24)
         elif has_chevron:
             chevron_right(screen, right - chev_w, y + (h - chev_w) / 2, chev_w, DIM)
 
@@ -307,6 +413,7 @@ def launcher_screen(active: int, section: str, rows: list[dict[str, object]],
     safe_base(screen)
     u = 1.0
     card_w = 1260.0
+    # Generous padding >= 20-24px inside the card
     pad_x, pad_y = 34.0, 28.0
     inner_w = card_w - pad_x * 2
     row_h = 45.5
@@ -327,17 +434,19 @@ def launcher_screen(active: int, section: str, rows: list[dict[str, object]],
     panel(screen, x, y, card_w, card_h, 22)
     inner_x = x + pad_x
     yy = y + pad_y
-    text(screen, inner_x, yy, screen_title, 42, LABEL, True)
+    # "Bloodborne" uses the Victorian-Gothic Cinzel serif
+    text(screen, inner_x, yy, screen_title, 42, LABEL, "serif")
     chip_y = yy + 2
-    version_w = measure("v1.09", 18, True) + 20
-    stage_w = measure(stages, 18, True) + 20
+    version_w = measure("v1.09", 18, "bold") + 20
+    stage_w = measure(stages, 18, "bold") + 20
     pill(screen, inner_x + inner_w - version_w, chip_y, "v1.09", 18, ACCENT, ACTIVE)
     pill(screen, inner_x + inner_w - version_w - stage_w - 8, chip_y,
          stages, 18, POSITIVE, (25, 44, 32))
     yy += header_h
     yy += tab_bar(screen, inner_x, yy, inner_w, active)
     yy += 7
-    text(screen, inner_x + 4, yy, section.upper(), 18, GOLD, True)
+    # Section heading uses the serif
+    text(screen, inner_x + 4, yy, section.upper(), 18, GOLD, "serif")
     yy += section_h
     list_x, list_y = inner_x, yy
     rounded(screen, (list_x, list_y, list_x + inner_w, list_y + list_h), 14,
@@ -354,14 +463,16 @@ def launcher_screen(active: int, section: str, rows: list[dict[str, object]],
     yy += 3
     rounded(screen, (inner_x, yy, inner_x + inner_w, yy + 1), 0.5, (*GOLD, 65))
     yy += 8
+    # Footer hints inside the card use real Kenney icons
     hx = inner_x + 4
-    hx = controller_hint(screen, hx, yy, "A", "Select")
-    hx = controller_hint(screen, hx, yy, "B", "Back")
-    hx = controller_hint(screen, hx, yy, "LB", "Previous tab")
-    controller_hint(screen, hx, yy, "RB", "Next tab")
+    hx = controller_hint(screen, hx, yy, "xbox_a", "Select")
+    hx = controller_hint(screen, hx, yy, "xbox_b", "Back")
+    hx = controller_hint(screen, hx, yy, "xbox_lb", "Previous tab")
+    controller_hint(screen, hx, yy, "xbox_rb", "Next tab")
     if position:
-        text(screen, inner_x + inner_w - measure(position, 17, True) - 4,
-             y + card_h - pad_y - 20, position, 17, DIM, True)
+        text(screen, inner_x + inner_w - measure(position, 17, "bold") - 4,
+             y + card_h - pad_y - 20, position, 17, DIM, "bold")
+    # EXACTLY ONE bottom hint bar — no duplicate inside the card
     hint_bar(screen)
     return screen
 
@@ -384,7 +495,8 @@ def debug_screen() -> Image.Image:
     panel(screen, x, y, card_w, card_h, 20)
     inner_x, inner_w = x + pad_x, card_w - 2 * pad_x
     yy = y + pad_y
-    text(screen, inner_x, yy, "Xbox Debug", 42, LABEL, True)
+    # Debug heading uses the serif
+    text(screen, inner_x, yy, "Xbox Debug", 42, LABEL, "serif")
     pill(screen, inner_x + inner_w - 118, yy + 3, "LAUNCHER", 18, ACCENT, ACTIVE)
     yy += header_h
     yy += tab_bar(screen, inner_x, yy, inner_w, 6)
@@ -419,7 +531,8 @@ def debug_screen() -> Image.Image:
         fit_row(screen, inner_x, yy + 2 + i * row_h, inner_w, row_h, label, value,
                 selected=False, toggle=toggle)
     yy += action_h + 8
-    text(screen, inner_x + 4, yy, "RECENT LOADER / ERROR LOG", 18, GOLD, True)
+    # Section heading uses the serif
+    text(screen, inner_x + 4, yy, "RECENT LOADER / ERROR LOG", 18, GOLD, "serif")
     yy += 21
     log_lines = [
         "[INFO] d3d12: output plan Xbox Series S 1920x1080 SDR",
@@ -430,15 +543,17 @@ def debug_screen() -> Image.Image:
         "[INFO] storage: FutureAccessList folder grant restored",
         "[INFO] watch: 33.3 ms frame; command backlog 1 of 2",
     ]
+    # Logs use monospace
     for line in log_lines:
-        text(screen, inner_x + 4, yy, fit(line, 21.5, inner_w - 8), 21.5, DIM)
+        text(screen, inner_x + 4, yy, fit(line, 21.5, inner_w - 8, "mono"), 21.5, DIM, "mono")
         yy += log_h
     yy += 4
     rounded(screen, (inner_x, yy, inner_x + inner_w, yy + 1), 0.5, (*GOLD, 65))
     yy += 8
     hx = inner_x + 4
-    hx = controller_hint(screen, hx, yy, "A", "Run / Toggle")
-    controller_hint(screen, hx, yy, "B", "Back")
+    hx = controller_hint(screen, hx, yy, "xbox_a", "Run / Toggle")
+    controller_hint(screen, hx, yy, "xbox_b", "Back")
+    # EXACTLY ONE bottom hint bar
     hint_bar(screen)
     return screen
 
@@ -463,10 +578,11 @@ def build_contact_sheet(screens: list[tuple[str, Image.Image]]) -> None:
     sheet_h = margin + heading_h + rows * (thumb_h + label_h + gap) + margin
     sheet = Image.new("RGB", (sheet_w, sheet_h), BG)
     d = ImageDraw.Draw(sheet)
+    # Contact-sheet heading uses the Victorian-Gothic serif
     d.text((margin, 20), "BLOODBORNE XBOX  |  GATE 2 UI PREVIEWS",
-           font=ImageFont.truetype(FONT_BOLD, 30), fill=LABEL)
+           font=ImageFont.truetype(FONT_SERIF, 30), fill=LABEL)
     d.text((margin, 53), "10-foot screens · 5% safe-area layout · static 1080p design comps",
-           font=ImageFont.truetype(FONT_REGULAR, 16), fill=MUTED)
+           font=ImageFont.truetype(FONT_SANS, 16), fill=MUTED)
     for i, (label, image) in enumerate(screens):
         row, col = divmod(i, cols)
         x = margin + col * (thumb_w + gap)
@@ -476,7 +592,7 @@ def build_contact_sheet(screens: list[tuple[str, Image.Image]]) -> None:
         d.rounded_rectangle((x, y, x + thumb_w - 1, y + thumb_h - 1), radius=7,
                             outline=GOLD, width=1)
         d.text((x + 2, y + thumb_h + 6), label,
-               font=ImageFont.truetype(FONT_BOLD, 17), fill=LABEL)
+               font=ImageFont.truetype(FONT_SERIF, 17), fill=LABEL)
     OUT.mkdir(parents=True, exist_ok=True)
     sheet.save(OUT / "contact-sheet.png", format="PNG", optimize=True, compress_level=9)
 

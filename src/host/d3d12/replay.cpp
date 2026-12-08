@@ -824,10 +824,125 @@ Status Replay::UploadGlyphAtlas(const std::uint8_t* coverage, std::uint32_t widt
     return Status::kOk;
 }
 
+Status Replay::UploadIconAtlas(const std::uint8_t* coverage, std::uint32_t width,
+                               std::uint32_t height) {
+    if (device_ == nullptr || coverage == nullptr || width == 0 || height == 0) {
+        return Status::kInvalidArgument;
+    }
+    constexpr std::uint32_t kPitchAlignment = 256;
+    const std::uint32_t pitch = ((width + kPitchAlignment - 1) / kPitchAlignment) * kPitchAlignment;
+    const std::uint64_t staging_bytes = static_cast<std::uint64_t>(pitch) * height;
+
+    ComPtr<ID3D12Resource> staging;
+    const D3D12_HEAP_PROPERTIES heap = HeapProperties(D3D12_HEAP_TYPE_UPLOAD);
+    const D3D12_RESOURCE_DESC desc = BufferDesc(staging_bytes, D3D12_RESOURCE_FLAG_NONE);
+    HRESULT hr = device_->Get()->CreateCommittedResource(
+        &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        __uuidof(ID3D12Resource), reinterpret_cast<void**>(staging.GetAddressOf()));
+    if (FAILED(hr)) {
+        Log("replay: icon atlas staging buffer failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return FromHresult(hr);
+    }
+    void* mapped = nullptr;
+    if (FAILED(staging->Map(0, &kNoRead, &mapped)) || mapped == nullptr) {
+        return Status::kUnavailable;
+    }
+    auto* rows = static_cast<std::uint8_t*>(mapped);
+    for (std::uint32_t row = 0; row < height; ++row) {
+        std::memcpy(rows + static_cast<std::uint64_t>(row) * pitch,
+                    coverage + static_cast<std::uint64_t>(row) * width, width);
+    }
+
+    D3D12_RESOURCE_DESC texture{};
+    texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texture.Width = width;
+    texture.Height = height;
+    texture.DepthOrArraySize = 1;
+    texture.MipLevels = 1;
+    texture.Format = DXGI_FORMAT_R8_UNORM;
+    texture.SampleDesc.Count = 1;
+    const D3D12_HEAP_PROPERTIES default_heap = HeapProperties(D3D12_HEAP_TYPE_DEFAULT);
+    icon_atlas_.Reset();
+    hr = device_->Get()->CreateCommittedResource(
+        &default_heap, D3D12_HEAP_FLAG_NONE, &texture, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+        __uuidof(ID3D12Resource), reinterpret_cast<void**>(icon_atlas_.GetAddressOf()));
+    if (FAILED(hr)) {
+        Log("replay: icon atlas texture failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return FromHresult(hr);
+    }
+
+    D3D12_TEXTURE_COPY_LOCATION source{};
+    source.pResource = staging.Get();
+    source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    source.PlacedFootprint.Offset = 0;
+    source.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8_UNORM;
+    source.PlacedFootprint.Footprint.Width = width;
+    source.PlacedFootprint.Footprint.Height = height;
+    source.PlacedFootprint.Footprint.Depth = 1;
+    source.PlacedFootprint.Footprint.RowPitch = pitch;
+    D3D12_TEXTURE_COPY_LOCATION destination{};
+    destination.pResource = icon_atlas_.Get();
+    destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    destination.SubresourceIndex = 0;
+    command_list_->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+    (void)TransitionBarrier(icon_atlas_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    GpuSubmitRecord icon_meta{};
+    icon_meta.kind = GpuSubmitKind::kAtlas;
+    icon_meta.bytes = static_cast<std::uint64_t>(pitch) * height;
+    icon_meta.ops = 1;
+    icon_meta.tag = (static_cast<std::uint64_t>(width) << 32) | static_cast<std::uint64_t>(height);
+    const Status icon_submitted = CloseAndSubmit(icon_meta);
+    if (icon_submitted != Status::kOk) { return icon_submitted; }
+    if (!device_->WaitFor(device_->SubmittedValue())) {
+        Log("replay: the icon atlas upload's fence did not pass");
+        return device_->DeviceLost() ? Status::kDeviceLost : Status::kUnavailable;
+    }
+    staging->Unmap(0, nullptr);
+    device_->NextFrame();
+
+    if (icon_atlas_srv_.cpu.ptr == 0) {
+        icon_atlas_srv_ = AllocateCbvSrvUav();
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R8_UNORM;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    device_->Get()->CreateShaderResourceView(icon_atlas_.Get(), &srv, icon_atlas_srv_.cpu);
+    Log("replay: icon atlas %ux%u uploaded (%llu bytes, pitch %u)", width, height,
+        static_cast<unsigned long long>(staging_bytes), pitch);
+    return Status::kOk;
+}
+
 void Replay::ResetOverlay() { overlay_count_ = 0; }
 
 void Replay::AddOverlayQuad(float x, float y, float width, float height, float u0, float v0,
                             float u1, float v1, const float rgba[4]) {
+    if (overlay_count_ + 6 > overlay_capacity_ || overlay_mapped_ == nullptr) { return; }
+    auto* vertices = static_cast<OverlayVertex*>(overlay_mapped_);
+    auto push = [&](float px, float py, float tu, float tv, float texsel) {
+        OverlayVertex& vertex = vertices[overlay_count_++];
+        vertex.x = px;
+        vertex.y = py;
+        vertex.u = tu;
+        vertex.v = tv;
+        vertex.r = rgba[0];
+        vertex.g = rgba[1];
+        vertex.b = rgba[2];
+        vertex.a = rgba[3];
+        vertex.texsel = texsel;
+    };
+    push(x, y, u0, v0, 0.0f);
+    push(x + width, y, u1, v0, 0.0f);
+    push(x, y + height, u0, v1, 0.0f);
+    push(x + width, y, u1, v0, 0.0f);
+    push(x + width, y + height, u1, v1, 0.0f);
+    push(x, y + height, u0, v1, 0.0f);
+}
+
+void Replay::AddOverlayIconQuad(float x, float y, float width, float height, float u0, float v0,
+                                float u1, float v1, const float rgba[4]) {
     if (overlay_count_ + 6 > overlay_capacity_ || overlay_mapped_ == nullptr) { return; }
     auto* vertices = static_cast<OverlayVertex*>(overlay_mapped_);
     auto push = [&](float px, float py, float tu, float tv) {
@@ -840,6 +955,7 @@ void Replay::AddOverlayQuad(float x, float y, float width, float height, float u
         vertex.g = rgba[1];
         vertex.b = rgba[2];
         vertex.a = rgba[3];
+        vertex.texsel = 1.0f;
     };
     push(x, y, u0, v0);
     push(x + width, y, u1, v0);
@@ -870,9 +986,13 @@ Status Replay::DrawOverlay() {
     command_list_->SetGraphicsRootSignature(pipelines_->RootSignature(PassKind::kOverlay));
     command_list_->SetPipelineState(pso);
     command_list_->SetGraphicsRoot32BitConstants(0, 4, constants, 0);
-    const Slice& texture = atlas_srv_.gpu.ptr != 0 ? atlas_srv_ : white_srv_;
-    if (texture.gpu.ptr != 0) {
-        command_list_->SetGraphicsRootDescriptorTable(1, texture.gpu);
+    // Table 1 = glyph atlas (t0); table 2 = icon atlas (t1).
+    const Slice& glyph_texture = atlas_srv_.gpu.ptr != 0 ? atlas_srv_ : white_srv_;
+    if (glyph_texture.gpu.ptr != 0) {
+        command_list_->SetGraphicsRootDescriptorTable(1, glyph_texture.gpu);
+    }
+    if (icon_atlas_srv_.gpu.ptr != 0) {
+        command_list_->SetGraphicsRootDescriptorTable(2, icon_atlas_srv_.gpu);
     }
     const D3D12_VERTEX_BUFFER_VIEW view{overlay_vertices_->GetGPUVirtualAddress(),
                                         static_cast<UINT>(overlay_count_ * sizeof(OverlayVertex)),
