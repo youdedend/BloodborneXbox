@@ -55,7 +55,7 @@ inline constexpr int kBootGuardCrashThreshold = 2;
 // Long enough to cover device creation, the first pipeline compiles and the
 // first second of guest code; short enough that a player who opens the launcher
 // and walks away is not punished for it.
-inline constexpr double kBootGuardHealthySeconds = 20.0;
+inline constexpr double kBootGuardHealthySeconds = 30.0;
 
 // What the marker file holds. Parse is total: a truncated, empty or garbage file
 // reads as "no record", which is the same answer as a clean previous launch.

@@ -346,6 +346,11 @@ std::atomic<bool> g_controller_lost{false};
 std::mutex g_key_mu;
 std::deque<char> g_typed_chars;
 std::atomic<bbx::platform::ButtonMask> g_key_nav_edges{0};
+// Rising-edge debounce (#53): when a screen/tab transition happens, the previous
+// pad mask must be cleared so a button held through the transition does not
+// register as already-pressed on the new screen. Set this flag in SwitchTab()
+// and other transition points; the input loop exchanges it to zero each frame.
+std::atomic<bbx::platform::ButtonMask> g_pad_latch_reset{0};
 std::atomic<bool> g_key_backspace{false};
 std::atomic<bool> g_key_enter{false};
 std::atomic<bool> g_key_escape{false};
@@ -1688,6 +1693,9 @@ void SwitchTab(int delta) {
     g_session.launcher_tab = (g_session.launcher_tab + delta + bbx::platform::kLauncherTabCount) %
                              bbx::platform::kLauncherTabCount;
     (void)g_session.model.SelectTab(static_cast<bbx::platform::LauncherTab>(g_session.launcher_tab));
+    // #53 rising-edge debounce: clear the pad latch so a button held through the
+    // tab transition does not double-trigger on the new screen.
+    g_pad_latch_reset.store(static_cast<bbx::platform::ButtonMask>(-1), std::memory_order_release);
 }
 
 void SaveHunterName() {
@@ -2401,6 +2409,17 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
     std::snprintf(present_line, sizeof(present_line), "Present call %.2f ms | abort cap %llu ms",
                   static_cast<double>(g_session.present_call_ms),
                   static_cast<unsigned long long>(g_xbox_max_present_ms_abort));
+    // #47 Live D3D12 object accounting: surface counters so VRAM leaks are
+    // visible on TV without PIX.
+    char d3d12_obj_line[160];
+    if (g_session.gpu) {
+        const auto& dev = g_session.gpu->GetDeviceCounters();
+        std::snprintf(d3d12_obj_line, sizeof(d3d12_obj_line),
+                      "D3D12: %u committed, %u allocs, %u PSOs, %u heaps",
+                      dev.committed, dev.allocators, dev.psos, dev.heaps);
+    } else {
+        std::snprintf(d3d12_obj_line, sizeof(d3d12_obj_line), "D3D12: no device");
+    }
 
     std::vector<std::string> recent = bbx::platform::LogRecentLines();
     if (recent.size() > 50u) recent.erase(recent.begin(), recent.end() - 50);
@@ -2422,6 +2441,7 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
         {thread_line, frame_line},
         {present_line, phase_line},
         {submit_line, qmu_line},
+        {d3d12_obj_line, ""},
     };
     if (!g_session.model.telemetry_visible) {
         metrics.clear();
@@ -3213,17 +3233,11 @@ std::uint64_t SteadyNowNs() {
 }
 
 bool ReadAllowTearingForSwapchain() {
-    std::string text;
-    if (!bbx::platform::ReadText(bbx::platform::Local("bbxbox.ini"), text) || text.empty()) {
-        return false;  // Xbox default: vsync=1, allow_tearing=0
-    }
-    const bbx::platform::IniMap ini = bbx::platform::ParseIni(text);
-    // Legacy pre-pacing_v2 bbxbox.ini defaulted allow_tearing=1; keep tearing off
-    // until LoadSettings completes the one-time migration and a user explicitly opts in.
-    if (!bbx::platform::IniFlag(ini, "video.pacing_v2", false)) {
-        return false;
-    }
-    return bbx::platform::IniFlag(ini, "video.allow_tearing", false);
+    // #16 ALLOW_TEARING hard ban: on Xbox UWP CoreWindow swapchains, enabling
+    // DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING triggers instant 0x887A0005 →
+    // 0x887A0007 (DXGI_ERROR_DEVICE_RESET). Never enable it, regardless of ini.
+    // VSync is toggled solely via SyncInterval (1 vs 0).
+    return false;
 }
 
 bool AcquireDisplay(const winrt::Windows::UI::Core::CoreWindow& stored_window) {
@@ -3821,6 +3835,16 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                     static_cast<unsigned long long>(mem.limit_mib),
                     static_cast<unsigned long long>(mem.presents));
                 bbx::bridge::StopPadRumble();
+                // PLM Suspend hygiene (#41): trim the DXGI device to release GPU
+                // memory before the deferral completes, so Xbox OS does not
+                // terminate the app on resume.
+                if (g_session.gpu != nullptr) {
+                    const bbx::d3d12::Status trim_status = g_session.gpu->TrimDevice();
+                    if (trim_status != bbx::d3d12::Status::kOk) {
+                        bbx::platform::LogF(\"PLM suspend: device Trim() returned %s\",
+                                            bbx::d3d12::StatusName(trim_status));
+                    }
+                }
                 if (g_settings_loaded.load(std::memory_order_acquire)) {
                     SaveLayoutSettings();
                 }
@@ -4279,6 +4303,11 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
 
             // The pad is WinRT's; ignore buttons while Xbox Guide or FolderPicker has focus.
             const bool active_win = g_window_active.load(std::memory_order_acquire);
+            // #53: if a transition reset the latch, clear `previous` so held
+            // buttons do not carry into the new screen as already-pressed.
+            const bbx::platform::ButtonMask latch_reset =
+                g_pad_latch_reset.exchange(0, std::memory_order_acq_rel);
+            if (latch_reset != 0) previous = 0;
             const bbx::platform::ButtonMask held = active_win ? MaskFromPad() : 0u;
             const bbx::platform::ButtonMask pressed = active_win ? ((held & ~previous) | key_nav) : 0u;
             const bbx::platform::ButtonMask released = active_win ? (previous & ~held) : 0u;

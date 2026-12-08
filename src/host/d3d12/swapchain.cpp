@@ -266,6 +266,13 @@ Status Swapchain::Resize(const platform::OutputPlan& plan) {
     if (swapchain_ == nullptr || device_ == nullptr) { return Status::kInvalidArgument; }
     const std::uint32_t width = plan.swap_width ? plan.swap_width : width_;
     const std::uint32_t height = plan.swap_height ? plan.swap_height : height_;
+    // #50 ResizeTarget(0,0) guard: a zero-dimension resize collapses the viewport
+    // and can put the swapchain into a bad state. Never resize to 0x0.
+    if (width == 0 || height == 0) {
+        Log("swapchain: ignoring Resize(%ux%u) — zero dimension collapses the viewport",
+            width, height);
+        return Status::kOk;
+    }
     if (width == width_ && height == height_) {
         // A mode change that leaves the size alone still moves the matrix (the
         // window/panel relationship can change without the pixel count changing).

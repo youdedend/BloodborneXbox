@@ -321,6 +321,7 @@ Status Device::CreateQueuesAndFence() {
             Log("CreateCommandAllocator(%u) failed: 0x%08lX", index, static_cast<unsigned long>(hr));
             return FromHresult(hr);
         }
+        TrackCommandAllocator();
     }
     frame_fences_.fill(0);
     frame_ = 0;
@@ -365,6 +366,7 @@ Status Device::CreateDescriptorHeaps() {
                 static_cast<unsigned long>(hr));
             return FromHresult(hr);
         }
+        TrackDescriptorHeap();
         NameObject(request.heap->Get(), request.name);
         *request.stride = device_->GetDescriptorHandleIncrementSize(request.type);
     }
@@ -471,6 +473,23 @@ void Device::Destroy() {
     hang_cb_fired_.store(false, std::memory_order_release);
     watch_.Reset();
     submit_ring_.Clear();
+}
+
+Status Device::Trim() {
+    if (device_ == nullptr) { return Status::kUnavailable; }
+    // PLM Suspend hygiene (#41): IDXGIDevice3::Trim() releases GPU memory
+    // before the Suspending deferral completes. Without it, Xbox OS may
+    // terminate the app on resume instead of suspending cleanly.
+    ComPtr<IDXGIDevice3> dxgi_device;
+    const HRESULT hr = device_->QueryInterface(IID_PPV_ARGS(&dxgi_device));
+    if (FAILED(hr)) {
+        Log("dxgi: Trim() QueryInterface failed (hr=0x%08lX); skipping",
+            static_cast<unsigned long>(hr));
+        return FromHresult(hr);
+    }
+    dxgi_device->Trim();
+    Log("dxgi: Trim() called for PLM suspend");
+    return Status::kOk;
 }
 
 void Device::SetHangCallback(HangCallback cb, void* user) {

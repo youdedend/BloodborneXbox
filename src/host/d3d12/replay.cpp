@@ -128,6 +128,7 @@ Status Replay::CreateUploadRing() {
     if (FAILED(hr)) {
         Log("replay: upload ring failed: 0x%08lX", static_cast<unsigned long>(hr));
         return FromHresult(hr);
+    device_->TrackCommittedResource();
     }
     const HRESULT mapped = upload_->Map(0, &kNoRead, &upload_mapped_);
     if (FAILED(mapped)) { return FromHresult(mapped); }
@@ -145,6 +146,7 @@ Status Replay::CreateOverlayBuffer() {
     if (FAILED(hr)) {
         Log("replay: overlay vertex buffer failed: 0x%08lX", static_cast<unsigned long>(hr));
         return FromHresult(hr);
+    device_->TrackCommittedResource();
     }
     const HRESULT mapped = overlay_vertices_->Map(0, &kNoRead, &overlay_mapped_);
     if (FAILED(mapped)) { return FromHresult(mapped); }
@@ -175,6 +177,7 @@ Status Replay::CreateFrameImage(std::uint32_t width, std::uint32_t height, DxgiF
         // The present pass can still run against the atlas texture; say so.
         frame_image_.Reset();
         return FromHresult(hr);
+    device_->TrackCommittedResource();
     }
     if (frame_srv_.cpu.ptr == 0) {
         frame_srv_ = AllocateCbvSrvUav();
@@ -280,6 +283,7 @@ Status Replay::UploadFrame(const std::uint8_t* pixels, const ScanoutDesc& desc) 
             Log("replay: frame staging buffer failed: 0x%08lX", static_cast<unsigned long>(hr));
             frame_staging_.Reset();
             return FromHresult(hr);
+    device_->TrackCommittedResource();
         }
         if (FAILED(frame_staging_->Map(0, &kNoRead, &frame_staging_mapped_)) ||
             frame_staging_mapped_ == nullptr) {
@@ -321,6 +325,7 @@ Status Replay::UploadFrame(const std::uint8_t* pixels, const ScanoutDesc& desc) 
                 Log("replay: linear frame buffer failed: 0x%08lX", static_cast<unsigned long>(hr));
                 frame_linear_.Reset();
                 return FromHresult(hr);
+    device_->TrackCommittedResource();
             }
             frame_linear_bytes_ = bytes;
         }
@@ -404,6 +409,7 @@ Status Replay::CreateWhiteTexture() {
     if (FAILED(hr)) {
         Log("replay: white staging buffer failed: 0x%08lX", static_cast<unsigned long>(hr));
         return FromHresult(hr);
+    device_->TrackCommittedResource();
     }
     void* mapped = nullptr;
     if (FAILED(staging->Map(0, &kNoRead, &mapped)) || mapped == nullptr) {
@@ -431,6 +437,7 @@ Status Replay::CreateWhiteTexture() {
     if (FAILED(hr)) {
         Log("replay: white texture failed: 0x%08lX", static_cast<unsigned long>(hr));
         return FromHresult(hr);
+    device_->TrackCommittedResource();
     }
 
     ID3D12CommandAllocator* allocator = device_->FrameAllocator();
@@ -740,6 +747,7 @@ Status Replay::UploadGlyphAtlas(const std::uint8_t* coverage, std::uint32_t widt
     if (FAILED(hr)) {
         Log("replay: atlas staging buffer failed: 0x%08lX", static_cast<unsigned long>(hr));
         return FromHresult(hr);
+    device_->TrackCommittedResource();
     }
     void* mapped = nullptr;
     if (FAILED(staging->Map(0, &kNoRead, &mapped)) || mapped == nullptr) {
@@ -767,6 +775,7 @@ Status Replay::UploadGlyphAtlas(const std::uint8_t* coverage, std::uint32_t widt
     if (FAILED(hr)) {
         Log("replay: glyph atlas texture failed: 0x%08lX", static_cast<unsigned long>(hr));
         return FromHresult(hr);
+    device_->TrackCommittedResource();
     }
 
     // The copy gets its own submission, outside the frame: the atlas is uploaded
@@ -842,6 +851,7 @@ Status Replay::UploadIconAtlas(const std::uint8_t* coverage, std::uint32_t width
     if (FAILED(hr)) {
         Log("replay: icon atlas staging buffer failed: 0x%08lX", static_cast<unsigned long>(hr));
         return FromHresult(hr);
+    device_->TrackCommittedResource();
     }
     void* mapped = nullptr;
     if (FAILED(staging->Map(0, &kNoRead, &mapped)) || mapped == nullptr) {
@@ -869,6 +879,7 @@ Status Replay::UploadIconAtlas(const std::uint8_t* coverage, std::uint32_t width
     if (FAILED(hr)) {
         Log("replay: icon atlas texture failed: 0x%08lX", static_cast<unsigned long>(hr));
         return FromHresult(hr);
+    device_->TrackCommittedResource();
     }
 
     D3D12_TEXTURE_COPY_LOCATION source{};
@@ -1219,6 +1230,7 @@ Status Replay::CreateSelftestResources(std::uint32_t elements) {
     if (FAILED(hr)) {
         Log("selftest: UAV buffer failed: 0x%08lX", static_cast<unsigned long>(hr));
         return FromHresult(hr);
+    device_->TrackCommittedResource();
     }
     const D3D12_HEAP_PROPERTIES readback = HeapProperties(D3D12_HEAP_TYPE_READBACK);
     const D3D12_RESOURCE_DESC readback_desc = BufferDesc(bytes, D3D12_RESOURCE_FLAG_NONE);
@@ -1228,6 +1240,7 @@ Status Replay::CreateSelftestResources(std::uint32_t elements) {
     if (FAILED(hr)) {
         Log("selftest: readback buffer failed: 0x%08lX", static_cast<unsigned long>(hr));
         return FromHresult(hr);
+    device_->TrackCommittedResource();
     }
     selftest_descriptor_ = AllocateCbvSrvUav();
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};

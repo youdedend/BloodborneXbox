@@ -78,6 +78,25 @@ public:
     [[nodiscard]] IDXGIAdapter4* Adapter() const { return adapter_.Get(); }
     [[nodiscard]] IDXGIFactory6* Factory() const { return factory_.Get(); }
 
+    // PLM Suspend hygiene (#41): call IDXGIDevice3::Trim() to release GPU
+    // memory before the Suspending deferral completes, so Xbox OS does not
+    // terminate the app on resume. Returns kOk on success or kUnavailable if
+    // the DXGI device cannot be queried (non-fatal: the app still suspends).
+    Status Trim();
+
+    // #47 Live D3D12 object accounting: lightweight counters for committed
+    // resources, command allocators, and PSOs so VRAM leaks are visible on TV
+    // without PIX.
+    [[nodiscard]] std::uint32_t CommittedResourceCount() const { return committed_count_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint32_t CommandAllocatorCount() const { return allocator_count_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint32_t PsoCount() const { return pso_count_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint32_t DescriptorHeapCount() const { return heap_count_.load(std::memory_order_relaxed); }
+    // Called by the replay layer after each successful CreateCommittedResource.
+    void TrackCommittedResource() { committed_count_.fetch_add(1, std::memory_order_relaxed); }
+    void TrackCommandAllocator() { allocator_count_.fetch_add(1, std::memory_order_relaxed); }
+    void TrackPso() { pso_count_.fetch_add(1, std::memory_order_relaxed); }
+    void TrackDescriptorHeap() { heap_count_.fetch_add(1, std::memory_order_relaxed); }
+
     // The three descriptor heaps the frame uses, and their strides. Allocation
     // policy is `bbx_descriptors`' (portable, tested); this only owns the memory.
     [[nodiscard]] ID3D12DescriptorHeap* CbvSrvUavHeap() const { return cbv_srv_uav_heap_.Get(); }
@@ -231,6 +250,11 @@ private:
     bool uma_ = false;
     bool tearing_supported_ = false;
     std::atomic<bool> device_lost_{false};
+    // #47 Live D3D12 object accounting counters (lightweight, relaxed atomic).
+    std::atomic<std::uint32_t> committed_count_{0};
+    std::atomic<std::uint32_t> allocator_count_{0};
+    std::atomic<std::uint32_t> pso_count_{0};
+    std::atomic<std::uint32_t> heap_count_{0};
     std::shared_ptr<Budget> budget_ = std::make_shared<Budget>();
     struct RetiredRegion {
         std::uint32_t base, count;

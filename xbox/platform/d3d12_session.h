@@ -125,6 +125,19 @@ public:
     // A television mode change: re-plan, resize the swapchain, resize the HUD.
     bbx::d3d12::Status OnModeChanged(std::uint32_t window_width, std::uint32_t window_height);
 
+    // PLM Suspend hygiene (#41): call IDXGIDevice3::Trim() before completing the
+    // Suspending deferral, so Xbox OS does not terminate the app on resume.
+    bbx::d3d12::Status TrimDevice();
+
+    // #47 Live D3D12 object accounting: lightweight counters for the Debug tab.
+    struct DeviceCounters {
+        std::uint32_t committed = 0;
+        std::uint32_t allocators = 0;
+        std::uint32_t psos = 0;
+        std::uint32_t heaps = 0;
+    };
+    [[nodiscard]] DeviceCounters GetDeviceCounters() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

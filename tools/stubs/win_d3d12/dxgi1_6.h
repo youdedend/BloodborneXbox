@@ -136,6 +136,13 @@ struct DECLSPEC_UUID("3d12eda4-1416-4809-9a2b-2f7b9c60f8bf") IDXGIObject : IUnkn
     virtual HRESULT GetParent(REFIID riid, void** parent) = 0;
 };
 
+struct DECLSPEC_UUID("1df58b8b-996d-4a82-8119-93196d0fa1f1") IDXGIDevice : IDXGIObject {};
+
+struct DECLSPEC_UUID("82db6064-cb68-484f-a1ca-75509f068c6d") IDXGIDevice3 : IDXGIDevice {
+    virtual void Trim() = 0;
+    virtual HRESULT SetDeviceState(UINT state) = 0;
+};
+
 struct DECLSPEC_UUID("aec22fb8-76f3-4639-9be0-28eb43a67a2e") IDXGIAdapter : IDXGIObject {
     virtual HRESULT EnumOutputs(UINT index, void** output) = 0;
     virtual HRESULT GetDesc(DXGI_ADAPTER_DESC1* desc) = 0;

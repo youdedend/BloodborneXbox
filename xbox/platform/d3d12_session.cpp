@@ -1226,6 +1226,26 @@ bbx::d3d12::Status D3d12Session::OnModeChanged(std::uint32_t window_width,
     return status;
 }
 
+bbx::d3d12::Status D3d12Session::TrimDevice() {
+    if (impl_ == nullptr || !impl_->ready) { return d3d12::Status::kUnavailable; }
+    Impl& impl = *impl_;
+    std::lock_guard<std::mutex> glk(impl.gpu_mutex);
+    // PLM Suspend hygiene (#41): trim the DXGI device to release GPU memory
+    // before the Suspending deferral completes.
+    return impl.device.Trim();
+}
+
+D3d12Session::DeviceCounters D3d12Session::GetDeviceCounters() const {
+    DeviceCounters counters;
+    if (impl_ != nullptr && impl_->ready) {
+        counters.committed = impl_->device.CommittedResourceCount();
+        counters.allocators = impl_->device.CommandAllocatorCount();
+        counters.psos = impl_->device.PsoCount();
+        counters.heaps = impl_->device.DescriptorHeapCount();
+    }
+    return counters;
+}
+
 void D3d12Session::Destroy() {
     if (impl_ == nullptr) { return; }
     // The guest's flips go back to being dropped: the swapchain is going away.
