@@ -17,6 +17,7 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -100,10 +101,11 @@ struct D3d12Session::Impl {
 
     // Serializes batched guest GPU recording/flushing (GuestMemory, GuestCompute,
     // GuestGraphics, DescriptorRing, Budget) between the guest thread and ui-main.
-    // Never held across GPU waits or swapchain Present() calls.
+    // Never held across disk I/O, PSO compilation, GPU waits, or swapchain Present().
     mutable std::timed_mutex gpu_mutex;
     std::atomic<const char*> present_phase{"idle"};
-    std::atomic<const char*> gpu_mutex_owner{"none"};
+    mutable std::atomic<const char*> gpu_mutex_owner{"none"};
+    mutable std::atomic<bool> present_wants_gpu_mutex{false};
     std::atomic<std::uint64_t> gpu_mutex_present_skips{0};
     bool last_waitable_paced = false;
     bool last_frame_presented = false;
@@ -150,10 +152,70 @@ struct D3d12Session::Impl {
     struct ScopedOwner {
         std::atomic<const char*>& slot;
         ScopedOwner(std::atomic<const char*>& s, const char* name) : slot(s) {
-            slot.store(name, std::memory_order_relaxed);
+            slot.store(name, std::memory_order_release);
         }
-        ~ScopedOwner() { slot.store("none", std::memory_order_relaxed); }
+        ~ScopedOwner() { slot.store("none", std::memory_order_release); }
     };
+
+    static void YieldForPresentIfWaiting(const Impl& impl) {
+        // Priority handoff for ui-main: when Present() is waiting in
+        // try_lock_for(25ms), yield briefly before acquiring gpu_mutex so a
+        // tight guest upload/dispatch/draw burst can NEVER starve Present().
+        if (impl.present_wants_gpu_mutex.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+            if (impl.present_wants_gpu_mutex.load(std::memory_order_acquire)) {
+                ::Sleep(1);
+            }
+        }
+    }
+
+    struct GuestGpuLock {
+        const Impl& impl;
+        std::unique_lock<std::timed_mutex> lk;
+
+        GuestGpuLock(const Impl& i, const char* name)
+            : impl(i), lk(i.gpu_mutex, std::defer_lock) {
+            YieldForPresentIfWaiting(impl);
+            lk.lock();
+            impl.gpu_mutex_owner.store(name, std::memory_order_release);
+        }
+        ~GuestGpuLock() {
+            if (lk.owns_lock()) {
+                impl.gpu_mutex_owner.store("none", std::memory_order_release);
+            }
+        }
+        GuestGpuLock(const GuestGpuLock&) = delete;
+        GuestGpuLock& operator=(const GuestGpuLock&) = delete;
+    };
+
+    static void UnlockComputeGpuMutex(void* user) {
+        Impl& impl = *static_cast<Impl*>(user);
+        impl.gpu_mutex_owner.store("none", std::memory_order_release);
+        impl.gpu_mutex.unlock();
+    }
+    static void RelockComputeGpuMutex(void* user) {
+        Impl& impl = *static_cast<Impl*>(user);
+        YieldForPresentIfWaiting(impl);
+        impl.gpu_mutex.lock();
+        impl.gpu_mutex_owner.store("Dispatch", std::memory_order_release);
+        impl.FlushMemoryLocked();
+        impl.FlushGraphicsLocked();
+    }
+    static void UnlockGraphicsGpuMutex(void* user) {
+        Impl& impl = *static_cast<Impl*>(user);
+        impl.gpu_mutex_owner.store("none", std::memory_order_release);
+        impl.gpu_mutex.unlock();
+    }
+    static void RelockGraphicsGpuMutex(void* user) {
+        Impl& impl = *static_cast<Impl*>(user);
+        YieldForPresentIfWaiting(impl);
+        impl.gpu_mutex.lock();
+        impl.gpu_mutex_owner.store("Draw", std::memory_order_release);
+        impl.FlushMemoryLocked();
+        impl.FlushComputeLocked();
+    }
+
+    static constexpr std::size_t kGuestUploadYieldSliceBytes = 4u * 1024u * 1024u;
 
     // The binding's hooks. Each one is the device's own answer, or a plain false
     // when the thing it names does not exist: a null hook is never installed.
@@ -161,8 +223,7 @@ struct D3d12Session::Impl {
     static std::uint64_t FenceCompleted(void* user) { return static_cast<Impl*>(user)->device.CompletedValue(); }
     static std::uint64_t FenceSignal(void* user) {
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-        ScopedOwner own(impl.gpu_mutex_owner, "FenceSignal");
+        GuestGpuLock lk(impl, "FenceSignal");
         impl.FlushAllLocked();
         // FlushAllLocked() calls ExecuteAndSignal() whenever any memory, compute,
         // or graphics batch had pending ops. When no command list was open, return
@@ -177,8 +238,7 @@ struct D3d12Session::Impl {
         // gpu_mutex so the UI thread is never blocked on a guest GPU wait.
         Impl& impl = *static_cast<Impl*>(user);
         {
-            std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-            ScopedOwner own(impl.gpu_mutex_owner, "FenceWait_Flush");
+            GuestGpuLock lk(impl, "FenceWait_Flush");
             impl.FlushAllLocked();
         }
         while (true) {
@@ -190,28 +250,44 @@ struct D3d12Session::Impl {
     }
 
     static bool MemWrite(void* user, std::uint64_t va, const void* data, std::size_t bytes) {
-        if (va == 0 || va == ~0ull || data == nullptr || bytes == 0) return false;
+        if (va == 0 || va == ~0ull || data == nullptr || bytes == 0 || bytes % 4 != 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-        ScopedOwner own(impl.gpu_mutex_owner, "MemWrite");
-        impl.FlushComputeLocked();
-        impl.FlushGraphicsLocked();
-        return impl.guest_memory.WriteGuest(impl.guest_plan.table, va, data, bytes) == d3d12::Status::kOk;
+        const auto* src = static_cast<const std::uint8_t*>(data);
+        std::size_t done = 0;
+        while (done < bytes) {
+            const std::size_t chunk = std::min<std::size_t>(bytes - done, kGuestUploadYieldSliceBytes);
+            GuestGpuLock lk(impl, "MemWrite");
+            impl.FlushComputeLocked();
+            impl.FlushGraphicsLocked();
+            if (impl.guest_memory.WriteGuest(impl.guest_plan.table, va + done, src + done, chunk) !=
+                d3d12::Status::kOk) {
+                return false;
+            }
+            done += chunk;
+        }
+        return true;
     }
     static bool MemFill(void* user, std::uint64_t va, std::uint32_t value, std::size_t bytes) {
-        if (va == 0 || va == ~0ull || bytes == 0) return false;
+        if (va == 0 || va == ~0ull || bytes == 0 || bytes % 4 != 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-        ScopedOwner own(impl.gpu_mutex_owner, "MemFill");
-        impl.FlushComputeLocked();
-        impl.FlushGraphicsLocked();
-        return impl.guest_memory.FillGuest(impl.guest_plan.table, va, value, bytes) == d3d12::Status::kOk;
+        std::size_t done = 0;
+        while (done < bytes) {
+            const std::size_t chunk = std::min<std::size_t>(bytes - done, kGuestUploadYieldSliceBytes);
+            GuestGpuLock lk(impl, "MemFill");
+            impl.FlushComputeLocked();
+            impl.FlushGraphicsLocked();
+            if (impl.guest_memory.FillGuest(impl.guest_plan.table, va + done, value, chunk) !=
+                d3d12::Status::kOk) {
+                return false;
+            }
+            done += chunk;
+        }
+        return true;
     }
     static bool MemCopy(void* user, std::uint64_t dst, std::uint64_t src, std::size_t bytes) {
         if (dst == 0 || dst == ~0ull || src == 0 || src == ~0ull || bytes == 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-        ScopedOwner own(impl.gpu_mutex_owner, "MemCopy");
+        GuestGpuLock lk(impl, "MemCopy");
         impl.FlushComputeLocked();
         impl.FlushGraphicsLocked();
         return impl.guest_memory.CopyGuest(impl.guest_plan.table, dst, src, bytes) == d3d12::Status::kOk;
@@ -219,8 +295,7 @@ struct D3d12Session::Impl {
     static bool ReadGuest(void* user, std::uint64_t va, void* out, std::size_t bytes) {
         if (va == 0 || va == ~0ull || out == nullptr || bytes == 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-        ScopedOwner own(impl.gpu_mutex_owner, "ReadGuest");
+        GuestGpuLock lk(impl, "ReadGuest");
         impl.FlushAllLocked();
         return impl.guest_memory.ReadGuest(impl.guest_plan.table, va, out, bytes) == d3d12::Status::kOk;
     }
@@ -228,57 +303,64 @@ struct D3d12Session::Impl {
     // and dispatches, plus graphics shader creation notes and draw execution.
     static std::uint64_t DispatchKey(void* user, const GpuDispatch& d) {
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-        ScopedOwner own(impl.gpu_mutex_owner, "DispatchKey");
+        // Load bbx_shaders.cache + bbx_shaders.paths outside gpu_mutex so disk/USB
+        // I/O never stalls Present().
+        impl.guest_compute.EnsureCacheLoaded();
+        GuestGpuLock lk(impl, "DispatchKey");
         return impl.guest_compute.KeyFor(d);
     }
     static bool Dispatch(void* user, std::uint64_t key, const GpuDispatch& d) {
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-        ScopedOwner own(impl.gpu_mutex_owner, "Dispatch");
+        // Load cache, inflate DXIL, and compile cold compute PSOs OUTSIDE gpu_mutex
+        // (ID3D12Device::CreateComputePipelineState is free-threaded).
+        impl.guest_compute.EnsureCacheLoaded();
+        impl.guest_compute.WarmPso(key);
+        GuestGpuLock lk(impl, "Dispatch");
         impl.FlushMemoryLocked();
         impl.FlushGraphicsLocked();
         return impl.guest_compute.Run(key, d);
     }
     static void NoteShaderCreated(void* user, int stage, const std::uint8_t* container, std::size_t size) {
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-        ScopedOwner own(impl.gpu_mutex_owner, "NoteShader");
+        // Pure CPU container decode + ConsoleStageKeyOf hash (guarded by noted_mutex);
+        // runs completely outside gpu_mutex.
         impl.guest_graphics.NoteShaderCreated(stage, container, size);
     }
     static bool Draw(void* user, const GpuDraw& d, const d3d12::DrawIdentity& identity) {
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-        ScopedOwner own(impl.gpu_mutex_owner, "Draw");
+        // Ensure bbx_shaders.cache + bbx_shaders.paths are loaded outside gpu_mutex;
+        // cold graphics PSO compilation inside GuestGraphics::Draw also unlocks
+        // gpu_mutex via UnlockGraphicsGpuMutex / RelockGraphicsGpuMutex.
+        impl.guest_compute.EnsureCacheLoaded();
+        GuestGpuLock lk(impl, "Draw");
         impl.FlushMemoryLocked();
         impl.FlushComputeLocked();
         return impl.guest_graphics.Draw(d, identity);
     }
     static bool ClearView(void* user, const d3d12::DecodedClearView& view, bool apply, bool* out_created) {
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-        ScopedOwner own(impl.gpu_mutex_owner, "ClearView");
+        GuestGpuLock lk(impl, "ClearView");
         impl.FlushMemoryLocked();
         impl.FlushComputeLocked();
         return impl.guest_graphics.ClearView(view, apply, out_created);
     }
     static bool ClearTarget(void* user, std::uint64_t va, std::uint32_t value, std::size_t bytes) {
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
+        GuestGpuLock lk(impl, "ClearTarget");
         impl.FlushMemoryLocked();
         impl.FlushComputeLocked();
         return impl.guest_graphics.ClearTargetAt(va, value, bytes);
     }
     static bool CopyTarget(void* user, std::uint64_t dst_va, std::uint64_t src_va, std::size_t bytes) {
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
+        GuestGpuLock lk(impl, "CopyTarget");
         impl.FlushMemoryLocked();
         impl.FlushComputeLocked();
         return impl.guest_graphics.CopyTarget(dst_va, src_va, bytes);
     }
     static void ForgetRegion(void* user, std::uint64_t lo, std::uint64_t hi) {
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
+        GuestGpuLock lk(impl, "ForgetRegion");
         impl.FlushComputeLocked();
         impl.FlushGraphicsLocked();
         impl.guest_compute.InvalidatePrograms(lo, hi);
@@ -290,22 +372,28 @@ struct D3d12Session::Impl {
         // flushing graphics/compute queues.
         if (va == 0 || va == ~0ull || bytes == 0 || bytes > (~0ull - va)) return;
         Impl& impl = *static_cast<Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
-        ScopedOwner own(impl.gpu_mutex_owner, "TextureWritten");
+        if (hle_kernel_va_mapped(va, bytes) && (bytes % 4 == 0)) {
+            const auto* src = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va));
+            std::size_t done = 0;
+            while (done < bytes) {
+                const std::size_t chunk = std::min<std::size_t>(bytes - done, kGuestUploadYieldSliceBytes);
+                GuestGpuLock lk(impl, "TextureWritten");
+                impl.FlushComputeLocked();
+                impl.FlushGraphicsLocked();
+                (void)impl.guest_memory.WriteGuest(impl.guest_plan.table, va + done, src + done, chunk);
+                done += chunk;
+            }
+        }
+        GuestGpuLock lk(impl, "TextureWritten");
         impl.FlushComputeLocked();
         impl.FlushGraphicsLocked();
-        if (hle_kernel_va_mapped(va, bytes)) {
-            (void)impl.guest_memory.WriteGuest(
-                impl.guest_plan.table, va,
-                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
-        }
         impl.guest_compute.InvalidatePrograms(va, va + bytes);
         impl.guest_graphics.InvalidatePrograms(va, va + bytes);
     }
     static bool MemoryGlance(void* user, GpuMemoryGlance* out) {
         if (out == nullptr) return false;
         const Impl& impl = *static_cast<const Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
+        GuestGpuLock lk(impl, "MemoryGlance");
         const d3d12::Budget& b = impl.device.Memory();
         out->vram = b.used();
         out->cache = b.used_by(d3d12::Owner::kShaderTools) + b.used_by(d3d12::Owner::kHeaps);
@@ -316,7 +404,7 @@ struct D3d12Session::Impl {
     }
     static std::string MemoryBudgetReport(void* user) {
         const Impl& impl = *static_cast<const Impl*>(user);
-        std::lock_guard<std::timed_mutex> lk(impl.gpu_mutex);
+        GuestGpuLock lk(impl, "MemoryBudgetReport");
         return impl.device.DescribeMemory();
     }
     static std::string DeviceIdentity(void* user) {
@@ -658,6 +746,8 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
             LogMessage(Level::kWarn, "d3d12: guest compute not created (%s): dispatches will be refused",
                        d3d12::StatusName(compute));
         } else {
+            impl.guest_compute.SetGpuMutexHooks(
+                &impl, &Impl::UnlockComputeGpuMutex, &Impl::RelockComputeGpuMutex);
             std::string line = impl.guest_compute.Report();
             for (char& c : line) {
                 if (c == '\n') c = ' ';
@@ -670,6 +760,8 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
                 LogMessage(Level::kWarn, "d3d12: guest graphics not created (%s): draws will be refused",
                            d3d12::StatusName(graphics));
             } else {
+                impl.guest_graphics.SetGpuMutexHooks(
+                    &impl, &Impl::UnlockGraphicsGpuMutex, &Impl::RelockGraphicsGpuMutex);
                 LogMessage(Level::kInfo, "d3d12: %s", impl.guest_graphics.Report().c_str());
             }
         }
@@ -807,28 +899,41 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     }
 
     // Acquire gpu_mutex ONCE before touching impl.replay, command_list_,
-    // swapchain_, or any guest GPU state. If a guest thread holds gpu_mutex
-    // >25 ms (e.g. cold PSO compile or heavy command batch), NEVER fall through
-    // to BeginFrame / DrawPresent / DrawOverlay / EndFrame concurrently with the
+    // swapchain_, or any guest GPU state. Signal `present_wants_gpu_mutex` so
+    // any tight guest burst yields immediately between commands/slices. If a
+    // guest thread still holds gpu_mutex >25 ms, NEVER fall through to
+    // BeginFrame / DrawPresent / DrawOverlay / EndFrame concurrently with the
     // guest thread: return kOk immediately (last_frame_presented = false) so
     // ui-main keeps pumping CoreWindow events and updating its watchdog heartbeat.
     impl.present_phase.store("WaitGpuMutex", std::memory_order_relaxed);
     std::unique_lock<std::timed_mutex> glk(impl.gpu_mutex, std::defer_lock);
-    if (!glk.try_lock_for(std::chrono::milliseconds(25))) {
-        impl.last_waitable_paced = true;
-        const std::uint64_t skips =
-            impl.gpu_mutex_present_skips.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (skips <= 4 || (skips & (skips - 1)) == 0) {
-            LogMessage(Level::kInfo,
-                       "d3d12: Present skipped; gpu_mutex busy >25 ms (guest batch/PSO active, skips=%llu)",
-                       static_cast<unsigned long long>(skips));
+    {
+        struct ScopedPresentWant {
+            std::atomic<bool>& flag;
+            explicit ScopedPresentWant(std::atomic<bool>& f) : flag(f) {
+                flag.store(true, std::memory_order_release);
+            }
+            ~ScopedPresentWant() { flag.store(false, std::memory_order_release); }
+        } want_gpu(impl.present_wants_gpu_mutex);
+
+        if (!glk.try_lock_for(std::chrono::milliseconds(25))) {
+            impl.last_waitable_paced = true;
+            const char* holder = impl.gpu_mutex_owner.load(std::memory_order_acquire);
+            const std::uint64_t skips =
+                impl.gpu_mutex_present_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (skips <= 4 || (skips & (skips - 1)) == 0) {
+                LogMessage(Level::kInfo,
+                           "d3d12: Present skipped; gpu_mutex busy >25 ms (owner=%s, skips=%llu)",
+                           holder != nullptr ? holder : "none",
+                           static_cast<unsigned long long>(skips));
+            }
+            impl.present_phase.store("idle", std::memory_order_relaxed);
+            (void)impl.device.SampleHealth();
+            if (impl.device.Halted()) {
+                return d3d12::Status::kDeviceLost;
+            }
+            return d3d12::Status::kOk;
         }
-        impl.present_phase.store("idle", std::memory_order_relaxed);
-        (void)impl.device.SampleHealth();
-        if (impl.device.Halted()) {
-            return d3d12::Status::kDeviceLost;
-        }
-        return d3d12::Status::kOk;
     }
 
     struct PresentPhaseReset {
@@ -1053,7 +1158,7 @@ void D3d12Session::SubmitGuestFrame(const bbx::platform::GuestFrame& frame) {
     // target, skip the 8 MiB CPU memcpy + staging upload + UntileCs dispatch.
     bool use_direct = false;
     if (frame.display_va != 0) {
-        std::lock_guard<std::timed_mutex> glk(impl_->gpu_mutex);
+        Impl::GuestGpuLock glk(*impl_, "SubmitGuestFrame");
         use_direct = impl_->guest_graphics.HasRenderedTarget(frame.display_va, frame.width, frame.height);
     }
     if (use_direct) {
@@ -1112,7 +1217,9 @@ bool D3d12Session::WaitForGuestFrame(std::uint32_t timeout_ms) {
 
 void D3d12Session::PrewarmShaders() {
     if (impl_ == nullptr || !impl_->ready) { return; }
-    std::lock_guard<std::timed_mutex> glk(impl_->gpu_mutex);
+    // Load bbx_shaders.cache + bbx_shaders.paths and launch background compute
+    // PSO workers completely OUTSIDE gpu_mutex so reading the ~226 MiB cache
+    // from USB E:\ never blocks Present() or trips the 3,500 ms watchdog.
     impl_->guest_compute.EnsureCacheLoaded();
 }
 
@@ -1247,6 +1354,7 @@ bbx::d3d12::Status D3d12Session::OnModeChanged(std::uint32_t window_width,
     // Wait for all pending GPU work before releasing/resizing swapchain buffers.
     {
         std::lock_guard<std::timed_mutex> glk(impl.gpu_mutex);
+        Impl::ScopedOwner own(impl.gpu_mutex_owner, "OnModeChanged");
         impl.FlushAllLocked();
     }
     (void)impl.device.WaitIdle();
@@ -1269,6 +1377,7 @@ bbx::d3d12::Status D3d12Session::TrimDevice() {
     if (impl_ == nullptr || !impl_->ready) { return d3d12::Status::kUnavailable; }
     Impl& impl = *impl_;
     std::lock_guard<std::timed_mutex> glk(impl.gpu_mutex);
+    Impl::ScopedOwner own(impl.gpu_mutex_owner, "TrimDevice");
     // PLM Suspend hygiene (#41): trim the DXGI device to release GPU memory
     // before the Suspending deferral completes.
     return impl.device.Trim();
@@ -1297,6 +1406,7 @@ void D3d12Session::Destroy() {
     d3d12::SetGuestGpuBinding(nullptr);
     {
         std::lock_guard<std::timed_mutex> glk(impl_->gpu_mutex);
+        Impl::ScopedOwner own(impl_->gpu_mutex_owner, "Destroy");
         impl_->FlushAllLocked();
     }
     (void)impl_->device.WaitIdle();

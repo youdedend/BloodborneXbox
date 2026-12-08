@@ -608,7 +608,7 @@ run has to show before "boots" may be written down.
 
 ## Verified here (build machine)
 
-* **485 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
+* **486 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
   stream, untile, precompile, barriers, dump layout, ini, launcher, chords/keyboard, overlay, spill,
   guest-memory ledger (W^X), caps, PSO cache, tessellation policy, display plan, the shader manifest,
   the GPU-progress watch (`tests/gpu_watch_test.cpp`: stall, hang, idle-is-not-silence, the present

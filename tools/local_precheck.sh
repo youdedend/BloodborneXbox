@@ -411,6 +411,48 @@ if [ ! -f src/host/d3d12/bbx_psocache.cpp ] || [ ! -f src/host/d3d12/bbx_psocach
   fail "the PSO LRU is missing"
 fi
 
+# --- 6b. gpu_mutex never held across cache I/O or PSO builds, 100% owner-tagged
+if python3 - <<'PY'
+import re, sys
+from pathlib import Path
+
+sess = Path("xbox/platform/d3d12_session.cpp").read_text(encoding="utf-8")
+comp = Path("xbox/platform/guest_compute.cpp").read_text(encoding="utf-8")
+gfx  = Path("xbox/platform/guest_graphics.cpp").read_text(encoding="utf-8")
+main = Path("xbox/platform/main.cpp").read_text(encoding="utf-8")
+
+# 1. PrewarmShaders() must NEVER lock gpu_mutex.
+m = re.search(r"void\s+D3d12Session::PrewarmShaders\s*\([^)]*\)\s*\{([^}]*)\}", sess, re.S)
+if not m or re.search(r"\b(lock_guard|unique_lock|GuestGpuLock)\b", m.group(1)):
+    print("PrewarmShaders() must not lock gpu_mutex during shader cache disk I/O", file=sys.stderr)
+    sys.exit(1)
+
+# 2. Every std::lock_guard<std::timed_mutex> in d3d12_session.cpp must set ScopedOwner on the next line.
+lines = sess.splitlines()
+for idx, line in enumerate(lines):
+    if "std::lock_guard<std::timed_mutex>" in line:
+        window = "\n".join(lines[idx:idx+3])
+        if "ScopedOwner" not in window:
+            print(f"Untagged gpu_mutex lock_guard at d3d12_session.cpp:{idx+1}", file=sys.stderr)
+            sys.exit(1)
+
+# 3. Cold compute/graphics PSO compilation must release gpu_mutex and prewarm must yield per PSO.
+if "std::this_thread::yield();" not in comp or "WarmPso(" not in sess:
+    print("GuestCompute prewarm must yield per PSO and Dispatch must call WarmPso outside gpu_mutex", file=sys.stderr)
+    sys.exit(1)
+if "unlock_gpu_mutex(" not in gfx or "relock_gpu_mutex(" not in gfx:
+    print("GuestGraphics::EnsureGraphicsPso must release gpu_mutex around CreateGraphicsPipelineState", file=sys.stderr)
+    sys.exit(1)
+
+# 4. Hard 3,500 ms console-protection watchdog ceiling must stay intact.
+if "threshold_ms = 3500;" not in main or "threshold_ms = 10000" in main:
+    print("Watchdog ceiling in xbox/platform/main.cpp must remain 3,500 ms", file=sys.stderr)
+    sys.exit(1)
+PY
+then :; else
+  fail "gpu_mutex / watchdog regression check failed"
+fi
+
 if [ "$status" -eq 0 ]; then
   note "PASS"
 else

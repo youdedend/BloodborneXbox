@@ -858,12 +858,10 @@ public:
                   }
 
                   // 4. 100% lock-free UI heartbeat & present stall check.
-                  //    While the GPU is idle (0 outstanding submissions) the
-                  //    threshold is raised to 10,000 ms: a guest thread can
-                  //    legitimately hold gpu_mutex for seconds during cold PSO
-                  //    compilation, and killing Bloodborne for that would be
-                  //    a false positive. When the GPU has outstanding work,
-                  //    the 3,000 ms cap applies as before.
+                  //    Disk/USB shader-cache I/O and cold PSO compilation run
+                  //    outside gpu_mutex, so Present() acquires gpu_mutex within
+                  //    1 frame while the hard 3,500 ms console-protection ceiling
+                  //    remains intact (3,000 ms when GPU work is outstanding).
                   const bool visible = g_app_visible.load(std::memory_order_acquire);
                   if (guest_active && visible) {
                       if (!ui_armed) {

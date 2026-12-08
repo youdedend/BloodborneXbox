@@ -585,3 +585,28 @@ TEST(GpuFrameDiagIncludesQueueMutexAndRawDxgiSplit) {
     CHECK(line.find("end_frame split submit 58 ms + dxgi 1635 ms (qmu 12 ms + call 1623 ms)") !=
           std::string::npos);
 }
+
+TEST(EvaluateUiPresentWatchdogIdleCeiling3500Ms) {
+    using bbx::d3d12::EvaluateUiPresentWatchdog;
+
+    // Hard 3,500 ms console-protection ceiling when GPU is idle:
+    // 3,500 ms is allowed; 3,501 ms (and the live 3,656 ms stall seen when
+    // PrewarmShaders held gpu_mutex across USB I/O) MUST trip cleanly.
+    const auto at_ceiling = EvaluateUiPresentWatchdog(46000, 46000, 42500, 10000, 3500);
+    CHECK(!at_ceiling.stalled);
+    CHECK(at_ceiling.present_silent_ms == 3500u);
+
+    const auto over_ceiling = EvaluateUiPresentWatchdog(46001, 46001, 42500, 10000, 3500);
+    CHECK(over_ceiling.stalled);
+    CHECK(!over_ceiling.ui_stalled);
+    CHECK(over_ceiling.present_stalled);
+    CHECK(over_ceiling.present_silent_ms == 3501u);
+
+    // With shader-cache I/O and PSO compilation outside gpu_mutex, a brief
+    // 25 ms try_lock_for skip followed by immediate next-frame present stays
+    // orders of magnitude below 3,500 ms.
+    const auto next_frame = EvaluateUiPresentWatchdog(42542, 42542, 42500, 10000, 3500);
+    CHECK(!next_frame.stalled);
+    CHECK(next_frame.present_silent_ms == 42u);
+}
+

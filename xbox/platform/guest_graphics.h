@@ -72,9 +72,13 @@ public:
     void Destroy();
     [[nodiscard]] bool Ready() const;
 
+    using GpuMutexHook = void (*)(void*);
+    void SetGpuMutexHooks(void* user, GpuMutexHook unlock_fn, GpuMutexHook relock_fn);
+
     // host_gpu_note_shader_created hook: parses a Sony Shdr container (stage 0
     // = VS, 1 = PS), applies shader_patch_apply, and computes the exact
-    // bake-identical ConsoleStageKeyOf hash before the first draw.
+    // bake-identical ConsoleStageKeyOf hash before the first draw. Internally
+    // synchronized via `noted_mutex` so it runs completely outside `gpu_mutex`.
     void NoteShaderCreated(int stage, const std::uint8_t* container, std::size_t size);
 
     // host_gpu_draw hook: resolves cached vs_6_4 and ps_6_4 DXIL blobs, builds

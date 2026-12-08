@@ -32,10 +32,12 @@
 #include "xbox/platform/guest_graphics.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -498,8 +500,16 @@ struct GuestGraphics::Impl {
     std::vector<RetiredTarget> retired_targets;
     std::uint64_t target_use_seq = 0;
 
+    void* gpu_mutex_ctx = nullptr;
+    GuestGraphics::GpuMutexHook unlock_gpu_mutex = nullptr;
+    GuestGraphics::GpuMutexHook relock_gpu_mutex = nullptr;
+
     // Shader analysis caches: container-noted keys (exact bake match) +
     // extracted guest programs + fallback register-derived stage keys.
+    // `noted_by_hash` is guarded by `noted_mutex` so `NoteShaderCreated()` runs
+    // completely outside `gpu_mutex` during multi-thousand-shader boot bursts.
+    mutable std::mutex noted_mutex;
+    std::atomic<std::uint64_t> shaders_noted_atomic{0};
     std::unordered_map<NotedKey, NotedShader, NotedKeyHash> noted_by_hash;
     std::unordered_map<std::uint64_t, ExtractedProgram> programs;
     std::unordered_map<FallbackKey, std::uint64_t, FallbackKeyHash> fallback_keys;
@@ -1267,17 +1277,46 @@ struct GuestGraphics::Impl {
         return computed;
     }
 
-    ID3D12PipelineState* EnsureGraphicsPso(const PsoKey& pso_key, const std::vector<std::uint8_t>& vs_dxil,
-                                           const std::vector<std::uint8_t>& ps_dxil, std::uint32_t vs_elements,
+    ID3D12PipelineState* EnsureGraphicsPso(const PsoKey& pso_key, const d3d12::BakedBlob& vs_blob,
+                                           const d3d12::BakedBlob& ps_blob, std::uint32_t vs_elements,
                                            const DrawIdentity& id, const DrawTopologyInfo& topo) {
         const PsoMapKey map_key{pso_key.lo, pso_key.hi};
         if (const auto it = pso_objects.find(map_key); it != pso_objects.end()) {
             (void)psos->Acquire(pso_key, ++clock);
             return it->second;
         }
+        if (device == nullptr || device->Get() == nullptr || root == nullptr) {
+            return nullptr;
+        }
+        ID3D12Device* const dev_ptr = device->Get();
+        ID3D12RootSignature* const root_ptr = root;
+        std::vector<std::uint8_t> vs_dxil(vs_blob.raw_size);
+        std::vector<std::uint8_t> ps_dxil(ps_blob.raw_size);
+        bool inflate_ok = false;
+        ID3D12PipelineState* pso = nullptr;
+        HRESULT hr = E_FAIL;
+        std::uint64_t pso_elapsed_us = 0;
 
+        // Release gpu_mutex across zlib Inflate + free-threaded
+        // ID3D12Device::CreateGraphicsPipelineState so cold PSO compilation
+        // NEVER stalls D3d12Session::Present() or triggers the 3,500 ms watchdog.
+        {
+            if (unlock_gpu_mutex != nullptr && relock_gpu_mutex != nullptr) {
+                unlock_gpu_mutex(gpu_mutex_ctx);
+            }
+            struct ScopedRelock {
+                Impl& self;
+                ~ScopedRelock() {
+                    if (self.unlock_gpu_mutex != nullptr && self.relock_gpu_mutex != nullptr) {
+                        self.relock_gpu_mutex(self.gpu_mutex_ctx);
+                    }
+                }
+            } relock{*this};
+
+            inflate_ok = Inflate(vs_blob, &vs_dxil) && Inflate(ps_blob, &ps_dxil);
+            if (inflate_ok) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-        desc.pRootSignature = root;
+        desc.pRootSignature = root_ptr;
         desc.VS.pShaderBytecode = vs_dxil.data();
         desc.VS.BytecodeLength = vs_dxil.size();
         desc.PS.pShaderBytecode = ps_dxil.data();
@@ -1407,15 +1446,29 @@ struct GuestGraphics::Impl {
         desc.SampleDesc.Count = 1;
         desc.SampleDesc.Quality = 0;
 
-        ID3D12PipelineState* pso = nullptr;
         // Timed: a first draw whose PSO build costs 120 ms inside the driver is a
         // frame the TV noticed, and the frame diagnostic names it.
         const auto pso_started = std::chrono::steady_clock::now();
-        const HRESULT hr = device->Get()->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
-        last_pso_us = static_cast<std::uint64_t>(
+        hr = dev_ptr->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
+        pso_elapsed_us = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - pso_started)
                 .count());
+            }
+        }
+
+        if (device == nullptr || device->Halted()) {
+            if (pso != nullptr) pso->Release();
+            ++counts.halted;
+            return nullptr;
+        }
+        if (!inflate_ok) {
+            if (pso != nullptr) pso->Release();
+            ++counts.bad_blob;
+            return nullptr;
+        }
+        last_pso_us = pso_elapsed_us;
+        diag_pso_us.store(pso_elapsed_us, std::memory_order_relaxed);
         if (FAILED(hr) || pso == nullptr) {
             ++counts.bad_pso;
             failed_psos.insert(map_key);
@@ -1424,6 +1477,11 @@ struct GuestGraphics::Impl {
                            static_cast<unsigned long>(hr), static_cast<unsigned long long>(pso_key.lo));
             }
             return nullptr;
+        }
+        if (const auto it = pso_objects.find(map_key); it != pso_objects.end()) {
+            pso->Release();
+            (void)psos->Acquire(pso_key, ++clock);
+            return it->second;
         }
         ++counts.created_psos;
         const std::uint64_t estimated_bytes = static_cast<std::uint64_t>(vs_dxil.size() + ps_dxil.size() + 65536);
@@ -1694,13 +1752,20 @@ void GuestGraphics::Destroy() {
     impl.rtv_heap.Reset();
     impl.dsv_heap.Reset();
     impl.null_rtv_cpu = {};
-    impl.noted_by_hash.clear();
+    {
+        std::lock_guard<std::mutex> lk(impl.noted_mutex);
+        impl.noted_by_hash.clear();
+        impl.shaders_noted_atomic.store(0, std::memory_order_relaxed);
+    }
     impl.programs.clear();
     impl.fallback_keys.clear();
     impl.batch_retired_slices.clear();
     for (Impl::StageBindState& st : impl.stage_state) {
         st = Impl::StageBindState{};
     }
+    impl.gpu_mutex_ctx = nullptr;
+    impl.unlock_gpu_mutex = nullptr;
+    impl.relock_gpu_mutex = nullptr;
     impl.device = nullptr;
     impl.pipelines = nullptr;
     impl.memory = nullptr;
@@ -1710,6 +1775,13 @@ void GuestGraphics::Destroy() {
 }
 
 bool GuestGraphics::Ready() const { return impl_ != nullptr && impl_->root != nullptr; }
+
+void GuestGraphics::SetGpuMutexHooks(void* user, GpuMutexHook unlock_fn, GpuMutexHook relock_fn) {
+    if (impl_ == nullptr) return;
+    impl_->gpu_mutex_ctx = user;
+    impl_->unlock_gpu_mutex = unlock_fn;
+    impl_->relock_gpu_mutex = relock_fn;
+}
 
 void GuestGraphics::NoteShaderCreated(int /*creator*/, const std::uint8_t* container, std::size_t size) {
     if (impl_ == nullptr || container == nullptr || size < 16) return;
@@ -1743,7 +1815,10 @@ void GuestGraphics::NoteShaderCreated(int /*creator*/, const std::uint8_t* conta
         reinterpret_cast<const std::uint8_t*>(words.data()), words.size() * sizeof(std::uint32_t)));
 
     const NotedKey hash_key{norm_stage, prog_hash};
-    if (impl.noted_by_hash.find(hash_key) != impl.noted_by_hash.end()) return;
+    {
+        std::lock_guard<std::mutex> lk(impl.noted_mutex);
+        if (impl.noted_by_hash.find(hash_key) != impl.noted_by_hash.end()) return;
+    }
 
     const gcn::Program decoded = gcn::decode(words.data(), words.size());
     if (!decoded.errors.empty()) return;
@@ -1773,8 +1848,10 @@ void GuestGraphics::NoteShaderCreated(int /*creator*/, const std::uint8_t* conta
     noted.key = stage_key;
     noted.element_count = static_cast<std::uint32_t>(key.elements.size());
     noted.formats_from_params = key.formats_from_params;
-    impl.noted_by_hash.emplace(hash_key, noted);
-    ++impl.counts.shaders_noted;
+    std::lock_guard<std::mutex> lk(impl.noted_mutex);
+    if (impl.noted_by_hash.emplace(hash_key, noted).second) {
+        impl.shaders_noted_atomic.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
@@ -1786,10 +1863,22 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         ++impl.counts.halted;
         return false;
     }
-    impl.compute->EnsureCacheLoaded();
     if (!impl.compute->CacheReady()) {
-        ++impl.counts.no_cache;
-        return false;
+        if (impl.unlock_gpu_mutex != nullptr && impl.relock_gpu_mutex != nullptr) {
+            impl.unlock_gpu_mutex(impl.gpu_mutex_ctx);
+            impl.compute->EnsureCacheLoaded();
+            impl.relock_gpu_mutex(impl.gpu_mutex_ctx);
+        } else {
+            impl.compute->EnsureCacheLoaded();
+        }
+        if (impl.device == nullptr || impl.device->Halted()) {
+            ++impl.counts.halted;
+            return false;
+        }
+        if (!impl.compute->CacheReady()) {
+            ++impl.counts.no_cache;
+            return false;
+        }
     }
 
     const DrawTopologyInfo topo = d3d12::DecodeTopology(id.prim);
@@ -1816,18 +1905,19 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
     // to register-derived keys if the container wasn't observed at creation).
     std::uint64_t vs_key = 0;
     std::uint32_t vs_elements = 0;
-    if (const auto it = impl.noted_by_hash.find(NotedKey{0, vs_prog->hash}); it != impl.noted_by_hash.end()) {
-        vs_key = it->second.key;
-        vs_elements = it->second.element_count;
-    } else {
-        vs_key = impl.FallbackStageKey(0, *vs_prog, id);
-    }
     std::uint64_t ps_key = 0;
-    if (const auto it = impl.noted_by_hash.find(NotedKey{1, ps_prog->hash}); it != impl.noted_by_hash.end()) {
-        ps_key = it->second.key;
-    } else {
-        ps_key = impl.FallbackStageKey(1, *ps_prog, id);
+    {
+        std::lock_guard<std::mutex> lk(impl.noted_mutex);
+        if (const auto it = impl.noted_by_hash.find(NotedKey{0, vs_prog->hash}); it != impl.noted_by_hash.end()) {
+            vs_key = it->second.key;
+            vs_elements = it->second.element_count;
+        }
+        if (const auto it = impl.noted_by_hash.find(NotedKey{1, ps_prog->hash}); it != impl.noted_by_hash.end()) {
+            ps_key = it->second.key;
+        }
     }
+    if (vs_key == 0) vs_key = impl.FallbackStageKey(0, *vs_prog, id);
+    if (ps_key == 0) ps_key = impl.FallbackStageKey(1, *ps_prog, id);
     if (vs_key == 0 || ps_key == 0) {
         ++impl.counts.bad_program;
         return false;
@@ -1864,13 +1954,7 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
             }
             return false;
         }
-        std::vector<std::uint8_t> vs_dxil(vs_blob.raw_size);
-        std::vector<std::uint8_t> ps_dxil(ps_blob.raw_size);
-        if (!Inflate(vs_blob, &vs_dxil) || !Inflate(ps_blob, &ps_dxil)) {
-            ++impl.counts.bad_blob;
-            return false;
-        }
-        pso = impl.EnsureGraphicsPso(pso_key, vs_dxil, ps_dxil, vs_elements, id, topo);
+        pso = impl.EnsureGraphicsPso(pso_key, vs_blob, ps_blob, vs_elements, id, topo);
         if (pso == nullptr) return false;
     }
 
@@ -2625,6 +2709,8 @@ bool GuestGraphics::TryAcquirePresentTarget(std::uint64_t va, std::uint32_t widt
 std::string GuestGraphics::Report() const {
     if (impl_ == nullptr) return "guest graphics: none";
     const Impl& impl = *impl_;
+    const std::uint64_t shaders_noted =
+        impl.counts.shaders_noted + impl.shaders_noted_atomic.load(std::memory_order_relaxed);
     char line[576];
     std::snprintf(line, sizeof(line),
                   "guest graphics: %llu draw(s) in %llu batch(es) (%llu indexed, %llu indirect), "
@@ -2636,7 +2722,7 @@ std::string GuestGraphics::Report() const {
                   static_cast<unsigned long long>(impl.counts.indirect),
                   static_cast<unsigned long long>(impl.counts.target_clears),
                   static_cast<unsigned long long>(impl.counts.target_copies),
-                  static_cast<unsigned long long>(impl.counts.shaders_noted),
+                  static_cast<unsigned long long>(shaders_noted),
                   static_cast<unsigned long long>(impl.counts.created_psos),
                   static_cast<unsigned long long>(impl.counts.evicted_psos),
                   static_cast<unsigned long long>(impl.counts.bad_pso),
@@ -2658,7 +2744,9 @@ std::string GuestGraphics::Report() const {
 
 GuestGraphics::Counts GuestGraphics::Stats() const {
     if (impl_ == nullptr) return Counts{};
-    return impl_->counts;
+    Counts c = impl_->counts;
+    c.shaders_noted += impl_->shaders_noted_atomic.load(std::memory_order_relaxed);
+    return c;
 }
 
 // The four below are read from the presenting thread while the guest thread

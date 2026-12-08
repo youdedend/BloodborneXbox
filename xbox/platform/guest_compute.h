@@ -75,9 +75,16 @@ public:
     // host_gpu_d3d12.h's `dispatch_key`: the key this dispatch's program was
     // baked under, or 0 when it cannot be read (the caller counts and refuses).
     std::uint64_t KeyFor(const GpuDispatch& d);
+    // Inflates cached DXIL and compiles a cold compute PSO outside `gpu_mutex`
+    // (ID3D12Device::CreateComputePipelineState is free-threaded) so `Run()`
+    // only holds `gpu_mutex` for microsecond command-list recording.
+    void WarmPso(std::uint64_t key);
     // host_gpu_d3d12.h's `dispatch`: build or find the compute PSO for `key`,
     // bind the root CBV and the tables, and record into the active batch.
     bool Run(std::uint64_t key, const GpuDispatch& d);
+
+    using GpuMutexHook = void (*)(void*);
+    void SetGpuMutexHooks(void* user, GpuMutexHook unlock_fn, GpuMutexHook relock_fn);
 
     // Flushes any batched compute dispatches to the GPU queue.
     void Flush();
@@ -87,6 +94,7 @@ public:
     // Shared baked cache, binding table, null descriptor template, and GPU-side
     // SRV snapshot ring used by GuestGraphics so the console loads
     // bbx_shaders.cache and bbx_shaders.paths once instead of twice.
+    // Internally synchronized via `cache_load_mutex`; safe to call outside `gpu_mutex`.
     void EnsureCacheLoaded();
     [[nodiscard]] const bbx::d3d12::ShaderCache& Cache() const;
     [[nodiscard]] const bbx::d3d12::PathTable& Paths() const;

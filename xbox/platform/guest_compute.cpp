@@ -279,6 +279,12 @@ struct GuestCompute::Impl {
     ComPtr<ID3D12DescriptorHeap> null_template_heap;
     D3D12_CPU_DESCRIPTOR_HANDLE null_template_cpu{};
 
+    void* gpu_mutex_ctx = nullptr;
+    GuestCompute::GpuMutexHook unlock_gpu_mutex = nullptr;
+    GuestCompute::GpuMutexHook relock_gpu_mutex = nullptr;
+
+    mutable std::mutex cache_load_mutex;
+    std::atomic<bool> cache_load_done{false};
     ShaderCache cache;
     bool cache_tried = false;
     std::string cache_dir;
@@ -312,7 +318,8 @@ struct GuestCompute::Impl {
     // The compute PSOs: the portable cache decides the budget and the eviction,
     // the device owns the objects. Evicted PSOs stay alive until the GPU fence
     // passes their retirement value. Guarded by pso_mutex so background compute
-    // PSO pre-warming workers can safely populate the cache concurrently.
+    // PSO pre-warming workers and unlocked WarmPso builds can safely populate
+    // the cache concurrently without holding gpu_mutex.
     struct RetiredPso {
         ID3D12PipelineState* pso = nullptr;
         std::uint64_t fence = 0;
@@ -324,8 +331,12 @@ struct GuestCompute::Impl {
     std::unordered_set<std::uint64_t> failed_psos;
     std::vector<RetiredPso> retired_psos;
     std::vector<ID3D12PipelineState*> batch_retired_psos;
+    bool pso_batch_open = false;
     std::uint64_t clock = 0;
     std::uint64_t completed = 0;  // the fence's last completed value (OnFrame)
+    std::atomic<std::uint64_t> cold_pso_created{0};
+    std::atomic<std::uint64_t> cold_pso_evicted{0};
+    std::atomic<std::uint64_t> last_pso_us_atomic{0};
 
     // Multi-threaded compute PSO pre-warmer: inflates Stage::kCompute blobs from
     // bbx_shaders.cache across worker threads using free-threaded
@@ -473,6 +484,10 @@ struct GuestCompute::Impl {
         if (device == nullptr || device->Halted()) return false;
         if (!AcquireCommandList(&active_cmd)) return false;
         batch_open = true;
+        {
+            std::lock_guard<std::mutex> lk(pso_mutex);
+            pso_batch_open = true;
+        }
         batch_dispatches = 0;
         batch_heaps_bound = false;
         batch_root_bound = false;
@@ -561,13 +576,15 @@ struct GuestCompute::Impl {
         }
         batch_retired_slices.clear();
 
-        if (!batch_retired_psos.empty()) {
+        {
             std::lock_guard<std::mutex> lk(pso_mutex);
+            pso_batch_open = false;
             for (ID3D12PipelineState* pso : batch_retired_psos) {
                 retired_psos.push_back({pso, fence});
             }
             batch_retired_psos.clear();
         }
+        last_pso_us = last_pso_us_atomic.load(std::memory_order_relaxed);
         last_submit_ms = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - started)
@@ -1001,30 +1018,36 @@ struct GuestCompute::Impl {
                         continue;
                     }
 
-                    std::lock_guard<std::mutex> lk(pso_mutex);
-                    if (prewarm_stop.load(std::memory_order_relaxed)) break;
-                    if (pso_objects.find(key) != pso_objects.end()) continue;
-                    if (psos->Stats().live >= 768 ||
-                        (byte_cap != 0 && psos->Stats().live_bytes + dxil.size() > byte_cap)) {
-                        break;
-                    }
-                    ID3D12PipelineState* raw = created.Detach();
-                    pso_objects.emplace(key, raw);
-                    const std::vector<PsoKey> evicted = psos->Insert(PsoKey{key, 0}, key, dxil.size(), 1);
-                    if (!evicted.empty()) {
-                        const std::uint64_t retire_fence = device->SubmittedValue() + 1;
-                        for (const PsoKey& ev : evicted) {
-                            if (const auto it = pso_objects.find(ev.lo); it != pso_objects.end()) {
-                                if (batch_open) {
-                                    batch_retired_psos.push_back(it->second);
-                                } else {
-                                    retired_psos.push_back({it->second, retire_fence});
+                    {
+                        std::lock_guard<std::mutex> lk(pso_mutex);
+                        if (prewarm_stop.load(std::memory_order_relaxed)) break;
+                        if (pso_objects.find(key) != pso_objects.end()) continue;
+                        if (psos->Stats().live >= 768 ||
+                            (byte_cap != 0 && psos->Stats().live_bytes + dxil.size() > byte_cap)) {
+                            break;
+                        }
+                        ID3D12PipelineState* raw = created.Detach();
+                        pso_objects.emplace(key, raw);
+                        const std::vector<PsoKey> evicted = psos->Insert(PsoKey{key, 0}, key, dxil.size(), ++clock);
+                        if (!evicted.empty()) {
+                            const std::uint64_t retire_fence = device->SubmittedValue();
+                            for (const PsoKey& ev : evicted) {
+                                if (const auto it = pso_objects.find(ev.lo); it != pso_objects.end()) {
+                                    if (pso_batch_open) {
+                                        batch_retired_psos.push_back(it->second);
+                                    } else {
+                                        retired_psos.push_back({it->second, retire_fence});
+                                    }
+                                    pso_objects.erase(it);
+                                    cold_pso_evicted.fetch_add(1, std::memory_order_relaxed);
                                 }
-                                pso_objects.erase(it);
                             }
                         }
+                        prewarm_created.fetch_add(1, std::memory_order_relaxed);
                     }
-                    prewarm_created.fetch_add(1, std::memory_order_relaxed);
+                    // Yield between EVERY single PSO so background driver compilation
+                    // bursts never starve ui-main / Present() during boot.
+                    std::this_thread::yield();
                 }
             });
         }
@@ -1202,6 +1225,34 @@ struct GuestCompute::Impl {
                        paths_line.c_str(), d3d12::PathTableStatusName(status));
         }
     }
+
+    // Thread-safe, lock-free-once-ready loader for bbx_shaders.cache +
+    // bbx_shaders.paths. Safe to call outside gpu_mutex so disk/USB reads never
+    // stall D3d12Session::Present().
+    void EnsureCacheAndPathsLoaded() {
+        if (cache_load_done.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(cache_load_mutex);
+        if (cache_load_done.load(std::memory_order_relaxed)) return;
+        LoadCache();
+        LoadPaths();
+        if (cache_tried && paths_tried) {
+            cache_load_done.store(true, std::memory_order_release);
+        }
+    }
+
+    // Defensive fallback if a locked method enters before EnsureCacheLoaded()
+    // completed (e.g. dump mounted between pre-call and lock): temporarily
+    // releases gpu_mutex so disk I/O is NEVER performed under gpu_mutex.
+    void EnsureCacheFromLockedCall() {
+        if (cache_load_done.load(std::memory_order_acquire)) return;
+        if (unlock_gpu_mutex != nullptr && relock_gpu_mutex != nullptr) {
+            unlock_gpu_mutex(gpu_mutex_ctx);
+            EnsureCacheAndPathsLoaded();
+            relock_gpu_mutex(gpu_mutex_ctx);
+        } else {
+            EnsureCacheAndPathsLoaded();
+        }
+    }
 };
 
 GuestCompute::GuestCompute() : impl_(std::make_unique<Impl>()) {}
@@ -1358,6 +1409,10 @@ void GuestCompute::Destroy() {
     // Stop and join background pre-warming threads before touching device or PSO maps.
     impl.StopPrewarm();
     impl.batch_open = false;
+    {
+        std::lock_guard<std::mutex> lk(impl.pso_mutex);
+        impl.pso_batch_open = false;
+    }
     impl.batch_dispatches = 0;
     impl.active_cmd = Impl::CommandSlot{};
     for (ID3D12PipelineState* pso : impl.batch_retired_psos) {
@@ -1410,16 +1465,23 @@ void GuestCompute::Destroy() {
     impl.logged_binding_keys.clear();
     impl.batch_retired_slices.clear();
     impl.scratch_runs.clear();
-    impl.paths = d3d12::PathTable{};
-    impl.paths_tried = false;
-    impl.cache_tried = false;
-    impl.cache_dir.clear();
+    {
+        std::lock_guard<std::mutex> lk(impl.cache_load_mutex);
+        impl.cache_load_done.store(false, std::memory_order_relaxed);
+        impl.paths = d3d12::PathTable{};
+        impl.paths_tried = false;
+        impl.cache_tried = false;
+        impl.cache_dir.clear();
+    }
     impl.bound_key = 0;
     impl.bound_user_data.fill(0);
     impl.bound_slice = {};
     impl.bound_srv_ring_gen = 0;
     impl.bound_srv_copies.clear();
     impl.bound_valid = false;
+    impl.gpu_mutex_ctx = nullptr;
+    impl.unlock_gpu_mutex = nullptr;
+    impl.relock_gpu_mutex = nullptr;
     impl.device = nullptr;
     impl.pipelines = nullptr;
     impl.memory = nullptr;
@@ -1429,11 +1491,17 @@ void GuestCompute::Destroy() {
 
 bool GuestCompute::Ready() const { return impl_ != nullptr && impl_->root != nullptr; }
 
+void GuestCompute::SetGpuMutexHooks(void* user, GpuMutexHook unlock_fn, GpuMutexHook relock_fn) {
+    if (impl_ == nullptr) return;
+    impl_->gpu_mutex_ctx = user;
+    impl_->unlock_gpu_mutex = unlock_fn;
+    impl_->relock_gpu_mutex = relock_fn;
+}
+
 std::uint64_t GuestCompute::KeyFor(const GpuDispatch& d) {
     if (impl_ == nullptr || !Ready()) return 0;
     Impl& impl = *impl_;
-    impl.LoadCache();
-    impl.LoadPaths();
+    impl.EnsureCacheFromLockedCall();
     const DispatchId id{d.code_va, d.rsrc1, d.rsrc2, d.threads[0], d.threads[1], d.threads[2]};
     if (const auto it = impl.keys.find(id); it != impl.keys.end()) return it->second;
 
@@ -1498,6 +1566,77 @@ std::uint64_t GuestCompute::KeyFor(const GpuDispatch& d) {
     return built;
 }
 
+void GuestCompute::WarmPso(std::uint64_t key) {
+    if (impl_ == nullptr || !Ready() || impl_->device == nullptr) return;
+    Impl& impl = *impl_;
+    if (impl.device->Halted()) return;
+    impl.EnsureCacheAndPathsLoaded();
+    if (impl.cache.status() != d3d12::CacheStatus::kOk) return;
+
+    {
+        std::lock_guard<std::mutex> lk(impl.pso_mutex);
+        if (impl.pso_objects.find(key) != impl.pso_objects.end()) return;
+        if (impl.failed_psos.find(key) != impl.failed_psos.end()) return;
+    }
+
+    d3d12::BakedBlob blob{};
+    if (!impl.cache.Lookup(key, &blob) || blob.data == nullptr || blob.raw_size == 0) return;
+    std::vector<std::uint8_t> dxil(blob.raw_size);
+    if (!Inflate(blob, &dxil)) return;
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = impl.root;
+    desc.CS.pShaderBytecode = dxil.data();
+    desc.CS.BytecodeLength = dxil.size();
+    ComPtr<ID3D12PipelineState> created;
+    const auto pso_started = std::chrono::steady_clock::now();
+    const HRESULT hr = impl.device->Get()->CreateComputePipelineState(
+        &desc, IID_PPV_ARGS(created.GetAddressOf()));
+    const std::uint64_t pso_us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - pso_started)
+            .count());
+    impl.last_pso_us_atomic.store(pso_us, std::memory_order_relaxed);
+    impl.diag_pso_us.store(pso_us, std::memory_order_relaxed);
+    if (FAILED(hr)) {
+        bool log_first = false;
+        {
+            std::lock_guard<std::mutex> lk(impl.pso_mutex);
+            log_first = impl.failed_psos.insert(key).second;
+        }
+        if (log_first) {
+            std::string sign_why;
+            const bool signed_ok = d3d12::IsSignedDxbc(dxil, sign_why);
+            const d3d12::DxilFeatures sfi0 = d3d12::DxilFeatureFlags(dxil);
+            LogMessage(Level::kError,
+                       "guest compute: CreateComputePipelineState for key %016llx failed 0x%08lX "
+                       "(bytes=%zu, signed=%u%s%s, sfi0=%u:0x%x)",
+                       static_cast<unsigned long long>(key), static_cast<unsigned long>(hr),
+                       dxil.size(), signed_ok ? 1u : 0u, signed_ok ? "" : ":",
+                       signed_ok ? "" : sign_why.c_str(), sfi0.present ? 1u : 0u, sfi0.flags);
+        }
+        return;
+    }
+
+    std::lock_guard<std::mutex> lk(impl.pso_mutex);
+    if (impl.pso_objects.find(key) != impl.pso_objects.end()) return;
+    ID3D12PipelineState* pso = created.Detach();
+    impl.pso_objects.emplace(key, pso);
+    const std::uint64_t retire_fence = impl.device->SubmittedValue();
+    for (const PsoKey& evicted : impl.psos->Insert(PsoKey{key, 0}, key, dxil.size(), ++impl.clock)) {
+        if (const auto it = impl.pso_objects.find(evicted.lo); it != impl.pso_objects.end()) {
+            if (impl.pso_batch_open) {
+                impl.batch_retired_psos.push_back(it->second);
+            } else {
+                impl.retired_psos.push_back({it->second, retire_fence});
+            }
+            impl.pso_objects.erase(it);
+            impl.cold_pso_evicted.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    impl.cold_pso_created.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
     if (impl_ == nullptr || !Ready() || impl_->device == nullptr) return false;
     Impl& impl = *impl_;
@@ -1509,9 +1648,7 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
         return false;
     }
     impl.last_key = key;
-    impl.LoadCache();
-    impl.LoadPaths();
-    ++impl.clock;
+    impl.EnsureCacheFromLockedCall();
     if (impl.cache.status() != d3d12::CacheStatus::kOk) {
         ++impl.counts.no_cache;
         return false;
@@ -1524,7 +1661,7 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
         std::lock_guard<std::mutex> lk(impl.pso_mutex);
         if (const auto it = impl.pso_objects.find(key); it != impl.pso_objects.end()) {
             pso = it->second;
-            impl.psos->Acquire(PsoKey{key, 0}, impl.clock);
+            impl.psos->Acquire(PsoKey{key, 0}, ++impl.clock);
         } else if (impl.failed_psos.find(key) != impl.failed_psos.end()) {
             ++impl.counts.bad_pso;
             return false;
@@ -1536,67 +1673,43 @@ bool GuestCompute::Run(std::uint64_t key, const GpuDispatch& d) {
             ++impl.counts.miss;
             return false;
         }
-        std::vector<std::uint8_t> dxil(blob.raw_size);
-        if (!Inflate(blob, &dxil)) {
-            ++impl.counts.bad_blob;
-            return false;
-        }
-        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-        desc.pRootSignature = impl.root;
-        desc.CS.pShaderBytecode = dxil.data();
-        desc.CS.BytecodeLength = dxil.size();
-        ComPtr<ID3D12PipelineState> created;
-        // The build is timed: a first dispatch that costs 90 ms inside
-        // CreateComputePipelineState is a frame the TV noticed, and the frame
-        // diagnostic says so by name (guest_compute.h's LastPsoUs).
-        const auto pso_started = std::chrono::steady_clock::now();
-        const HRESULT hr = impl.device->Get()->CreateComputePipelineState(
-            &desc, IID_PPV_ARGS(created.GetAddressOf()));
-        impl.last_pso_us = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - pso_started)
-                .count());
-        if (FAILED(hr)) {
-            ++impl.counts.bad_pso;
-            bool log_first = false;
-            {
-                std::lock_guard<std::mutex> lk(impl.pso_mutex);
-                log_first = impl.failed_psos.insert(key).second;
+        // Release gpu_mutex across WarmPso() (zlib Inflate + free-threaded
+        // CreateComputePipelineState) so cold compute PSO builds NEVER block Present().
+        {
+            if (impl.unlock_gpu_mutex != nullptr && impl.relock_gpu_mutex != nullptr) {
+                impl.unlock_gpu_mutex(impl.gpu_mutex_ctx);
             }
-            if (log_first) {
-                std::string sign_why;
-                const bool signed_ok = d3d12::IsSignedDxbc(dxil, sign_why);
-                const d3d12::DxilFeatures sfi0 = d3d12::DxilFeatureFlags(dxil);
-                LogMessage(Level::kError,
-                           "guest compute: CreateComputePipelineState for key %016llx failed 0x%08lX "
-                           "(bytes=%zu, signed=%u%s%s, sfi0=%u:0x%x)",
-                           static_cast<unsigned long long>(key), static_cast<unsigned long>(hr),
-                           dxil.size(), signed_ok ? 1u : 0u, signed_ok ? "" : ":",
-                           signed_ok ? "" : sign_why.c_str(), sfi0.present ? 1u : 0u, sfi0.flags);
-            }
-            return false;
-        }
-        std::lock_guard<std::mutex> lk(impl.pso_mutex);
-        if (const auto it = impl.pso_objects.find(key); it != impl.pso_objects.end()) {
-            // A pre-warming worker finished this same PSO concurrently.
-            pso = it->second;
-            impl.psos->Acquire(PsoKey{key, 0}, impl.clock);
-        } else {
-            pso = created.Detach();
-            impl.pso_objects.emplace(key, pso);
-            const std::uint64_t retire_fence = impl.device->SubmittedValue();
-            for (const PsoKey& evicted : impl.psos->Insert(PsoKey{key, 0}, key, dxil.size(), impl.clock)) {
-                if (const auto it = impl.pso_objects.find(evicted.lo); it != impl.pso_objects.end()) {
-                    if (impl.batch_open) {
-                        impl.batch_retired_psos.push_back(it->second);
-                    } else {
-                        impl.retired_psos.push_back({it->second, retire_fence});
+            struct ScopedRelock {
+                Impl& self;
+                ~ScopedRelock() {
+                    if (self.unlock_gpu_mutex != nullptr && self.relock_gpu_mutex != nullptr) {
+                        self.relock_gpu_mutex(self.gpu_mutex_ctx);
                     }
-                    impl.pso_objects.erase(it);
-                    ++impl.counts.evicted;
                 }
+            } relock{impl};
+            WarmPso(key);
+        }
+        if (impl.device == nullptr || impl.device->Halted()) {
+            ++impl.counts.halted;
+            return false;
+        }
+        bool is_bad_pso = false;
+        {
+            std::lock_guard<std::mutex> lk(impl.pso_mutex);
+            if (const auto it = impl.pso_objects.find(key); it != impl.pso_objects.end()) {
+                pso = it->second;
+                impl.psos->Acquire(PsoKey{key, 0}, ++impl.clock);
+            } else {
+                is_bad_pso = impl.failed_psos.find(key) != impl.failed_psos.end();
             }
-            ++impl.counts.created;
+        }
+        if (pso == nullptr) {
+            if (is_bad_pso) {
+                ++impl.counts.bad_pso;
+            } else {
+                ++impl.counts.bad_blob;
+            }
+            return false;
         }
     }
 
@@ -1847,8 +1960,7 @@ void GuestCompute::InvalidatePrograms(std::uint64_t lo, std::uint64_t hi) {
 
 void GuestCompute::EnsureCacheLoaded() {
     if (impl_ == nullptr) return;
-    impl_->LoadCache();
-    impl_->LoadPaths();
+    impl_->EnsureCacheAndPathsLoaded();
 }
 
 const d3d12::ShaderCache& GuestCompute::Cache() const { return impl_->cache; }
@@ -1856,7 +1968,9 @@ const d3d12::ShaderCache& GuestCompute::Cache() const { return impl_->cache; }
 const d3d12::PathTable& GuestCompute::Paths() const { return impl_->paths; }
 
 bool GuestCompute::CacheReady() const {
-    return impl_ != nullptr && impl_->cache.status() == d3d12::CacheStatus::kOk;
+    return impl_ != nullptr &&
+           impl_->cache_load_done.load(std::memory_order_acquire) &&
+           impl_->cache.status() == d3d12::CacheStatus::kOk;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE GuestCompute::NullTemplateCpu() const {
@@ -1890,6 +2004,15 @@ void GuestCompute::MarkSrvSnapshotsSubmitted(std::uint64_t fence) {
 std::string GuestCompute::Report() const {
     if (impl_ == nullptr) return "guest compute: none";
     const Impl& impl = *impl_;
+    std::string cache_line_snapshot;
+    std::string paths_line_snapshot;
+    {
+        std::lock_guard<std::mutex> lk(impl.cache_load_mutex);
+        cache_line_snapshot = impl.cache_line;
+        paths_line_snapshot = impl.paths_line;
+    }
+    const std::uint64_t total_evicted =
+        impl.counts.evicted + impl.cold_pso_evicted.load(std::memory_order_relaxed);
     char line[576];
     std::snprintf(line, sizeof(line),
                   "guest compute: %llu dispatch(es) in %llu batch(es), %llu indirect, %llu prewarmed, "
@@ -1905,14 +2028,14 @@ std::string GuestCompute::Report() const {
                   static_cast<unsigned long long>(impl.counts.bad_program),
                   static_cast<unsigned long long>(impl.counts.bad_blob),
                   static_cast<unsigned long long>(impl.counts.bad_pso),
-                  static_cast<unsigned long long>(impl.counts.evicted),
+                  static_cast<unsigned long long>(total_evicted),
                   static_cast<unsigned long long>(impl.counts.record_failed),
                   static_cast<unsigned long long>(impl.counts.bindings_written),
                   static_cast<unsigned long long>(impl.counts.bindings_srv),
                   static_cast<unsigned long long>(impl.counts.bindings_refused),
                   static_cast<unsigned long long>(impl.counts.bindings_null),
                   static_cast<unsigned long long>(impl.counts.keys_without_plans));
-    std::string out = impl.cache_line + "\n" + impl.paths_line + "\n" + line;
+    std::string out = cache_line_snapshot + "\n" + paths_line_snapshot + "\n" + line;
     if (impl.counts.halted != 0) {
         // Not a silent refusal: the GPU stopped, and these dispatches were
         // dropped on purpose rather than queued behind a wedged one.
@@ -1923,7 +2046,10 @@ std::string GuestCompute::Report() const {
 
 GuestCompute::Counts GuestCompute::Stats() const {
     if (impl_ == nullptr) return Counts{};
-    return impl_->counts;
+    Counts c = impl_->counts;
+    c.created += impl_->cold_pso_created.load(std::memory_order_relaxed);
+    c.evicted += impl_->cold_pso_evicted.load(std::memory_order_relaxed);
+    return c;
 }
 
 // Read from the presenting thread: the atomics the last batch published.
@@ -1955,12 +2081,13 @@ void GuestCompute::OnFrame(std::uint64_t completed) {
         const std::uint64_t retire_fence = impl_->device != nullptr ? impl_->device->SubmittedValue() : completed;
         for (const PsoKey& evicted : impl_->psos->Trim(0)) {
             if (const auto it = impl_->pso_objects.find(evicted.lo); it != impl_->pso_objects.end()) {
-                if (impl_->batch_open) {
+                if (impl_->pso_batch_open) {
                     impl_->batch_retired_psos.push_back(it->second);
                 } else {
                     impl_->retired_psos.push_back({it->second, retire_fence});
                 }
                 impl_->pso_objects.erase(it);
+                impl_->cold_pso_evicted.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
