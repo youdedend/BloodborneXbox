@@ -2799,6 +2799,7 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
 void AppendInGameOverlays(bbx::platform::Hud& hud) {
     using bbx::platform::Hud;
     using bbx::platform::HudColor;
+    using bbx::platform::ThemeTokens;
     if (!bbx::bridge::Running() && bbx::bridge::Flips() == 0) return;
 
     const float width = hud.Width();
