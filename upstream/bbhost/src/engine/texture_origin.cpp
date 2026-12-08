@@ -379,7 +379,11 @@ GxTextureOrigin texture_origin_of(std::uint64_t texels) {
 }
 
 void texture_origin_prepare() {
-    std::thread([] { map_names(); }).detach();
+    std::thread([] {
+        host_thread_set_name("bb-tex-origin");
+        host_thread_background();
+        map_names();
+    }).detach();
 }
 
 void texture_origin_stats(std::uint64_t* textures, std::uint64_t* packs, std::uint64_t* us) {

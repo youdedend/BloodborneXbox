@@ -75,7 +75,15 @@ struct GuestGpuBinding {
     bool (*fence_wait)(void* user, std::uint64_t value, std::uint64_t timeout_ms) = nullptr;
 
     // The guest's memory (bbx_guest_mem.h's GuestMemory, over the plan's slabs).
+    // `mem_write_serial` records the write into GuestMemory's open command list
+    // without calling ExecuteCommandLists() and returns the pre-flush serial
+    // (`SubmittedValue()` while pending, or `SubmittedValue() - 1` if auto-flushed
+    // at kMaxBatchOps) so `gnm_exec`'s `t_cp_writes_need = serial + 1` coalesces
+    // consecutive 4/8-byte label/counter writes into one WDDM submission.
     bool (*mem_write)(void* user, std::uint64_t va, const void* data, std::size_t bytes) = nullptr;
+    bool (*mem_write_serial)(void* user, std::uint64_t va, const void* data, std::size_t bytes,
+                             std::uint64_t* out_serial) = nullptr;
+    bool (*mem_has_pending)(void* user) = nullptr;
     bool (*mem_fill)(void* user, std::uint64_t va, std::uint32_t value, std::size_t bytes) = nullptr;
     bool (*mem_copy)(void* user, std::uint64_t dst_va, std::uint64_t src_va, std::size_t bytes) = nullptr;
     bool (*read_guest)(void* user, std::uint64_t va, void* out, std::size_t bytes) = nullptr;

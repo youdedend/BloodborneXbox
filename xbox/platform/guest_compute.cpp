@@ -981,8 +981,14 @@ struct GuestCompute::Impl {
         for (std::size_t w = 0; w < workers; ++w) {
             prewarm_threads.emplace_back([this, byte_cap]() {
 #if defined(_WIN32)
-                // Playbook Rule #13: keep background compute PSO compilation below
+                // Playbook Rule #13 & #50: keep background compute PSO workers
+                // strictly on `guest_core_mask` (off OS/UI cores 0-1) at below
                 // normal priority so Xbox OS, compositor, present, and audio keep headroom.
+                const std::uint64_t gmask = bbx::platform::LogGuestCoreMask();
+                if (gmask != 0) {
+                    (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                                  static_cast<DWORD_PTR>(gmask));
+                }
                 (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
                 std::vector<std::uint8_t> dxil;

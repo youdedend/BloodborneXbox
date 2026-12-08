@@ -142,6 +142,8 @@ bool plausible(const std::uint8_t* base, std::size_t room) {
 }
 
 void find_tables() {
+    host_thread_set_name("bb-cam-scan");
+    host_thread_background();
     std::vector<GuestMapInfo> maps;
     hle_kernel_snapshot_maps(maps);
     std::vector<Table> found;

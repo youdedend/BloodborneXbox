@@ -1,6 +1,7 @@
 #include "core/write_watch.h"
 
 #include "core/legacy_cpu.h"
+#include "core/portable.h"
 
 #include "log.h"
 
@@ -152,6 +153,7 @@ void check_mapping_headroom() {
     static std::atomic<bool> counting{false};  // count_mappings' buffer is one caller's
     if (counting.exchange(true)) return;
     std::thread([] {
+        host_thread_set_name("bb-ww-count");
         const long n = count_mappings();
         if (n >= 0 && n > max_maps - 16384) {
             g_arming_off.store(true);

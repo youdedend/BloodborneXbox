@@ -234,22 +234,30 @@ struct D3d12Session::Impl {
         return impl.device.SubmittedValue();
     }
     static bool FenceWait(void* user, std::uint64_t value, std::uint64_t timeout_ms) {
-        // Flush any open batched command lists before waiting, then release
-        // gpu_mutex so the UI thread is never blocked on a guest GPU wait.
         Impl& impl = *static_cast<Impl*>(user);
-        {
+        if (impl.device.CompletedValue() >= value) return true;
+        // Flush open batched command lists whenever `value > SubmittedValue()`
+        // (e.g. coalesced 4/8-byte `host_gpu_mem_write_ordered` writes waiting on
+        // `t_cp_writes_need = SubmittedValue() + 1`), then release `gpu_mutex`
+        // before waiting so `ui-main` / `Present()` is never blocked.
+        if (value > impl.device.SubmittedValue()) {
             GuestGpuLock lk(impl, "FenceWait_Flush");
-            impl.FlushAllLocked();
+            if (value > impl.device.SubmittedValue()) {
+                impl.FlushAllLocked();
+            }
         }
+        const std::uint64_t target = std::min(value, impl.device.SubmittedValue());
+        if (target == 0 || impl.device.CompletedValue() >= target) return true;
         while (true) {
             const auto slice = static_cast<std::uint32_t>(timeout_ms > 0xffffffffull ? 0xffffffffull : timeout_ms);
-            if (impl.device.WaitFor(value, slice)) return true;
+            if (impl.device.WaitFor(target, slice)) return true;
             if (impl.device.DeviceLost() || timeout_ms <= 0xffffffffull) return false;
             timeout_ms -= slice;
         }
     }
 
-    static bool MemWrite(void* user, std::uint64_t va, const void* data, std::size_t bytes) {
+    static bool MemWriteImpl(void* user, std::uint64_t va, const void* data, std::size_t bytes,
+                             std::uint64_t* out_serial) {
         if (va == 0 || va == ~0ull || data == nullptr || bytes == 0 || bytes % 4 != 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
         const auto* src = static_cast<const std::uint8_t*>(data);
@@ -264,8 +272,25 @@ struct D3d12Session::Impl {
                 return false;
             }
             done += chunk;
+            if (done >= bytes && out_serial != nullptr) {
+                const std::uint64_t sub = impl.device.SubmittedValue();
+                *out_serial = impl.guest_memory.HasPending() ? sub : (sub > 0 ? sub - 1 : 0);
+            }
         }
         return true;
+    }
+
+    static bool MemWrite(void* user, std::uint64_t va, const void* data, std::size_t bytes) {
+        return MemWriteImpl(user, va, data, bytes, nullptr);
+    }
+    static bool MemWriteSerial(void* user, std::uint64_t va, const void* data, std::size_t bytes,
+                               std::uint64_t* out_serial) {
+        return MemWriteImpl(user, va, data, bytes, out_serial);
+    }
+    static bool MemHasPending(void* user) {
+        Impl& impl = *static_cast<Impl*>(user);
+        GuestGpuLock lk(impl, "MemHasPending");
+        return impl.guest_memory.HasPending();
     }
     static bool MemFill(void* user, std::uint64_t va, std::uint32_t value, std::size_t bytes) {
         if (va == 0 || va == ~0ull || bytes == 0 || bytes % 4 != 0) return false;
@@ -420,6 +445,8 @@ struct D3d12Session::Impl {
         guest_binding.fence_signal = &Impl::FenceSignal;
         guest_binding.fence_wait = &Impl::FenceWait;
         guest_binding.mem_write = &Impl::MemWrite;
+        guest_binding.mem_write_serial = &Impl::MemWriteSerial;
+        guest_binding.mem_has_pending = &Impl::MemHasPending;
         guest_binding.mem_fill = &Impl::MemFill;
         guest_binding.mem_copy = &Impl::MemCopy;
         guest_binding.read_guest = &Impl::ReadGuest;

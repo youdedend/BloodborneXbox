@@ -7,6 +7,7 @@
 #include "hle/common.h"
 #include "hle/hle.h"
 #include "hle/modules.h"
+#include "core/portable.h"
 #include "core/thunk.h"
 #include "hle/fs.h"
 
@@ -221,10 +222,7 @@ void hold_ready(Player& p) {
 }
 
 void event_thread_main(Player* p) {
-#if defined(BBX_UWP)
-    // BBX_UWP (Playbook Rule #13): keep movie event callback worker BELOW_NORMAL.
-    (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#endif
+    host_thread_set_name("bb-av-evt");
     // A host thread that calls into the guest needs a guest TLS block; run
     // host code with host FS and let hle_call_guest6 switch for the call.
     void* tcb = hle_thread_enter_guest();

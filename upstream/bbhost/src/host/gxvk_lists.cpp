@@ -3,6 +3,7 @@
 #include "host/gxvk_lists.h"
 #include "host/gxvk_lists_internal.h"
 
+#include "core/portable.h"
 #include "hle/modules.h"
 #include "host/gpu.h"
 #include "host/list_resolve.h"
@@ -172,6 +173,7 @@ void Fold::start() {
 }
 
 void Fold::run() {
+    host_thread_set_name("bb-gxvk-fold");
     while (!stop_.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         step(false);

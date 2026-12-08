@@ -10,6 +10,7 @@
 #include "xbox/platform/wifi_log_server.h"
 
 #include "xbox/platform/host_fs.h"
+#include "xbox/platform/log.h"
 #include "xbox/platform/wifi_log_page.h"
 
 #include <cstdio>
@@ -112,7 +113,12 @@ bool WifiLogServer::Start(const std::string& local_state, std::uint16_t port, st
     stopping_.store(false, std::memory_order_relaxed);
     running_.store(true, std::memory_order_relaxed);
     worker_ = std::thread([this]() {
-        // Playbook Rule #13: HTTP log server stays below normal priority.
+        // Playbook Rule #13 & #50: HTTP log server stays on guest_core_mask
+        // below normal priority, never touching OS/UI cores 0-1.
+        const std::uint64_t gmask = bbx::platform::LogGuestCoreMask();
+        if (gmask != 0) {
+            (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+        }
         (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         ServeLoop();
     });

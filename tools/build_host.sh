@@ -47,6 +47,7 @@ sources=(
   "$root"/src/host/d3d12/bbx_psocache.cpp
   "$root"/src/host/d3d12/bbx_tess.cpp
   "$root"/src/host/d3d12/bbx_gpu_watch.cpp
+  "$root"/src/host/d3d12/host_gpu_d3d12.cpp
   "$root"/src/host/core/bbx_self.cpp
   "$root"/src/host/core/bbx_fault_filter.cpp
   "$root"/src/host/core/bbx_redzone.cpp
@@ -86,6 +87,8 @@ sources=(
   "$root"/tests/psocache_test.cpp
   "$root"/tests/tess_test.cpp
   "$root"/tests/gpu_watch_test.cpp
+  "$root"/tests/host_gpu_coalesce_test.cpp
+  "$root"/tests/async_log_test.cpp
   "$root"/tests/display_test.cpp
   "$root"/tests/protocol_uri_test.cpp
   "$root"/tests/hud_test.cpp

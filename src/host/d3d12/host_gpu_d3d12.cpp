@@ -332,21 +332,51 @@ bool host_gpu_mem_write(std::uint64_t va, const void* data, std::size_t bytes) {
 }
 
 bool host_gpu_mem_write_serial(std::uint64_t va, const void* data, std::size_t bytes, std::uint64_t* serial) {
-    if (!host_gpu_mem_write(va, data, bytes)) return false;
-    if (serial) {
-        GuestGpuBinding snap{};
+    if (va == 0 || !data || bytes == 0) {
+        std::lock_guard<std::mutex> lock(mutex());
+        ++counters().mem_refused;
+        Publish();
+        return false;
+    }
+    // Landmine #62: NEVER call `fence_signal()` (`ExecuteCommandLists()`) per
+    // 4/8-byte label/counter write. Record into GuestMemory's open batch and
+    // return `device.SubmittedValue()` (or `SubmittedValue() - 1` if kMaxBatchOps
+    // auto-flushed) so `gnm_exec`'s `t_cp_writes_need = *serial + 1` matches the
+    // single fence signaled on the next Flush (`FenceWait`, `Dispatch`, `Draw`,
+    // `Present`, or `kMaxBatchOps`).
+    GuestGpuBinding snap{};
+    {
+        std::lock_guard<std::mutex> lock(mutex());
+        if (!g_bound || (!g_bound->mem_write_serial && !g_bound->mem_write)) {
+            ++counters().mem_refused;
+            Publish();
+            return false;
+        }
+        snap = *g_bound;
+    }
+    if (snap.mem_write_serial) {
+        std::uint64_t s = 0;
+        const bool ok = snap.mem_write_serial(snap.user, va, data, bytes, &s);
         {
             std::lock_guard<std::mutex> lock(mutex());
-            if (g_bound) snap = *g_bound;
+            Counters& c = counters();
+            if (ok) {
+                ++c.mem_writes;
+            } else {
+                ++c.mem_refused;
+            }
+            Publish();
         }
-        if (snap.fence_signal) {
-            const std::uint64_t submitted = snap.fence_signal(snap.user);
-            // Match upstream host/gpu.h contract: the write is in memory once
-            // host_gpu_completed_submits() is strictly past `*serial` (gnm_exec
-            // computes `t_cp_writes_need = serial + 1`). Because fence_signal
-            // already submitted the write at 1-based fence `submitted`, waiting
-            // for `completed >= submitted` corresponds to `serial = submitted - 1`.
-            *serial = submitted > 0 ? (submitted - 1) : 0;
+        if (!ok) return false;
+        if (serial) *serial = s;
+        return true;
+    }
+    if (!host_gpu_mem_write(va, data, bytes)) return false;
+    if (serial) {
+        if (snap.fence_submitted) {
+            const std::uint64_t sub = snap.fence_submitted(snap.user);
+            const bool pending = !snap.mem_has_pending || snap.mem_has_pending(snap.user);
+            *serial = pending ? sub : (sub > 0 ? sub - 1 : 0);
         } else {
             const std::uint64_t completed = host_gpu_submissions_completed();
             *serial = completed > 0 ? (completed - 1) : 0;

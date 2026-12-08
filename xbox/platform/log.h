@@ -23,6 +23,19 @@ bool LogOpen(const std::string& local_state);
 void LogClose();
 void LogSetLevel(Level level);
 
+// Publishes the Xbox CPU partition `guest_core_mask` (disjoint from OS/UI cores
+// 0-1) so background log/prewarm/storage workers pin off UI/watchdog cores.
+void LogSetGuestCoreMask(std::uint64_t mask);
+[[nodiscard]] std::uint64_t LogGuestCoreMask();
+
+// Gate A boot milestones (step 0..6) run synchronously (`async == false`). Once
+// the guest starts (`LogSetAsyncMode(true)`), `kDebug`/`kInfo`/`kWarn` enqueue
+// into a 256 KiB ring buffer drained by a dedicated `guest_core_mask` writer
+// thread (`THREAD_PRIORITY_BELOW_NORMAL`, <=300 ms flush cadence), while
+// `kError`, `LogEmergencyWriteLocal`, and `LastChance` flush synchronously.
+void LogSetAsyncMode(bool enabled);
+[[nodiscard]] bool LogAsyncMode();
+
 void LogMessage(Level level, const char* format, ...);
 void LogVF(Level level, const char* format, std::va_list args);
 

@@ -448,6 +448,26 @@ if "unlock_gpu_mutex(" not in gfx or "relock_gpu_mutex(" not in gfx:
 if "threshold_ms = 3500;" not in main or "threshold_ms = 10000" in main:
     print("Watchdog ceiling in xbox/platform/main.cpp must remain 3,500 ms", file=sys.stderr)
     sys.exit(1)
+
+# 5. Landmine #62/#63 & ui_loop instrumentation invariants.
+strip_comments = lambda s: re.sub(r"//[^\n]*", "", s)
+hgpu = strip_comments(Path("src/host/d3d12/host_gpu_d3d12.cpp").read_text(encoding="utf-8"))
+logc = strip_comments(Path("xbox/platform/log.cpp").read_text(encoding="utf-8"))
+main_nc = strip_comments(main)
+m_wser = re.search(r"bool\s+host_gpu_mem_write_serial\b.*?\n\}", hgpu, re.S)
+if not m_wser or "fence_signal(" in m_wser.group(0):
+    print("host_gpu_mem_write_serial must not call fence_signal() per 4/8-byte write (#62)", file=sys.stderr)
+    sys.exit(1)
+m_pad = re.search(r"bbx::platform::ButtonMask\s+MaskFromPad\s*\(\)\s*\{.*?\n\}", main_nc, re.S)
+if not m_pad or "Gamepad::Gamepads()" in m_pad.group(0) or "RawGameControllers()" in m_pad.group(0):
+    print("MaskFromPad() must use GamepadCache, never per-frame Gamepad::Gamepads() (#63)", file=sys.stderr)
+    sys.exit(1)
+if "ui_loop=%s, present_phase=%s" not in main:
+    print("EmergencyExitOnGpuHang must print both ui_loop and present_phase", file=sys.stderr)
+    sys.exit(1)
+if "SetThreadAffinityMask" not in strip_comments(comp) or "SetThreadAffinityMask" not in logc:
+    print("StartPrewarm and AsyncLogRing worker must pin SetThreadAffinityMask to guest_core_mask", file=sys.stderr)
+    sys.exit(1)
 PY
 then :; else
   fail "gpu_mutex / watchdog regression check failed"

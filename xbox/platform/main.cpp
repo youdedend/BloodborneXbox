@@ -61,6 +61,7 @@
 #include "xbox/platform/dump.h"
 #include "xbox/platform/guest_memory.h"
 #include "xbox/platform/bbhost_bridge.h"
+#include "xbox/platform/gamepad_cache.h"
 #include "xbox/platform/guest_windows.h"
 #include "pthread.h"  // the winpthreads shim: bbxbox::winpthreads::SelfTest
 #include "xbox/platform/host_fs.h"
@@ -164,6 +165,10 @@ std::atomic<std::uint64_t> g_hang_exit_started_ms{0};
 // read exclusively by the dedicated HIGHEST-priority lock-free watchdog thread.
 std::atomic<std::uint64_t> g_last_present_tick_ms{0};
 std::atomic<std::uint64_t> g_last_ui_heartbeat_ms{0};
+std::atomic<const char*> g_ui_loop_phase{"init"};
+std::atomic<std::uint64_t> g_cached_mem_used_mib{0};
+std::atomic<std::uint64_t> g_cached_mem_limit_mib{0};
+std::atomic<std::uint32_t> g_cached_mem_usage_level{0};
 
 // Strict Xbox CPU affinity partitioning (Core 0 = watchdog + dead-man switch,
 // Core 1 = UI/Present + telemetry, remaining capped cores = guest + background
@@ -208,6 +213,7 @@ void ApplyCpuPartition(std::uint32_t reserve_os_cores, std::uint32_t guest_max_c
     g_ui_core_mask.store(part.ui_mask, std::memory_order_relaxed);
     g_guest_core_mask.store(part.guest_core_mask, std::memory_order_release);
     bbx::winpthreads::ConfigureGuestAffinity(part.guest_core_mask);
+    bbx::platform::LogSetGuestCoreMask(part.guest_core_mask);
     g_cpu_partition_gen.fetch_add(1u, std::memory_order_release);
 
     if (pin_caller_as_ui && part.ui_mask != 0) {
@@ -283,13 +289,16 @@ void EmergencyExitOnGpuHang(const char* reason, const char* detail) {
 
     char block[4096];
     const unsigned long long ms = static_cast<unsigned long long>(bbx::platform::LogElapsedMs());
-    const char* ui_phase = g_session.gpu ? g_session.gpu->PresentPhase() : "no-gpu";
+    const char* ui_loop = g_ui_loop_phase.load(std::memory_order_acquire);
+    if (ui_loop == nullptr) ui_loop = "unknown";
+    const char* present_phase = g_session.gpu ? g_session.gpu->PresentPhase() : "no-gpu";
     const char* gpu_owner = g_session.gpu ? g_session.gpu->GpuMutexOwner() : "no-gpu";
     const int n = std::snprintf(
         block, sizeof(block),
-        "[%7llu.%03llu E] %s (ui_phase=%s, gpu_mutex=%s); flushing logs and terminating immediately (code 1) to protect Xbox console\n",
+        "[%7llu.%03llu E] %s (ui_loop=%s, present_phase=%s, gpu_mutex=%s); flushing logs and terminating immediately (code 1) to protect Xbox console\n",
         ms / 1000ull, ms % 1000ull,
-        reason != nullptr ? reason : "watchdog: D3D12 GPU hung/lost", ui_phase, gpu_owner);
+        reason != nullptr ? reason : "watchdog: D3D12 GPU hung/lost", ui_loop, present_phase,
+        gpu_owner);
     std::size_t off = (n > 0 && static_cast<std::size_t>(n) < sizeof(block))
                           ? static_cast<std::size_t>(n)
                           : 0;
@@ -438,6 +447,12 @@ void StartBootInstrumentation() {
         Steps().StartHeartbeatThread(
             std::chrono::milliseconds(bbx::platform::kHeartbeatPeriodMs),
             []() {
+                const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+                if (gmask != 0) {
+                    (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                                  static_cast<DWORD_PTR>(gmask));
+                }
+                (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
                 (void)pthread_setname_np(pthread_self(), "boot-heartbeat");
                 Steps().RegisterThread(tid, "boot-heartbeat");
@@ -454,6 +469,8 @@ void ReplayStorageOnce() {
     std::call_once(once, []() { bbx::platform::ReplayStorageResults(); });
 }
 
+// Queries WinRT MemoryManager on the background MTA telemetry thread ONLY (never
+// on `ui-main` ASTA) and publishes lock-free cached atomics (#63).
 bbx::platform::TelemetrySample QueryTelemetrySample() {
     bbx::platform::TelemetrySample sample;
     try {
@@ -461,8 +478,25 @@ bbx::platform::TelemetrySample QueryTelemetrySample() {
         sample.limit_mib = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit() >> 20;
         sample.usage_level = static_cast<std::uint32_t>(
             winrt::Windows::System::MemoryManager::AppMemoryUsageLevel());
+        g_cached_mem_used_mib.store(sample.used_mib, std::memory_order_relaxed);
+        g_cached_mem_limit_mib.store(sample.limit_mib, std::memory_order_relaxed);
+        g_cached_mem_usage_level.store(sample.usage_level, std::memory_order_relaxed);
     } catch (const winrt::hresult_error&) {
+        sample.used_mib = g_cached_mem_used_mib.load(std::memory_order_relaxed);
+        sample.limit_mib = g_cached_mem_limit_mib.load(std::memory_order_relaxed);
+        sample.usage_level = g_cached_mem_usage_level.load(std::memory_order_relaxed);
     }
+    sample.presents = g_present_count.load(std::memory_order_relaxed);
+    sample.visible = g_app_visible.load(std::memory_order_relaxed);
+    return sample;
+}
+
+// 100% lock-free, zero-WinRT snapshot for `ui-main` HUD/overlays and PLM events.
+bbx::platform::TelemetrySample CachedTelemetrySample() {
+    bbx::platform::TelemetrySample sample;
+    sample.used_mib = g_cached_mem_used_mib.load(std::memory_order_relaxed);
+    sample.limit_mib = g_cached_mem_limit_mib.load(std::memory_order_relaxed);
+    sample.usage_level = g_cached_mem_usage_level.load(std::memory_order_relaxed);
     sample.presents = g_present_count.load(std::memory_order_relaxed);
     sample.visible = g_app_visible.load(std::memory_order_relaxed);
     return sample;
@@ -610,7 +644,9 @@ public:
                   g_present_count.load(std::memory_order_relaxed),
                   /*threshold_samples=*/2);
 
+              (void)QueryTelemetrySample();
               std::int64_t telemetry_accum_ms = 0;
+              std::int64_t mem_cache_accum_ms = 0;
               const std::int64_t telemetry_period_ms =
                   static_cast<std::int64_t>(bbx::platform::kTelemetryPeriodSeconds) * 1000;
               std::uint64_t last_sample_presents = g_present_count.load(std::memory_order_relaxed);
@@ -627,7 +663,14 @@ public:
                                            now - last_tick)
                                            .count();
                   last_tick = now;
-                  if (tick_ms > 0) telemetry_accum_ms += tick_ms;
+                  if (tick_ms > 0) {
+                      telemetry_accum_ms += tick_ms;
+                      mem_cache_accum_ms += tick_ms;
+                  }
+                  if (mem_cache_accum_ms >= 750 && telemetry_accum_ms < telemetry_period_ms) {
+                      mem_cache_accum_ms = 0;
+                      (void)QueryTelemetrySample();
+                  }
                   // Backup hard exit: if another thread latched a GPU hang or
                   // crash fault report and stalled inside USB FlushFileBuffers,
                   // terminate right away (LocalState logs are already flushed).
@@ -657,6 +700,7 @@ public:
                   }
                   if (telemetry_accum_ms >= telemetry_period_ms) {
                       telemetry_accum_ms = 0;
+                      mem_cache_accum_ms = 0;
                       bbx::platform::TelemetrySample sample = QueryTelemetrySample();
                       if (g_session.bake_progress.telemetry.active.load()) {
                           char bake[900];
@@ -928,6 +972,12 @@ class ScopedAcquireWatch {
 public:
     ScopedAcquireWatch()
         : thread_([this]() {
+              const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+              if (gmask != 0) {
+                  (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                                static_cast<DWORD_PTR>(gmask));
+              }
+              (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
               const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
               (void)pthread_setname_np(pthread_self(), "acquire-watch");
               Steps().RegisterThread(tid, "acquire-watch");
@@ -996,18 +1046,10 @@ bbx::platform::ButtonMask MaskFromPad() {
     try {
         Gamepad pad{nullptr};
         RawGameController raw_pad{nullptr};
-        const auto pads = Gamepad::Gamepads();
-        if (pads.Size() > 0) {
-            pad = pads.GetAt(0);
-        } else {
-            const auto raws = RawGameController::RawGameControllers();
-            if (raws.Size() > 0) {
-                raw_pad = raws.GetAt(0);
-                if (raw_pad) {
-                    pad = Gamepad::FromGameController(raw_pad);
-                }
-            }
-        }
+        // Landmine #63: read the event-cached agile controller handle instead of
+        // calling `Gamepad::Gamepads()` / `RawGameController::RawGameControllers()`
+        // on `ui-main` (ASTA) every frame.
+        bbx::platform::GamepadCache::Instance().Primary(&pad, &raw_pad);
         if (pad) {
             const GamepadButtons buttons = pad.GetCurrentReading().Buttons;
             const auto has = [buttons](GamepadButtons flag) {
@@ -1674,6 +1716,11 @@ void PickDump(bool for_patch) {
     g_pick_for_patch = for_patch;
     g_pick_state.store(1);
     std::thread([] {
+        const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+        if (gmask != 0) {
+            (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+        }
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         std::string path;
         std::string token;
         if (bbx::platform::PickFolderGrant(path, token) && !path.empty()) {
@@ -2403,7 +2450,7 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
     DrawLauncherTabs(hud, x, y, inner_w, tab_h, u, tab_s, g_session.launcher_tab);
     y += tab_h + u * 12.0f;
 
-    const bbx::platform::TelemetrySample mem = QueryTelemetrySample();
+    const bbx::platform::TelemetrySample mem = CachedTelemetrySample();
     const bbx::bridge::PerfSnapshot perf = bbx::bridge::SnapshotPerf();
     static std::chrono::steady_clock::time_point last_snapshot{};
     static std::vector<bbx::platform::ThreadDiagnostic> thread_snapshot;
@@ -2603,7 +2650,7 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
                              ThemeTokens::surface_track);
         y += u * 28.0f;
 
-        const bbx::platform::TelemetrySample mem = QueryTelemetrySample();
+        const bbx::platform::TelemetrySample mem = CachedTelemetrySample();
         char mem_line[128];
         std::snprintf(mem_line, sizeof(mem_line), "Memory: %llu / %llu MiB   |   Hold View + Menu for 3s to exit",
                       static_cast<unsigned long long>(mem.used_mib),
@@ -2879,7 +2926,7 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
     // 1. Compact floating performance HUD pill (top-left, inside the safe area).
     if (g_session.model.perf_hud) {
         const bbx::bridge::PerfSnapshot perf = bbx::bridge::SnapshotPerf();
-        const bbx::platform::TelemetrySample mem = QueryTelemetrySample();
+        const bbx::platform::TelemetrySample mem = CachedTelemetrySample();
         char stats[192];
         std::snprintf(stats, sizeof(stats),
                       "%.1f FPS (%.1f ms)  |  %s  |  RAM %llu/%llu MiB  |  LS + RS Menu",
@@ -3132,6 +3179,7 @@ void AppendControllerLostCard(bbx::platform::Hud& hud) {
 
 void DrawFrame() {
     if (g_session.gpu) {
+        g_ui_loop_phase.store("DrawFrame_BuildHud", std::memory_order_release);
         bbx::platform::Hud hud = g_session.gpu->BuildReportHud();
         AppendLauncherToHud(hud);
         AppendInGameOverlays(hud);
@@ -3149,11 +3197,13 @@ void DrawFrame() {
         // keeping the launcher and shader baker synced to display refresh avoids
         // spinning at 110+ FPS in a static menu and frees CPU/GPU for DXC baking.
         const bool vsync = bbx::bridge::Running() ? bbx::bridge::VsyncEnabled() : true;
+        g_ui_loop_phase.store("DrawFrame_Present", std::memory_order_release);
         const auto present_begin = std::chrono::steady_clock::now();
         const bbx::d3d12::Status status =
             g_session.gpu->Present(hud, vsync, g_session.model.sharp_upscale);
         g_session.present_call_ms =
             std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - present_begin).count();
+        g_ui_loop_phase.store("DrawFrame_PostPresent", std::memory_order_release);
         if (status == bbx::d3d12::Status::kOk) {
             if (g_session.gpu->LastFramePresented()) {
                 g_present_count.fetch_add(1, std::memory_order_relaxed);
@@ -3363,19 +3413,19 @@ bool AcquireDisplay(const winrt::Windows::UI::Core::CoreWindow& stored_window) {
 }
 
 void InitGamepadInput() {
-    unsigned winrt_pads = 0;
-    unsigned raw_pads = 0;
+    std::uint32_t winrt_pads = 0;
+    std::uint32_t raw_pads = 0;
     try {
         using winrt::Windows::Gaming::Input::Gamepad;
         using winrt::Windows::Gaming::Input::RawGameController;
-        winrt_pads = Gamepad::Gamepads().Size();
-        raw_pads = RawGameController::RawGameControllers().Size();
+        bbx::platform::GamepadCache::Instance().SeedInitial(&winrt_pads, &raw_pads);
         static std::once_flag hotplug_once;
         std::call_once(hotplug_once, []() {
             try {
-                Gamepad::GamepadAdded([](const auto&, const Gamepad&) {
-                    bbx::platform::LogF("input: Gamepad connected (total=%u)",
-                                        Gamepad::Gamepads().Size());
+                Gamepad::GamepadAdded([](const auto&, const Gamepad& pad) {
+                    const std::uint32_t total =
+                        bbx::platform::GamepadCache::Instance().OnGamepadAdded(pad);
+                    bbx::platform::LogF("input: Gamepad connected (total=%u)", total);
                     // Reconnecting clears the disconnect: the player is holding a pad
                     // again, and the guest's input resumes where it stopped.
                     if (g_controller_lost.exchange(false, std::memory_order_relaxed)) {
@@ -3385,11 +3435,12 @@ void InitGamepadInput() {
                             "input: controller reconnected; guest input resumed");
                     }
                 });
-                Gamepad::GamepadRemoved([](const auto&, const Gamepad&) {
-                    const unsigned remaining = Gamepad::Gamepads().Size() +
-                                               RawGameController::RawGameControllers().Size();
-                    bbx::platform::LogF("input: Gamepad disconnected (total=%u)",
-                                        Gamepad::Gamepads().Size());
+                Gamepad::GamepadRemoved([](const auto&, const Gamepad& pad) {
+                    std::uint32_t pads_now = 0;
+                    std::uint32_t remaining = 0;
+                    bbx::platform::GamepadCache::Instance().OnGamepadRemoved(pad, &pads_now,
+                                                                             &remaining);
+                    bbx::platform::LogF("input: Gamepad disconnected (total=%u)", pads_now);
                     if (remaining == 0 && bbx::bridge::Running()) {
                         // Every pad is gone: neutralise the pad the HLE keeps reading
                         // and say why on screen. A stuck thumbstick on a black screen
@@ -3403,14 +3454,24 @@ void InitGamepadInput() {
                     }
                 });
                 RawGameController::RawGameControllerAdded(
-                    [](const auto&, const RawGameController&) {
+                    [](const auto&, const RawGameController& raw) {
+                        const std::uint32_t total =
+                            bbx::platform::GamepadCache::Instance().OnRawAdded(raw);
                         bbx::platform::LogF("input: RawGameController connected (total=%u)",
-                                            RawGameController::RawGameControllers().Size());
+                                            total);
+                        if (g_controller_lost.exchange(false, std::memory_order_relaxed)) {
+                            bbx::bridge::SetGuestInputSuppressed(false);
+                            bbx::platform::LogMirroredMessage(
+                                bbx::platform::Level::kInfo,
+                                "input: controller reconnected; guest input resumed");
+                        }
                     });
                 RawGameController::RawGameControllerRemoved(
-                    [](const auto&, const RawGameController&) {
+                    [](const auto&, const RawGameController& raw) {
+                        const std::uint32_t total =
+                            bbx::platform::GamepadCache::Instance().OnRawRemoved(raw);
                         bbx::platform::LogF("input: RawGameController disconnected (total=%u)",
-                                            RawGameController::RawGameControllers().Size());
+                                            total);
                     });
             } catch (...) {
             }
@@ -3864,7 +3925,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                     if (args) deferral = args.SuspendingOperation().GetDeferral();
                 } catch (...) {
                 }
-                const bbx::platform::TelemetrySample mem = QueryTelemetrySample();
+                const bbx::platform::TelemetrySample mem = CachedTelemetrySample();
                 bbx::platform::LogMirroredMessage(
                     bbx::platform::Level::kInfo,
                     "view: Suspending (memory=%llu/%llu MiB, presents=%llu)",
@@ -4268,6 +4329,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
             g_last_ui_heartbeat_ms.store(
                 static_cast<std::uint64_t>(::GetTickCount64()) | 1ull,
                 std::memory_order_release);
+            g_ui_loop_phase.store("ProcessEvents", std::memory_order_release);
             // No bake mutex, checkpoint, logger, or disk wait on this path.
             // The background 5s sampler persists the same fields through its
             // independent append handles; the UI also emits to the debugger
@@ -4346,7 +4408,9 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
             // held button fire on every frame (60 Hz tab cycling).
             const bbx::platform::ButtonMask latch_reset =
                 g_pad_latch_reset.exchange(0, std::memory_order_acq_rel);
+            g_ui_loop_phase.store("MaskFromPad", std::memory_order_release);
             const bbx::platform::ButtonMask held = active_win ? MaskFromPad() : 0u;
+            g_ui_loop_phase.store("BridgePoll", std::memory_order_release);
             if (latch_reset != 0) previous = held;
             const bbx::platform::ButtonMask pressed = active_win ? ((held & ~previous) | key_nav) : 0u;
             const bbx::platform::ButtonMask released = active_win ? (previous & ~held) : 0u;
@@ -4880,8 +4944,10 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                 if (running_now && !has_pending_guest && !prev_present_paced &&
                     !g_session.quick_menu_open && !g_session.ime_open &&
                     g_session.gpu != nullptr) {
+                    g_ui_loop_phase.store("WaitForGuestFrame", std::memory_order_release);
                     (void)g_session.gpu->WaitForGuestFrame(wait_ms);
                 } else {
+                    g_ui_loop_phase.store("PaceSleep", std::memory_order_release);
                     ::Sleep(wait_ms);
                 }
             } else {
@@ -4898,12 +4964,15 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                         const std::uint32_t half_period_ms = static_cast<std::uint32_t>(
                             std::max<std::uint64_t>(
                                 1ull, present_pacer.frame_period_ns() / 2'000'000ull));
+                        g_ui_loop_phase.store("WaitForGuestFrame", std::memory_order_release);
                         (void)g_session.gpu->WaitForGuestFrame(
                             std::min<std::uint32_t>(next_pace.sleep_ms, half_period_ms));
                     } else {
+                        g_ui_loop_phase.store("PaceSleep", std::memory_order_release);
                         ::Sleep(next_pace.sleep_ms);
                     }
                 } else {
+                    g_ui_loop_phase.store("PaceSleep", std::memory_order_release);
                     ::SwitchToThread();
                 }
             }

@@ -190,7 +190,10 @@ if(BBX_BUILD_TESTS)
         tests/shader_bake_test.cpp
         tests/guest_core_test.cpp
         tests/gpu_watch_test.cpp
+        tests/host_gpu_coalesce_test.cpp
+        tests/async_log_test.cpp
         tests/guest_core_stubs.cpp
+        src/host/d3d12/host_gpu_d3d12.cpp
     )
     # The vendored guest core, as tests/guest_core_test.cpp exercises it: the real
     # SHA-256, NID table, TLS rewrite and paced file, not copies of them.

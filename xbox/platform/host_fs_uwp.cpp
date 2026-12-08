@@ -231,11 +231,21 @@ private:
     };
 
     void Run() {
+        const std::uint64_t gmask = bbx::platform::LogGuestCoreMask();
+        if (gmask != 0) {
+            (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+        }
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         try {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
         } catch (...) {
         }
         for (;;) {
+            const std::uint64_t latest_mask = bbx::platform::LogGuestCoreMask();
+            if (latest_mask != 0) {
+                (void)::SetThreadAffinityMask(::GetCurrentThread(),
+                                              static_cast<DWORD_PTR>(latest_mask));
+            }
             Job* job = nullptr;
             {
                 std::unique_lock<std::mutex> lock(mu_);

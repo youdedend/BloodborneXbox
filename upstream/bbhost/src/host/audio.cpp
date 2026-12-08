@@ -140,6 +140,7 @@ SDL_AudioStream* open_uwp_audio_stream_timed(const SDL_AudioSpec& spec, std::str
     auto st = std::make_shared<State>();
     const bool already_init = g_audio_init;
     std::thread([st, spec, already_init]() {
+        host_thread_set_name("bb-audio-init");
         bool ok = already_init;
         if (!ok) {
             SDL_SetMainReady();

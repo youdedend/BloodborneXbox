@@ -299,6 +299,11 @@ bool PickFolderGrant(std::string& path_out, std::string& token_out) {
     if (done == nullptr) return false;
 
     std::thread([shared, done]() {
+        const std::uint64_t gmask = bbx::platform::LogGuestCoreMask();
+        if (gmask != 0) {
+            (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+        }
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         try {
             auto dispatcher = winrt::Windows::ApplicationModel::Core::CoreApplication::MainView()
                                   .CoreWindow()
@@ -386,6 +391,11 @@ bool ResolveGrant(const std::string& token, std::string& path_out) {
     std::string resolved;
     bool ok = false;
     std::thread worker([&token, &resolved, &ok]() {
+        const std::uint64_t gmask = bbx::platform::LogGuestCoreMask();
+        if (gmask != 0) {
+            (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+        }
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         try {
             using namespace winrt::Windows::Storage::AccessCache;
@@ -461,6 +471,11 @@ std::vector<std::string> CandidateDumpRoots() {
     {
         std::vector<std::string> winrt_drives;
         std::thread worker([&winrt_drives]() {
+            const std::uint64_t gmask = bbx::platform::LogGuestCoreMask();
+            if (gmask != 0) {
+                (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+            }
+            (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             try {
                 winrt::init_apartment(winrt::apartment_type::multi_threaded);
             } catch (...) {

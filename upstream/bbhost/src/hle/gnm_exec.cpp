@@ -3855,6 +3855,7 @@ void note_arena_extent(const std::uint64_t* allocator) {
     if (const char* e = std::getenv("BBHOST_ARENA_WATCH"); e && e[0] == '1') {
         const std::uint64_t base = allocator[3], count = allocator[2];
         std::thread([base, count, chunk_bytes] {
+            host_thread_set_name("bb-arena-watch");
             std::vector<std::uint64_t> last(count, 0);
             int logs = 0;
             while (logs < 200) {

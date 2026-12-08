@@ -148,6 +148,7 @@
 // to that file (tools/rq_census.py reads it).
 #include "decomp/gx/render_queue.h"
 
+#include "core/portable.h"
 #include "core/thunk.h"
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
@@ -1409,6 +1410,7 @@ void Fold::start() {
 }
 
 void Fold::run() {
+    host_thread_set_name("bb-rq-fold");
     while (!stop_.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         std::lock_guard<std::mutex> lk(mu_);

@@ -279,6 +279,7 @@ void land_locked(std::uint64_t completed) {
 }
 
 void thread_main() {
+    host_thread_set_name("bb-label-land");
     if (g_hooks.thread_start) g_hooks.thread_start();
     for (;;) {
         std::uint64_t front;

@@ -71,6 +71,7 @@
 #include "src/host/d3d12/bbx_scanout.h"
 #include "src/host/d3d12/bbx_shader_cache.h"
 #include "xbox/platform/guest_frames.h"
+#include "xbox/platform/gamepad_cache.h"
 #include "xbox/platform/bbhost_bridge.h"
 
 // The guest runtime. `main.cpp` is not compiled on this target - it opens a
@@ -200,9 +201,8 @@ void SetToastMessage(const char* text, float seconds) {
 
 void ApplyWinrtRumble(std::uint8_t small_mag, std::uint8_t large_mag) {
     try {
-        const auto pads = winrt::Windows::Gaming::Input::Gamepad::Gamepads();
-        if (pads.Size() == 0) return;
-        const winrt::Windows::Gaming::Input::Gamepad pad = pads.GetAt(0);
+        winrt::Windows::Gaming::Input::Gamepad pad{nullptr};
+        bbx::platform::GamepadCache::Instance().Primary(&pad, nullptr);
         if (!pad) return;
         winrt::Windows::Gaming::Input::GamepadVibration vib{};
         vib.LeftMotor = static_cast<double>(large_mag) / 255.0;
@@ -382,18 +382,7 @@ PadState host_pad_state() {
 
         Gamepad pad{nullptr};
         RawGameController raw_pad{nullptr};
-        const auto pads = Gamepad::Gamepads();
-        if (pads.Size() > 0) {
-            pad = pads.GetAt(0);
-        } else {
-            const auto raws = RawGameController::RawGameControllers();
-            if (raws.Size() > 0) {
-                raw_pad = raws.GetAt(0);
-                if (raw_pad) {
-                    pad = Gamepad::FromGameController(raw_pad);
-                }
-            }
-        }
+        bbx::platform::GamepadCache::Instance().Primary(&pad, &raw_pad);
         if (!pad && !raw_pad) return s;
         s.connected = true;
 
@@ -559,12 +548,7 @@ PadState host_pad_state() {
 }
 
 bool host_pad_present() {
-    try {
-        if (winrt::Windows::Gaming::Input::Gamepad::Gamepads().Size() != 0) return true;
-        return winrt::Windows::Gaming::Input::RawGameController::RawGameControllers().Size() != 0;
-    } catch (...) {
-        return false;
-    }
+    return bbx::platform::GamepadCache::Instance().AnyConnected();
 }
 
 // The guest arena, published for the flip (StartGuest sets it once the image is
@@ -1330,6 +1314,7 @@ DWORD WINAPI GuestMain(void* p) {
         g_guest_exited_early.store(true, std::memory_order_release);
     }
     g_running.store(false);
+    bbx::platform::LogSetAsyncMode(false);
     SetBootPhase("");
     bbx::platform::LogMirroredMessage(bbx::platform::Level::kWarn,
                                       "guest: _start returned (flips=%llu)",
@@ -1628,6 +1613,10 @@ bool StartGuest(const GuestRequest& req) {
         (void)::SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(gmask));
     }
     (void)::SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
+    // Gate A boot milestones (step 0..6) have now flushed synchronously; switch
+    // runtime gameplay `kDebug`/`kInfo`/`kWarn` logging to the 256 KiB async
+    // ring on `guest_core_mask` before GuestMain executes (#63).
+    bbx::platform::LogSetAsyncMode(true);
     (void)::ResumeThread(thread);
     CloseHandle(thread);  // the guest runs to _start's return; the handle is not needed
     return true;

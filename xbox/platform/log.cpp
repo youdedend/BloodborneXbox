@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "src/host/core/bbx_async_log_ring.h"
 #include "src/host/core/bbx_fault_filter.h"
 #include "xbox/platform/log.h"
 
@@ -32,6 +33,10 @@ std::atomic<int> g_errors{-1};
 std::atomic<int> g_bake_telemetry{-1}, g_bake_mirror{-1};
 std::atomic<bool> g_emergency_halted{false};
 std::atomic<std::uint64_t> g_emergency_started_ms{0};
+std::atomic<std::uint64_t> g_guest_core_mask{0};
+std::atomic<bool> g_async_mode{false};
+std::atomic<bool> g_emergency_ring_drained{false};
+bbx::core::AsyncLogRing g_async_ring;
 std::atomic<Level> g_level{Level::kInfo};
 std::uint64_t g_start = 0;
 char g_last_line[512] = {};
@@ -66,20 +71,79 @@ char g_report[8192] = {};
 
 int MirrorError() { return hostfs::LastError(); }
 
-void MirrorWrite(int handle, const char* text) {
-    const std::size_t size = std::strlen(text);
+void MirrorWriteBytes(int handle, const char* data, std::size_t size) {
+    if (handle < 0 || data == nullptr || size == 0) return;
     std::size_t put = 0;
     while (put < size) {
-        const std::int64_t n = hostfs::Write(handle, text + put, size - put);
+        const std::int64_t n = hostfs::Write(handle, data + put, size - put);
         if (n <= 0) return;
         put += static_cast<std::size_t>(n);
     }
+}
+
+void MirrorWrite(int handle, const char* text) {
+    if (text == nullptr) return;
+    MirrorWriteBytes(handle, text, std::strlen(text));
 }
 
 void WriteAndFlush(int handle, const char* text) {
     if (handle < 0) return;
     MirrorWrite(handle, text);
     (void)hostfs::Flush(handle);
+}
+
+void ApplyAsyncWorkerAffinity() {
+    const std::uint64_t gmask = g_guest_core_mask.load(std::memory_order_acquire);
+    if (gmask != 0) {
+        (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+    }
+    (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+}
+
+void AsyncWorkerInit(void*) {
+    ApplyAsyncWorkerAffinity();
+}
+
+void AsyncWriteBatch(void*, const char* loader_data, std::size_t loader_len,
+                     const char* errors_data, std::size_t errors_len, bool flush_now) {
+    ApplyAsyncWorkerAffinity();
+    const int file = g_file.load(std::memory_order_relaxed);
+    const int errs = g_errors.load(std::memory_order_relaxed);
+    if (loader_len > 0) MirrorWriteBytes(file, loader_data, loader_len);
+    if (errors_len > 0) MirrorWriteBytes(errs, errors_data, errors_len);
+    if (flush_now) {
+        if (file >= 0) (void)hostfs::Flush(file);
+        if (errs >= 0 && errors_len > 0) (void)hostfs::Flush(errs);
+    }
+    if (g_emergency_halted.load(std::memory_order_acquire)) return;
+    if (g_mirror >= 0 || (errors_len > 0 && g_mirror_errors >= 0) || flush_now) {
+        std::unique_lock<std::mutex> lock(g_mirror_mu, std::try_to_lock_t());
+        if (lock.owns_lock()) {
+            const int m = g_mirror.load(std::memory_order_relaxed);
+            const int me = g_mirror_errors.load(std::memory_order_relaxed);
+            if (loader_len > 0 && m >= 0) MirrorWriteBytes(m, loader_data, loader_len);
+            if (errors_len > 0 && me >= 0) MirrorWriteBytes(me, errors_data, errors_len);
+            if (flush_now) {
+                if (m >= 0) (void)hostfs::Flush(m);
+                if (me >= 0 && errors_len > 0) (void)hostfs::Flush(me);
+            }
+        }
+    }
+}
+
+void DrainAsyncRingToLocalOnce() {
+    if (g_emergency_ring_drained.exchange(true, std::memory_order_acq_rel)) return;
+    std::string pending_loader;
+    std::string pending_errors;
+    g_async_ring.EmergencyHaltAndDrain(&pending_loader, &pending_errors);
+    const int file = g_file.load(std::memory_order_relaxed);
+    const int errs = g_errors.load(std::memory_order_relaxed);
+    if (!pending_loader.empty()) {
+        MirrorWriteBytes(file, pending_loader.data(), pending_loader.size());
+    }
+    if (!pending_errors.empty()) {
+        MirrorWriteBytes(errs, pending_errors.data(), pending_errors.size());
+    }
 }
 
 // The handler must not allocate or lock: take the mutex only if it is free.
@@ -263,6 +327,7 @@ const char* FaultKind(ULONG_PTR code) {
 // detached guest threads.
 [[noreturn]] void FatalFlushAndTerminate(const char* report_text) {
     LogEmergencyHalt();
+    DrainAsyncRingToLocalOnce();
     if (report_text != nullptr && report_text[0] != '\0') {
         WriteAndFlush(g_file, report_text);
         WriteAndFlush(g_errors, report_text);
@@ -470,10 +535,20 @@ void FormatAndWrite(Level level, bool mirror_to_errors, const char* format, std:
         g_recent_next = (g_recent_next + 1) % kRecentLineCap;
         if (g_recent_count < kRecentLineCap) ++g_recent_count;
     }
-    // Never hold recent-log metadata across disk/USB flushes. hostfs append
-    // handles serialize each write; fault and independent telemetry paths do
-    // not need this metadata lock to make progress.
-    WriteRaw(line, mirror_to_errors || level >= Level::kError);
+    // Never hold recent-log metadata across disk/USB flushes. Once the guest
+    // starts (`g_async_mode`), `kDebug`/`kInfo`/`kWarn` enqueue into the 256 KiB
+    // RAM ring so `ui-main` and CP threads NEVER block on USB `FlushFileBuffers`
+    // (#63). `kError` drains queued async lines first and flushes synchronously.
+    const bool also_errors = mirror_to_errors || level >= Level::kWarn;
+    if (g_async_mode.load(std::memory_order_acquire) && level < Level::kError) {
+        ::OutputDebugStringA(line);
+        if (g_async_ring.Enqueue(line, std::strlen(line), also_errors)) {
+            return;
+        }
+    } else if (g_async_mode.load(std::memory_order_acquire)) {
+        g_async_ring.FlushSync();
+    }
+    WriteRaw(line, also_errors);
 }
 
 }  // namespace
@@ -528,6 +603,8 @@ bool LogOpen(const std::string& local_state) {
 }
 
 void LogClose() {
+    LogSetAsyncMode(false);
+    g_async_ring.Stop(/*flush_remaining=*/true);
     const int telemetry = g_bake_telemetry.exchange(-1);
     const int telemetry_mirror = g_bake_mirror.exchange(-1);
     if (telemetry >= 0) (void)hostfs::Close(telemetry);
@@ -546,6 +623,33 @@ void LogClose() {
     g_crash = -1;
 }
 
+void LogSetGuestCoreMask(std::uint64_t mask) {
+    g_guest_core_mask.store(mask, std::memory_order_release);
+}
+
+std::uint64_t LogGuestCoreMask() {
+    return g_guest_core_mask.load(std::memory_order_acquire);
+}
+
+void LogSetAsyncMode(bool enabled) {
+    if (enabled) {
+        if (g_emergency_halted.load(std::memory_order_acquire)) return;
+        g_async_ring.Start(&AsyncWriteBatch, nullptr, &AsyncWorkerInit,
+                           bbx::core::AsyncLogRing::kDefaultCapacity,
+                           bbx::core::AsyncLogRing::kDefaultFlushIntervalMs);
+        g_async_mode.store(true, std::memory_order_release);
+    } else {
+        g_async_mode.store(false, std::memory_order_release);
+        if (!g_emergency_halted.load(std::memory_order_acquire)) {
+            g_async_ring.FlushSync();
+        }
+    }
+}
+
+bool LogAsyncMode() {
+    return g_async_mode.load(std::memory_order_acquire);
+}
+
 void LogIndependentTelemetry(const char* text) {
     if (g_emergency_halted.load(std::memory_order_acquire)) return;
     char line[1200];
@@ -553,6 +657,10 @@ void LogIndependentTelemetry(const char* text) {
     std::snprintf(line, sizeof(line), "[%7llu.%03llu I] %s\n",
         static_cast<unsigned long long>(ms / 1000), static_cast<unsigned long long>(ms % 1000), text);
     ::OutputDebugStringA(line);
+    if (g_async_mode.load(std::memory_order_acquire) &&
+        g_async_ring.Enqueue(line, std::strlen(line), /*also_errors=*/false)) {
+        return;
+    }
     WriteAndFlush(g_bake_telemetry.load(), line);
     WriteAndFlush(g_bake_mirror.load(), line);
 }
@@ -583,6 +691,9 @@ void LogMirroredMessage(Level level, const char* format, ...) {
 void LogMirroredBlock(const char* text) {
     if (text == nullptr || text[0] == '\0') return;
     if (g_emergency_halted.load(std::memory_order_acquire)) return;
+    if (g_async_mode.load(std::memory_order_acquire)) {
+        g_async_ring.FlushSync();
+    }
     WriteRaw(text, /*also_errors=*/true, /*to_debugger=*/false);
 }
 
@@ -599,7 +710,14 @@ std::uint64_t LogEmergencyStartedMs() {
 }
 
 void LogEmergencyWriteLocal(const char* text) {
-    if (text == nullptr || text[0] == '\0') return;
+    DrainAsyncRingToLocalOnce();
+    if (text == nullptr || text[0] == '\0') {
+        const int file = g_file.load(std::memory_order_relaxed);
+        const int errs = g_errors.load(std::memory_order_relaxed);
+        if (file >= 0) (void)hostfs::Flush(file);
+        if (errs >= 0) (void)hostfs::Flush(errs);
+        return;
+    }
     WriteAndFlush(g_file.load(std::memory_order_relaxed), text);
     WriteAndFlush(g_errors.load(std::memory_order_relaxed), text);
 }
@@ -764,6 +882,9 @@ std::vector<std::string> LogRecentLines() {
 }
 
 void LogFlush() {
+    if (!g_emergency_halted.load(std::memory_order_acquire)) {
+        g_async_ring.FlushSync();
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_file >= 0) (void)hostfs::Flush(g_file);
     if (g_errors >= 0) (void)hostfs::Flush(g_errors);

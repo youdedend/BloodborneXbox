@@ -326,7 +326,13 @@ std::vector<HostThreadTime> host_thread_times() {
 }
 
 void host_thread_background() {
-#if defined(_WIN32)
+#if defined(BBX_UWP)
+    const std::uint64_t gmask = bbx::winpthreads::GuestCoreMask();
+    if (gmask != 0) {
+        (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+#elif defined(_WIN32)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
 #else
     setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 19);
@@ -364,6 +370,15 @@ thread_local char t_thread_name[32];  // host_thread_name's
 void host_thread_set_name(const char* name) {
     if (!name || !name[0]) return;
     std::snprintf(t_thread_name, sizeof(t_thread_name), "%s", name);
+#if defined(BBX_UWP)
+    // Playbook Rule #50: every bbhost helper/CP/NP/flip/audio/video thread must
+    // stay strictly inside `guest_core_mask` (off OS/UI/watchdog cores 0-1).
+    const std::uint64_t gmask = bbx::winpthreads::GuestCoreMask();
+    if (gmask != 0) {
+        (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(gmask));
+    }
+    (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
 #if defined(_WIN32)
     pthread_setname_np(pthread_self(), name);
 #else
