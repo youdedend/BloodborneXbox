@@ -68,6 +68,12 @@ bool g_device_removed = false;
 // The report is built here: the fault path allocates nothing and locks only
 // what is free (see LastChance).
 char g_report[8192] = {};
+CONTEXT g_unwind_frame = {};
+std::atomic_flag g_unwind_busy = ATOMIC_FLAG_INIT;
+std::mutex g_drain_mu;
+alignas(64) char g_drain_loader[bbx::core::AsyncLogRing::kDefaultCapacity + 16384] = {};
+alignas(64) char g_drain_errors[bbx::core::AsyncLogRing::kDefaultErrorsCapacity + 4096] = {};
+char g_veh_source[64] = "not installed";
 
 int MirrorError() { return hostfs::LastError(); }
 
@@ -131,19 +137,47 @@ void AsyncWriteBatch(void*, const char* loader_data, std::size_t loader_len,
     }
 }
 
-void DrainAsyncRingToLocalOnce() {
-    if (g_emergency_ring_drained.exchange(true, std::memory_order_acq_rel)) return;
-    std::string pending_loader;
-    std::string pending_errors;
-    g_async_ring.EmergencyHaltAndDrain(&pending_loader, &pending_errors);
+void EmergencyLocalSink(void*, const char* loader_data, std::size_t loader_len,
+                        const char* errors_data, std::size_t errors_len, bool flush_now) {
     const int file = g_file.load(std::memory_order_relaxed);
     const int errs = g_errors.load(std::memory_order_relaxed);
-    if (!pending_loader.empty()) {
-        MirrorWriteBytes(file, pending_loader.data(), pending_loader.size());
+    if (loader_len > 0) MirrorWriteBytes(file, loader_data, loader_len);
+    if (errors_len > 0) MirrorWriteBytes(errs, errors_data, errors_len);
+    if (flush_now) {
+        if (file >= 0) (void)hostfs::Flush(file);
+        if (errs >= 0 && errors_len > 0) (void)hostfs::Flush(errs);
     }
-    if (!pending_errors.empty()) {
-        MirrorWriteBytes(errs, pending_errors.data(), pending_errors.size());
+}
+
+void EmergencyMirrorSink(void*, const char* loader_data, std::size_t loader_len,
+                         const char* errors_data, std::size_t errors_len, bool flush_now) {
+    const int m = g_mirror.load(std::memory_order_relaxed);
+    const int me = g_mirror_errors.load(std::memory_order_relaxed);
+    if (loader_len > 0 && m >= 0) MirrorWriteBytes(m, loader_data, loader_len);
+    if (errors_len > 0 && me >= 0) MirrorWriteBytes(me, errors_data, errors_len);
+    if (flush_now) {
+        if (m >= 0) (void)hostfs::Flush(m);
+        if (me >= 0 && errors_len > 0) (void)hostfs::Flush(me);
     }
+}
+
+void DrainAsyncRingNonBlocking(bool halt) noexcept {
+    std::unique_lock<std::mutex> dlk(g_drain_mu, std::try_to_lock);
+    if (!dlk.owns_lock()) {
+        if (halt) {
+            (void)g_async_ring.TryDrainBuffers(true, nullptr, 0, nullptr, nullptr, 0, nullptr);
+        }
+        return;
+    }
+    (void)bbx::core::EmergencyDrainAndMirror(
+        g_async_ring, halt, g_drain_loader, sizeof(g_drain_loader), g_drain_errors,
+        sizeof(g_drain_errors), &EmergencyLocalSink, nullptr, g_mirror_mu, &EmergencyMirrorSink,
+        nullptr);
+}
+
+void DrainAsyncRingToLocalOnce() {
+    if (g_emergency_ring_drained.exchange(true, std::memory_order_acq_rel)) return;
+    DrainAsyncRingNonBlocking(/*halt=*/true);
 }
 
 // The handler must not allocate or lock: take the mutex only if it is free.
@@ -215,36 +249,68 @@ bool SafeReadU64(std::uint64_t addr, std::uint64_t* out) {
 // Up to `max` frames as module+offset, unwound with the image's own unwind
 // data (RtlVirtualUnwind): the .pdata the linker emitted is what the console
 // uses for its own crashes, so a stack here resolves the same way.
-int AppendFrames(const CONTEXT& context, char* out, std::size_t cap, std::size_t* used) {
-    CONTEXT frame = context;  // 1232 bytes: the stack is fine for one copy
+int AppendFrames(const CONTEXT& context, bool stack_overflow, char* out, std::size_t cap,
+                 std::size_t* used) {
+    if (stack_overflow) {
+        char desc[160];
+        DescribePc(static_cast<std::uintptr_t>(context.Rip), desc, sizeof(desc));
+        const int wrote = std::snprintf(out + *used, cap - *used,
+                                        "  #00 %s (stack overflow: unwind skipped)\n", desc);
+        if (wrote > 0 && static_cast<std::size_t>(wrote) < cap - *used) {
+            *used += static_cast<std::size_t>(wrote);
+        }
+        return 1;
+    }
+    if (g_unwind_busy.test_and_set(std::memory_order_acquire)) {
+        return 0;
+    }
+    struct UnwindRelease {
+        ~UnwindRelease() { g_unwind_busy.clear(std::memory_order_release); }
+    } release_guard;
+
+    g_unwind_frame = context;  // BSS copy: never puts 1,232 bytes onto a faulting stack
+    std::uint64_t stack_lo = 0;
+    std::uint64_t stack_hi = UINT64_MAX;
+    if (const auto* tib = reinterpret_cast<const NT_TIB*>(::NtCurrentTeb()); tib != nullptr) {
+        const auto lo = reinterpret_cast<std::uint64_t>(tib->StackLimit);
+        const auto hi = reinterpret_cast<std::uint64_t>(tib->StackBase);
+        if (lo < hi && g_unwind_frame.Rsp >= lo && g_unwind_frame.Rsp < hi) {
+            stack_lo = lo;
+            stack_hi = hi;
+        }
+    }
     int frames = 0;
     for (; frames < 32; ++frames) {
         char desc[160];
-        DescribePc(static_cast<std::uintptr_t>(frame.Rip), desc, sizeof(desc));
+        DescribePc(static_cast<std::uintptr_t>(g_unwind_frame.Rip), desc, sizeof(desc));
         const int wrote = std::snprintf(out + *used, cap - *used, "  #%02d %s\n", frames, desc);
         if (wrote <= 0 || static_cast<std::size_t>(wrote) >= cap - *used) break;
         *used += static_cast<std::size_t>(wrote);
 
+        if (g_unwind_frame.Rsp < stack_lo || g_unwind_frame.Rsp + 8 > stack_hi) break;
+
         DWORD64 image_base = 0;
-        const PRUNTIME_FUNCTION entry = ::RtlLookupFunctionEntry(frame.Rip, &image_base, nullptr);
+        const PRUNTIME_FUNCTION entry =
+            ::RtlLookupFunctionEntry(g_unwind_frame.Rip, &image_base, nullptr);
         if (entry == nullptr) {
             // A leaf function has no unwind data: its caller's address is at
             // the top of the stack, verified readable via VirtualQuery so a
             // corrupted Rsp never faults inside the crash reporter.
             std::uint64_t next = 0;
-            if (!SafeReadU64(frame.Rsp, &next) || next == 0) break;
-            frame.Rip = next;
-            frame.Rsp += 8;
+            if (!SafeReadU64(g_unwind_frame.Rsp, &next) || next == 0) break;
+            g_unwind_frame.Rip = next;
+            g_unwind_frame.Rsp += 8;
             continue;
         }
         std::uint64_t probe = 0;
-        if (!SafeReadU64(frame.Rsp, &probe)) break;
+        if (!SafeReadU64(g_unwind_frame.Rsp, &probe)) break;
+        const std::uint64_t prev_rsp = g_unwind_frame.Rsp;
         PVOID handler = nullptr;
         DWORD64 establisher = 0;
         KNONVOLATILE_CONTEXT_POINTERS volatile_ctx = {};
-        ::RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, frame.Rip, entry, &frame, &handler,
-                           &establisher, &volatile_ctx);
-        if (frame.Rip == 0) break;
+        ::RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, g_unwind_frame.Rip, entry,
+                           &g_unwind_frame, &handler, &establisher, &volatile_ctx);
+        if (g_unwind_frame.Rip == 0 || g_unwind_frame.Rsp < prev_rsp) break;
     }
     return frames;
 }
@@ -444,7 +510,9 @@ void ReportFault(const EXCEPTION_POINTERS* info, const char* lead) {
         advance(wrote);
         wrote = std::snprintf(g_report + used, cap - used, "  stack:\n");
         advance(wrote);
-        const int frames = AppendFrames(*context, g_report, cap, &used);
+        const bool is_stack_overflow =
+            record != nullptr && record->ExceptionCode == EXCEPTION_STACK_OVERFLOW;
+        const int frames = AppendFrames(*context, is_stack_overflow, g_report, cap, &used);
         wrote = std::snprintf(g_report + used, cap - used, "  (%d of 32 frame(s))\n", frames);
         advance(wrote);
     }
@@ -487,6 +555,7 @@ LONG CALLBACK LastChance(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     ReportFault(info, "fault");
+    DrainAsyncRingNonBlocking(/*halt=*/false);
     WriteRaw(g_report, true, /*to_debugger=*/false);
     if (g_crash >= 0) {
         std::unique_lock<std::mutex> lock(g_mirror_mu, std::try_to_lock_t());
@@ -505,7 +574,8 @@ void OnTerminate() {
     FatalFlushAndTerminate(g_report);
 }
 
-void FormatAndWrite(Level level, bool mirror_to_errors, const char* format, std::va_list args) {
+void FormatAndWrite(Level level, bool mirror_to_errors, bool immediate, const char* format,
+                    std::va_list args) {
     if (g_emergency_halted.load(std::memory_order_acquire)) return;
     if (level < g_level.load(std::memory_order_relaxed)) return;
     thread_local bool in_log = false;
@@ -536,17 +606,19 @@ void FormatAndWrite(Level level, bool mirror_to_errors, const char* format, std:
         if (g_recent_count < kRecentLineCap) ++g_recent_count;
     }
     // Never hold recent-log metadata across disk/USB flushes. Once the guest
-    // starts (`g_async_mode`), `kDebug`/`kInfo`/`kWarn` enqueue into the 256 KiB
-    // RAM ring so `ui-main` and CP threads NEVER block on USB `FlushFileBuffers`
-    // (#63). `kError` drains queued async lines first and flushes synchronously.
+    // starts (`g_async_mode`), `kDebug` and ordinary `kInfo` enqueue into the
+    // 256 KiB RAM ring so `ui-main` and CP threads NEVER block on USB
+    // `FlushFileBuffers` (#63). `kWarn`, `kError`, `LogMirroredMessage`, and
+    // `LogMilestone` drain queued RAM lines non-blockingly and flush immediately.
     const bool also_errors = mirror_to_errors || level >= Level::kWarn;
-    if (g_async_mode.load(std::memory_order_acquire) && level < Level::kError) {
+    const bool sync_flush = immediate || mirror_to_errors || level >= Level::kWarn;
+    if (g_async_mode.load(std::memory_order_acquire) && !sync_flush) {
         ::OutputDebugStringA(line);
         if (g_async_ring.Enqueue(line, std::strlen(line), also_errors)) {
             return;
         }
     } else if (g_async_mode.load(std::memory_order_acquire)) {
-        g_async_ring.FlushSync();
+        DrainAsyncRingNonBlocking(/*halt=*/false);
     }
     WriteRaw(line, also_errors);
 }
@@ -586,19 +658,24 @@ bool LogOpen(const std::string& local_state) {
     const int opened_errors = reset_errors >= 0
         ? hostfs::Open(errors_current, hostfs::kWrite | hostfs::kCreate | hostfs::kAppend) : -1;
 
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_file >= 0) {
-        if (opened_file >= 0) (void)hostfs::Close(opened_file);
-        if (opened_errors >= 0) (void)hostfs::Close(opened_errors);
-        if (opened_telemetry >= 0) (void)hostfs::Close(opened_telemetry);
-        return true;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_file >= 0) {
+            if (opened_file >= 0) (void)hostfs::Close(opened_file);
+            if (opened_errors >= 0) (void)hostfs::Close(opened_errors);
+            if (opened_telemetry >= 0) (void)hostfs::Close(opened_telemetry);
+            return true;
+        }
+        g_start = ::GetTickCount64();
+        g_recent_next = 0;
+        g_recent_count = 0;
+        g_file = opened_file;
+        g_bake_telemetry = opened_telemetry;
+        g_errors = opened_errors;
     }
-    g_start = ::GetTickCount64();
-    g_recent_next = 0;
-    g_recent_count = 0;
-    g_file = opened_file;
-    g_bake_telemetry = opened_telemetry;
-    g_errors = opened_errors;
+    if (g_file >= 0) {
+        LogMessage(Level::kInfo, "log: LastChance VEH %s", g_veh_source);
+    }
     return g_file >= 0;
 }
 
@@ -668,7 +745,7 @@ void LogIndependentTelemetry(const char* text) {
 void LogSetLevel(Level level) { g_level.store(level, std::memory_order_relaxed); }
 
 void LogVF(Level level, const char* format, std::va_list args) {
-    FormatAndWrite(level, /*mirror_to_errors=*/false, format, args);
+    FormatAndWrite(level, /*mirror_to_errors=*/false, /*immediate=*/false, format, args);
 }
 
 void LogMessage(Level level, const char* format, ...) {
@@ -678,13 +755,21 @@ void LogMessage(Level level, const char* format, ...) {
     va_end(args);
 }
 
+void LogMilestone(Level level, const char* format, ...) {
+    if (g_emergency_halted.load(std::memory_order_acquire)) return;
+    std::va_list args;
+    va_start(args, format);
+    FormatAndWrite(level, /*mirror_to_errors=*/false, /*immediate=*/true, format, args);
+    va_end(args);
+}
+
 void LogMirroredMessage(Level level, const char* format, ...) {
     if (g_emergency_halted.load(std::memory_order_acquire)) return;
     std::va_list args;
     va_start(args, format);
     // FormatAndWrite calls WriteRaw -> WriteAndFlush (hostfs::Flush / FlushFileBuffers)
     // on every open local and mirror handle once; avoid a second redundant flush pass.
-    FormatAndWrite(level, /*mirror_to_errors=*/true, format, args);
+    FormatAndWrite(level, /*mirror_to_errors=*/true, /*immediate=*/true, format, args);
     va_end(args);
 }
 
@@ -692,7 +777,7 @@ void LogMirroredBlock(const char* text) {
     if (text == nullptr || text[0] == '\0') return;
     if (g_emergency_halted.load(std::memory_order_acquire)) return;
     if (g_async_mode.load(std::memory_order_acquire)) {
-        g_async_ring.FlushSync();
+        DrainAsyncRingNonBlocking(/*halt=*/false);
     }
     WriteRaw(text, /*also_errors=*/true, /*to_debugger=*/false);
 }
@@ -723,6 +808,7 @@ void LogEmergencyWriteLocal(const char* text) {
 }
 
 void LogEmergencyWriteMirror(const char* text) {
+    DrainAsyncRingToLocalOnce();
     if (text == nullptr || text[0] == '\0') return;
     const int mirror = g_mirror.load(std::memory_order_relaxed);
     const int mirror_err = g_mirror_errors.load(std::memory_order_relaxed);
@@ -731,6 +817,16 @@ void LogEmergencyWriteMirror(const char* text) {
     if (!lock.owns_lock()) return;
     WriteAndFlush(mirror, text);
     WriteAndFlush(mirror_err, text);
+}
+
+void LogEmergencyWriteCrash(const char* text) {
+    DrainAsyncRingToLocalOnce();
+    if (text == nullptr || text[0] == '\0') return;
+    const int crash_fd = g_crash.load(std::memory_order_relaxed);
+    if (crash_fd < 0) return;
+    std::unique_lock<std::mutex> lock(g_mirror_mu, std::try_to_lock_t());
+    if (!lock.owns_lock()) return;
+    WriteAndFlush(crash_fd, text);
 }
 
 std::uint64_t LogElapsedMs() {
@@ -834,21 +930,53 @@ bool LogMirrorActive() {
 
 void InstallLastChanceLogger() {
     if (g_installed.exchange(true)) return;
-    // AddVectoredExceptionHandler is desktop-partition only in the SDK's family
-    // filter, but kernel32 exports it for apps too (and on the console). Resolve
-    // it by name instead of losing the last-chance log.
+    // On Xbox UWP AppContainer, `kernel32.dll` is not loaded — API sets resolve
+    // into `kernelbase.dll` / `ntdll.dll`. Probe `kernelbase.dll`, `ntdll.dll`
+    // (`RtlAddVectoredExceptionHandler`), `kernel32.dll`, and finally the module
+    // owning `VirtualQuery` so `LastChance` ALWAYS registers on retail Xbox OS.
     using AddVectoredFn = PVOID(WINAPI*)(ULONG, PVECTORED_EXCEPTION_HANDLER);
-    const HMODULE kernel = ::GetModuleHandleW(L"kernel32.dll");
-    const auto add_vectored = kernel == nullptr
-                                  ? nullptr
-                                  : reinterpret_cast<AddVectoredFn>(
-                                        ::GetProcAddress(kernel, "AddVectoredExceptionHandler"));
+    AddVectoredFn add_vectored = nullptr;
+    const char* source = nullptr;
+    struct Candidate {
+        const wchar_t* dll;
+        const char* proc;
+        const char* label;
+    };
+    static constexpr Candidate kCandidates[] = {
+        {L"kernelbase.dll", "AddVectoredExceptionHandler", "installed via kernelbase.dll"},
+        {L"ntdll.dll", "RtlAddVectoredExceptionHandler", "installed via ntdll.dll"},
+        {L"kernel32.dll", "AddVectoredExceptionHandler", "installed via kernel32.dll"},
+    };
+    for (const Candidate& c : kCandidates) {
+        if (const HMODULE mod = ::GetModuleHandleW(c.dll); mod != nullptr) {
+            if (auto fn = reinterpret_cast<AddVectoredFn>(::GetProcAddress(mod, c.proc));
+                fn != nullptr) {
+                add_vectored = fn;
+                source = c.label;
+                break;
+            }
+        }
+    }
+    if (add_vectored == nullptr) {
+        HMODULE vq_mod = nullptr;
+        if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 reinterpret_cast<LPCWSTR>(&::VirtualQuery), &vq_mod) &&
+            vq_mod != nullptr) {
+            add_vectored = reinterpret_cast<AddVectoredFn>(
+                ::GetProcAddress(vq_mod, "AddVectoredExceptionHandler"));
+            if (add_vectored != nullptr) source = "installed via VirtualQuery module";
+        }
+    }
     if (add_vectored != nullptr) {
         // Register LAST (First=0) so demand-commit handlers such as
         // win_vm's sec_reserve_veh (registered with First=1) resolve benign
         // SEC_RESERVE page faults before LastChance logs anything.
-        add_vectored(0, &LastChance);
+        const PVOID handle = add_vectored(0, &LastChance);
+        std::snprintf(g_veh_source, sizeof(g_veh_source), "%s (%s)", source,
+                      handle != nullptr ? "ok" : "returned null");
     } else {
+        std::snprintf(g_veh_source, sizeof(g_veh_source), "unavailable");
         LogMessage(Level::kWarn, "log: no vectored exception handler; first-chance faults unseen");
     }
     ::SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* info) -> LONG {
@@ -856,6 +984,19 @@ void InstallLastChanceLogger() {
         FatalFlushAndTerminate(g_report);
     });
     std::set_terminate(&OnTerminate);
+    _set_invalid_parameter_handler(
+        [](const wchar_t*, const wchar_t*, const wchar_t*, unsigned, std::uintptr_t) {
+            std::snprintf(g_report, sizeof(g_report),
+                          "\n! invalid CRT parameter\n  backend: %s\n  last: %s\n",
+                          g_crumb[0] != '\0' ? g_crumb : "(nothing recorded)", g_last_line);
+            FatalFlushAndTerminate(g_report);
+        });
+    _set_purecall_handler([]() {
+        std::snprintf(g_report, sizeof(g_report),
+                      "\n! pure virtual call\n  backend: %s\n  last: %s\n",
+                      g_crumb[0] != '\0' ? g_crumb : "(nothing recorded)", g_last_line);
+        FatalFlushAndTerminate(g_report);
+    });
     std::signal(SIGABRT, [](int) {
         std::snprintf(g_report, sizeof(g_report),
                       "=== bbxbox abort (SIGABRT) ===\ncrumb: %s\nlast_line: %s\n",

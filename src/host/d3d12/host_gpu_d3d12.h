@@ -84,6 +84,8 @@ struct GuestGpuBinding {
     bool (*mem_write_serial)(void* user, std::uint64_t va, const void* data, std::size_t bytes,
                              std::uint64_t* out_serial) = nullptr;
     bool (*mem_has_pending)(void* user) = nullptr;
+    bool (*has_pending)(void* user) = nullptr;
+    void (*log_line)(void* user, bool warn, const char* msg) = nullptr;
     bool (*mem_fill)(void* user, std::uint64_t va, std::uint32_t value, std::size_t bytes) = nullptr;
     bool (*mem_copy)(void* user, std::uint64_t dst_va, std::uint64_t src_va, std::size_t bytes) = nullptr;
     bool (*read_guest)(void* user, std::uint64_t va, void* out, std::size_t bytes) = nullptr;

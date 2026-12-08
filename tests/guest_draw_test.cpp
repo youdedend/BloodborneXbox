@@ -48,14 +48,14 @@ struct Registers {
         for (std::uint32_t i = 0; i < 16; ++i) sh[at + i] = first + i;
     }
     // CB_COLORn_BASE, PITCH, SLICE, VIEW, INFO.
-    void Color(std::uint32_t t, std::uint64_t base, std::uint32_t pitch_bytes, std::uint32_t height_px,
+    void Color(std::uint32_t t, std::uint64_t base, std::uint32_t pitch_px, std::uint32_t height_px,
                std::uint32_t format, std::uint32_t number_type, std::uint32_t comp_swap) {
         std::uint32_t* c = ctx.data() + 0x318 + t * 0x0f;
         c[0] = static_cast<std::uint32_t>(base >> 8);
-        c[1] = pitch_bytes / 8 - 1;
-        // CB_COLORn_SLICE counts 64-byte units of the padded slice, and the padded
-        // height is that slice over the row's pitch - host/render.cpp's two lines.
-        c[2] = pitch_bytes * height_px / 64 - 1;
+        c[1] = pitch_px / 8 - 1;
+        // CB_COLORn_SLICE counts 64-pixel tile units of the padded slice, and the
+        // padded height is that slice over the row's pixel pitch (render.cpp:17946).
+        c[2] = pitch_px * height_px / 64 - 1;
         c[3] = 0;
         c[4] = ((format & 0x1fu) << 2) | ((number_type & 7u) << 8) | ((comp_swap & 3u) << 11);
     }
@@ -71,13 +71,14 @@ Registers OneDraw() {
     r.Program(0x08, 0x2000, 0x0000c3c0u, 0x0000000bu);  // PS
     r.User(0x4c, 0x1100);
     r.User(0x0c, 0x2200);
-    r.Color(0, 0x4000'0000ull, 7680, 1080, /*format=*/10, /*unorm=*/0, /*swap=*/0);
+    r.Color(0, 0x4000'0000ull, 1920, 1080, /*format=*/10, /*unorm=*/0, /*swap=*/0);
     r.ctx[0x8e] = 0x1;  // CB_TARGET_MASK: target 0, one channel
     r.ctx[0x8f] = 0xf;  // CB_SHADER_MASK: all four components exported
     r.ctx[0x1c5] = 0;
-    r.ctx[0x10] = 3;    // DB_Z_INFO: Z_32
-    r.ctx[0x11] = 0;    // DB_STENCIL_INFO: no stencil plane
-    r.ctx[0x200] = 2;   // DB_DEPTH_CONTROL: Z_WRITE
+    r.ctx[0x10] = 3;            // DB_Z_INFO: Z_32
+    r.ctx[0x11] = 0;            // DB_STENCIL_INFO: no stencil plane
+    r.ctx[0x12] = 0x0060'0000u; // DB_Z_READ_BASE: 0x60000000
+    r.ctx[0x200] = 6;           // DB_DEPTH_CONTROL: Z_ENABLE (bit 1) | Z_WRITE_ENABLE (bit 2)
     r.Scissor(1920, 1080);
     r.uconfig[0x242] = 4;  // VGT_PRIMITIVE_TYPE: triangles
     return r;
@@ -126,7 +127,7 @@ TEST(GuestDraw_DecodesTheTargetsExtentFormatAndAddress) {
 
 TEST(GuestDraw_SrgbAndTheScissorComeThroughToo) {
     Registers r = OneDraw();
-    r.Color(0, 0x4000'0000ull, 7680, 1080, 10, /*number_type=*/6, 0);  // 6 = srgb in a CB target
+    r.Color(0, 0x4000'0000ull, 1920, 1080, 10, /*number_type=*/6, 0);  // 6 = srgb in a CB target
     r.Scissor(1280, 720);
     const DrawIdentity id = DecodeDraw(r.sh.data(), r.ctx.data(), r.uconfig.data());
     CHECK(id.verdict == DrawVerdict::kOk);
@@ -142,6 +143,7 @@ TEST(GuestDraw_TheDepthTargetIsDecidedByItsTwoBitsAndTheStencilPlane) {
     DrawIdentity id = DecodeDraw(r.sh.data(), r.ctx.data(), r.uconfig.data());
     CHECK_EQ(id.depth_format, static_cast<std::uint32_t>(DxgiFormat::kD32Float));
     CHECK(id.depth_write);
+    CHECK(id.has_active_depth_target());
     r.ctx[0x10] = 1;  // Z_16
     id = DecodeDraw(r.sh.data(), r.ctx.data(), r.uconfig.data());
     CHECK_EQ(id.depth_format, static_cast<std::uint32_t>(DxgiFormat::kD16Unorm));
@@ -162,6 +164,7 @@ TEST(GuestDraw_ADrawWithoutItsDepthTargetSaysSoWithoutRefusing) {
     CHECK(id.verdict == DrawVerdict::kOk);  // a colour-only draw is a draw
     CHECK_EQ(id.depth_format, 0u);
     CHECK(!id.depth_write);
+    CHECK(!id.has_active_depth_target());
 }
 
 TEST(GuestDraw_ADrawWithoutAVertexProgramIsRefusedByName) {
@@ -183,22 +186,25 @@ TEST(GuestDraw_ADrawWithoutAPixelProgramIsRefusedByName) {
 
 TEST(GuestDraw_ADrawThatEnablesNoTargetIsRefused) {
     Registers r = OneDraw();
+    r.ctx[0x200] = 0;  // no depth/stencil active either
     r.ctx[0x8e] = 0;
     CHECK(DecodeDraw(r.sh.data(), r.ctx.data(), r.uconfig.data()).verdict == DrawVerdict::kNoTarget);
     // A mask that names target 0 with a base of zero is the same thing: there is
     // nothing to render into, and the console must not invent a target.
     r = OneDraw();
+    r.ctx[0x200] = 0;
     r.ctx[0x318] = 0;
     CHECK(DecodeDraw(r.sh.data(), r.ctx.data(), r.uconfig.data()).verdict == DrawVerdict::kNoTarget);
-    // So is a shader mask of zero: nothing is exported.
+    // So is a shader mask of zero when no depth target is active.
     r = OneDraw();
+    r.ctx[0x200] = 0;
     r.ctx[0x8f] = 0;
     CHECK(DecodeDraw(r.sh.data(), r.ctx.data(), r.uconfig.data()).verdict == DrawVerdict::kNoTarget);
 }
 
 TEST(GuestDraw_ATargetFormatThisPortDoesNotMapIsRefusedWithItsFields) {
     Registers r = OneDraw();
-    r.Color(0, 0x4000'0000ull, 7680, 1080, /*format=*/31, 0, 0);
+    r.Color(0, 0x4000'0000ull, 1920, 1080, /*format=*/31, 0, 0);
     const DrawIdentity id = DecodeDraw(r.sh.data(), r.ctx.data(), r.uconfig.data());
     CHECK(id.verdict == DrawVerdict::kUnknownTargetFormat);
     const std::string line = DrawIdentityLine(id);
@@ -207,22 +213,21 @@ TEST(GuestDraw_ATargetFormatThisPortDoesNotMapIsRefusedWithItsFields) {
 }
 
 TEST(GuestDraw_APitchTooNarrowForTheFormatIsRefusedNotRoundedUp) {
-    // CB_COLORn_SLICE counts 64-byte units of the slice, and the padded height is
-    // that slice over the row's pitch. A slice of one unit with a 16 KiB row is
+    // CB_COLORn_SLICE counts 64-pixel tile units of the slice, and the padded height is
+    // that slice over the row's pixel pitch. A slice of one unit with a 16K-pixel row is
     // zero rows: a target with no pixels in it, refused rather than rounded up.
     Registers r = OneDraw();
-    r.Color(0, 0x4000'0000ull, 7680, 1080, /*format=*/10, 0, 0);
-    r.ctx[0x318 + 1] = 2047;  // CB_COLOR0_PITCH: (2047 + 1) * 8 = a 16 KiB row
-    r.ctx[0x318 + 2] = 0;     // CB_COLOR0_SLICE: (0 + 1) * 64 = one 64-byte unit
+    r.Color(0, 0x4000'0000ull, 1920, 1080, /*format=*/10, 0, 0);
+    r.ctx[0x318 + 1] = 2047;  // CB_COLOR0_PITCH: (2047 + 1) * 8 = 16384 pixels
+    r.ctx[0x318 + 2] = 0;     // CB_COLOR0_SLICE: (0 + 1) * 64 = 64 pixels
     const DrawIdentity id = DecodeDraw(r.sh.data(), r.ctx.data(), r.uconfig.data());
     CHECK(id.verdict == DrawVerdict::kNoTargetExtent);
-    CHECK(DrawIdentityLine(id).find("a slice of", std::string::npos) == std::string::npos);
-    CHECK(DrawIdentityLine(id).find("slice of 64 bytes") != std::string::npos);
+    CHECK(DrawIdentityLine(id).find("slice of 64 pixels") != std::string::npos);
 }
 
 TEST(GuestDraw_TheSecondTargetIsADifferentEntryNotADifferentDraw) {
     Registers r = OneDraw();
-    r.Color(1, 0x5000'0000ull, 3840, 1080, 10, 0, 0);
+    r.Color(1, 0x5000'0000ull, 960, 1080, 10, 0, 0);
     r.ctx[0x8e] = 0x11;  // targets 0 and 1
     const DrawIdentity id = DecodeDraw(r.sh.data(), r.ctx.data(), r.uconfig.data());
     CHECK(id.verdict == DrawVerdict::kOk);
@@ -249,7 +254,7 @@ TEST(GuestDraw_TheFingerprintIsTheSameDrawTwiceAndNotADifferentOne) {
     // The same programs into another target is another pipeline configuration, and
     // the log has to say so once rather than once per target.
     Registers moved = OneDraw();
-    moved.Color(0, 0x5000'0000ull, 7680, 1080, 10, 0, 0);
+    moved.Color(0, 0x5000'0000ull, 1920, 1080, 10, 0, 0);
     CHECK(DrawFingerprint(a) != DrawFingerprint(DecodeDraw(moved.sh.data(), moved.ctx.data(), moved.uconfig.data())));
     // So is another pixel program, and so is another scissor.
     Registers other_ps = OneDraw();
@@ -386,24 +391,31 @@ TEST(GuestDraw_GraphicsPsoKeyTracksFixedStateAndIgnoresDynamicState) {
     Registers a = OneDraw();
     Registers same_pso = OneDraw();
     // Moving the target VA or scissor changes dynamic state, not the PSO.
-    same_pso.Color(0, 0x5500'0000ull, 7680, 1080, 10, 0, 0);
+    same_pso.Color(0, 0x5500'0000ull, 1920, 1080, 10, 0, 0);
     same_pso.Scissor(640, 360);
     const DrawIdentity id_a = DecodeDraw(a.sh.data(), a.ctx.data(), a.uconfig.data());
     const DrawIdentity id_same = DecodeDraw(same_pso.sh.data(), same_pso.ctx.data(), same_pso.uconfig.data());
     CHECK(GraphicsPsoKey(11, 22, id_a) == GraphicsPsoKey(11, 22, id_same));
 
-    // Changing cull mode, blend enable, or shader keys must produce a distinct PSO key.
+    // Changing cull mode, blend enable, shader keys, or per-slot DXGI vertex format
+    // must produce a distinct PSO key.
     Registers diff_cull = OneDraw();
     diff_cull.ctx[0x205] = 2u;
     const DrawIdentity id_cull = DecodeDraw(diff_cull.sh.data(), diff_cull.ctx.data(), diff_cull.uconfig.data());
     CHECK(!(GraphicsPsoKey(11, 22, id_a) == GraphicsPsoKey(11, 22, id_cull)));
     CHECK(!(GraphicsPsoKey(11, 22, id_a) == GraphicsPsoKey(11, 23, id_a)));
+
+    std::uint32_t fmt_a[16]{};
+    std::uint32_t fmt_b[16]{};
+    fmt_a[0] = 2u;  // R32G32B32A32_FLOAT / _UINT
+    fmt_b[0] = 30u; // R8G8B8A8_UINT
+    CHECK(!(GraphicsPsoKey(11, 22, id_a, fmt_a) == GraphicsPsoKey(11, 22, id_a, fmt_b)));
 }
 
 TEST(GuestDraw_DecodeClearViewColorAndDepthStencil) {
-    // 1. Color RTV clear decoded from pitch/slice and sRGB number type.
+    // 1. Color RTV clear decoded from pixel pitch/slice and sRGB number type.
     Registers r = OneDraw();
-    r.Color(0, 0x4000'0000ull, 7680, 1080, /*format=*/10, /*number_type=*/6, /*swap=*/0);
+    r.Color(0, 0x4000'0000ull, 1920, 1080, /*format=*/10, /*number_type=*/6, /*swap=*/0);
     ClearViewInput color_in{};
     color_in.depth = false;
     for (int i = 0; i < 5; ++i) color_in.color[i] = r.ctx[0x318 + i];
@@ -447,4 +459,120 @@ TEST(GuestDraw_DecodeClearViewColorAndDepthStencil) {
     bad_in.color[0] = 0;
     CHECK(!DecodeClearView(bad_in).ok);
 }
+
+TEST(GuestDraw_GxDrawInputsFullAndPartialMerge) {
+    // Direct GX host-draw token (`d.gx_render && !d.gx_partial`) decoded via DecodeDrawInputs.
+    GxDrawInputs gx{};
+    gx.vs_pgm[0] = static_cast<std::uint32_t>(0x1800'4000ull >> 8);
+    gx.ps_pgm[0] = static_cast<std::uint32_t>(0x1800'8000ull >> 8);
+    gx.vs_user[0] = 0xdeadbeefu;
+    gx.ps_user[0] = 0xcafebabeu;
+    gx.color[0][0] = static_cast<std::uint32_t>(0x4400'0000ull >> 8);
+    gx.color[0][1] = 1920u / 8u - 1u;
+    gx.color[0][2] = 1920u * 1088u / 64u - 1u;  // macro-tile padded 1088 rows
+    gx.color[0][4] = (10u << 2);                 // R8G8B8A8_UNORM
+    gx.color_extent[0] = (1920u << 16) | 1080u;  // true extent clamps 1088 -> 1080
+    gx.target_mask = 0x0fu;
+    gx.cb_shader_mask = 0x0fu;
+    gx.prim = 17u;  // VGT_PRIMITIVE_TYPE = RECTLIST
+    gx.screen_scissor[1] = 1920u | (1080u << 16);
+
+    const DrawIdentity full_id = DecodeDrawInputs(gx);
+    CHECK(full_id.verdict == DrawVerdict::kOk);
+    CHECK_EQ(full_id.vs.code_va, 0x1800'4000ull);
+    CHECK_EQ(full_id.ps.code_va, 0x1800'8000ull);
+    CHECK_EQ(full_id.vs.user[0], 0xdeadbeefu);
+    CHECK_EQ(full_id.targets[0].width, 1920u);
+    CHECK_EQ(full_id.targets[0].height, 1080u);
+    CHECK_EQ(full_id.prim, 17u);
+
+    // Partial GX override (YEBIS post-FX): keeps PM4 target/raster/topology state, overrides VS/PS + user SGPRs.
+    Registers pm4 = OneDraw();
+    GxDrawInputs partial{};
+    partial.vs_pgm[0] = static_cast<std::uint32_t>(0x2200'0000ull >> 8);
+    partial.ps_pgm[0] = static_cast<std::uint32_t>(0x2300'0000ull >> 8);
+    partial.vs_user[2] = 0x7777'8888u;
+    partial.cb_shader_mask = 0x0fu;
+    const GxDrawInputs pm4_reg = InputsFromRegisters(pm4.sh.data(), pm4.ctx.data(), pm4.uconfig.data());
+    const GxDrawInputs pm4_merged = MergeGxDrawInputs(pm4_reg, partial);
+    const DrawIdentity part_id = DecodeDrawInputs(pm4_merged);
+    CHECK(part_id.verdict == DrawVerdict::kOk);
+    CHECK_EQ(part_id.vs.code_va, 0x2200'0000ull);
+    CHECK_EQ(part_id.ps.code_va, 0x2300'0000ull);
+    CHECK_EQ(part_id.vs.user[2], 0x7777'8888u);
+    CHECK_EQ(part_id.targets[0].base, 0x4000'0000ull);
+    CHECK_EQ(part_id.prim, 4u);
+}
+
+TEST(GuestDraw_DbRenderControlFastClearsAndDepthOnlyDraws) {
+    // 1. DB_RENDER_CONTROL depth+stencil fast clear draw (no PS, no color target).
+    Registers clr{};
+    clr.Program(0x48, 0x1000, 0x0000c1c0u, 0x0000000au);
+    clr.ctx[0x00] = 3u;            // DB_RENDER_CONTROL: DEPTH_CLEAR_ENABLE | STENCIL_CLEAR_ENABLE
+    clr.ctx[0x0a] = 0x55u;         // DB_STENCIL_CLEAR
+    const float clear_z = 1.0f;
+    std::memcpy(&clr.ctx[0x0b], &clear_z, sizeof(float));
+    clr.ctx[0x10] = 3u;            // Z_32
+    clr.ctx[0x11] = 1u;            // stencil plane
+    clr.ctx[0x12] = 0x0060'0000u;  // 0x60000000
+    clr.ctx[0x16] = (239u) | (134u << 11);  // 1920x1080
+    clr.uconfig[0x242] = 17u;      // RECTLIST
+    const DrawIdentity clr_id = DecodeDraw(clr.sh.data(), clr.ctx.data(), clr.uconfig.data());
+    CHECK(clr_id.verdict == DrawVerdict::kOk);
+    CHECK(clr_id.clear_only_draw);
+    CHECK(clr_id.render_control_clear_depth);
+    CHECK(clr_id.render_control_clear_stencil);
+    CHECK_EQ(clr_id.depth_clear_value, 1.0f);
+    CHECK_EQ(clr_id.stencil_clear_value, 0x55u);
+    CHECK(clr_id.has_active_depth_target());
+
+    // 2. Depth-only shadow/prepass draw (VS only, PS=0, CB_TARGET_MASK=0, depth write active).
+    Registers shadow = OneDraw();
+    shadow.Program(0x08, 0, 0, 0);
+    shadow.ctx[0x8e] = 0;
+    shadow.ctx[0x8f] = 0;
+    shadow.ctx[0x16] = (127u) | (127u << 11);  // 1024x1024 shadow map
+    const DrawIdentity sh_id = DecodeDraw(shadow.sh.data(), shadow.ctx.data(), shadow.uconfig.data());
+    CHECK(sh_id.verdict == DrawVerdict::kOk);
+    CHECK_EQ(sh_id.target_count, 0u);
+    CHECK(sh_id.has_active_depth_target());
+    CHECK_EQ(sh_id.ps.code_va, 0ull);
+
+    // 3. Stale DB_Z_INFO / DB_Z_READ_BASE left over from an earlier pass must NOT bind a DSV
+    // on a color-only UI/fullscreen draw when depth_test/depth_write/stencil are all off.
+    Registers stale_z = OneDraw();
+    stale_z.ctx[0x200] = 0;  // DB_DEPTH_CONTROL = 0
+    const DrawIdentity ui_id = DecodeDraw(stale_z.sh.data(), stale_z.ctx.data(), stale_z.uconfig.data());
+    CHECK(ui_id.verdict == DrawVerdict::kOk);
+    CHECK(!ui_id.has_active_depth_target());
+}
+
+TEST(GuestDraw_VertexFormatDescriptorsAndCpuUnpack) {
+    // 1. Hardware _UINT slot formats + element byte sizes.
+    CHECK(VertexBufferDxgiFormat(/*dfmt=*/10) == DxgiFormat::kR8G8B8A8Uint);
+    CHECK_EQ(VertexFormatBytes(/*dfmt=*/10), 4u);
+    CHECK(VertexBufferDxgiFormat(/*dfmt=*/14) == DxgiFormat::kR32G32B32A32Uint);
+    CHECK_EQ(VertexFormatBytes(/*dfmt=*/14), 16u);
+    CHECK(VertexBufferDxgiFormat(/*dfmt=*/0) == DxgiFormat::kUnknown);
+
+    // 2. Fast-path VertexFormatDescriptor returns 0 for non-standard swizzle or packed 2_10_10_10,
+    // triggering CPU DecodeGcnVertexElement.
+    const std::uint8_t rgba_in[4] = {255u, 128u, 0u, 64u};
+    // w3: swizzle x=B(6), y=G(5), z=R(4), w=ONE(1), nfmt=UNORM(0), dfmt=8_8_8_8(10).
+    const std::uint32_t w3_bgr1 =
+        (6u << 0) | (5u << 3) | (4u << 6) | (1u << 9) | (0u << 12) | (10u << 15);
+    CHECK_EQ(VertexFormatDescriptor(w3_bgr1), 0u);
+
+    std::uint32_t raw_u32[4]{};
+    CHECK(DecodeGcnVertexElement(rgba_in, w3_bgr1, raw_u32));
+    float unpacked[4]{};
+    std::memcpy(unpacked, raw_u32, sizeof(unpacked));
+    CHECK_EQ(unpacked[0], 0.0f);
+    CHECK_EQ(unpacked[2], 1.0f);
+    CHECK_EQ(unpacked[3], 1.0f);
+
+    // 3. FallbackDecodedVertexDescriptor marks 4 float32 components (`kind=1 | (4 << 4)`).
+    CHECK_EQ(FallbackDecodedVertexDescriptor(w3_bgr1), 1u | (4u << 4));
+}
+
 

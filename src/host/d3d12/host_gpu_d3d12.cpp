@@ -253,10 +253,29 @@ const memory_policy::Policy& host_gpu_memory_policy() {
 // gnm_exec's EOP waits and video.cpp's flip-after-GPU ask these questions, and
 // the answers are the device's monotonic fence values.
 std::uint64_t host_gpu_work_needs() {
-    std::lock_guard<std::mutex> lock(mutex());
-    const GuestGpuBinding* gpu = g_bound;
-    if (!gpu || !gpu->fence_submitted) return 0;
-    return gpu->fence_submitted(gpu->user);
+    GuestGpuBinding snap{};
+    {
+        std::lock_guard<std::mutex> lock(mutex());
+        if (!g_bound || !g_bound->fence_submitted) return 0;
+        snap = *g_bound;
+    }
+    const std::uint64_t submitted = snap.fence_submitted(snap.user);
+    const bool pending = snap.has_pending ? snap.has_pending(snap.user)
+                                          : (snap.mem_has_pending && snap.mem_has_pending(snap.user));
+    return pending ? (submitted + 1ull) : submitted;
+}
+
+bool host_gpu_submit_for_flip(std::uint64_t need) {
+    if (need == 0) return false;
+    GuestGpuBinding snap{};
+    {
+        std::lock_guard<std::mutex> lock(mutex());
+        if (!g_bound || !g_bound->fence_submitted || !g_bound->fence_signal) return false;
+        snap = *g_bound;
+    }
+    if (snap.fence_submitted(snap.user) >= need) return false;
+    const std::uint64_t now = snap.fence_signal(snap.user);
+    return now >= need;
 }
 
 std::uint64_t host_gpu_submissions_completed() {
@@ -440,37 +459,38 @@ void host_gpu_read_guest(std::uint64_t va, std::size_t bytes, void* out) {
 
 // ---- dispatch ---------------------------------------------------------------------
 bool host_gpu_dispatch(const GpuDispatch& d) {
-    std::lock_guard<std::mutex> lock(mutex());
-    Counters& c = counters();
-    ++c.dispatches;
-    const GuestGpuBinding* gpu = g_bound;
-    if (!gpu) {
-        Refuse(0, GuestDispatchRefusal::kNoDevice, "no device binding installed");
-        return false;
+    GuestGpuBinding snap{};
+    {
+        std::lock_guard<std::mutex> lock(mutex());
+        Counters& c = counters();
+        ++c.dispatches;
+        if (!g_bound) {
+            Refuse(0, GuestDispatchRefusal::kNoDevice, "no device binding installed");
+            return false;
+        }
+        snap = *g_bound;
     }
-    // The program's identity, exactly as the bake computes it: the words the
-    // guest's COMPUTE_PGM_LO/HI point at, and the stage facts the dispatch's
-    // registers state (bbx_shader_cache.h ConsoleStageKeyOf).
     std::uint64_t key = 0;
-    if (gpu->dispatch_key) {
-        key = gpu->dispatch_key(gpu->user, d);
+    if (snap.dispatch_key) {
+        key = snap.dispatch_key(snap.user, d);
     }
     if (key == 0) {
+        std::lock_guard<std::mutex> lock(mutex());
         Refuse(d.code_va, GuestDispatchRefusal::kBadProgram, "the dispatch names no readable program");
         return false;
     }
-    if (gpu->dispatch) {
-        // The pipeline (5B-2): the binding resolves the cached DXIL into a
-        // compute PSO, binds the StageParams CBV and the space-3 tables, and
-        // issues the dispatch. Its answer is the truth about what happened.
-        if (gpu->dispatch(gpu->user, key, d)) {
-            ++c.dispatched;
+    if (snap.dispatch) {
+        if (snap.dispatch(snap.user, key, d)) {
+            std::lock_guard<std::mutex> lock(mutex());
+            ++counters().dispatched;
             Publish();
             return true;
         }
+        std::lock_guard<std::mutex> lock(mutex());
         Refuse(key, GuestDispatchRefusal::kNoPipeline, "the binding could not build the pipeline");
         return false;
     }
+    std::lock_guard<std::mutex> lock(mutex());
     Refuse(key, GuestDispatchRefusal::kCacheMiss, "no dispatch hook: the baked cache answered nothing");
     return false;
 }
@@ -482,51 +502,151 @@ GpuDispatchClass host_gpu_last_dispatch_class(const char** program) {
 
 std::uint32_t host_gpu_dispatch_user_reads() { return 0; }
 
+namespace {
+
+GxDrawInputs GxInputsFromGpuDraw(const GpuDrawInputs& src) {
+    GxDrawInputs out{};
+    std::memcpy(out.vs_pgm, src.vs_pgm, sizeof(out.vs_pgm));
+    std::memcpy(out.ps_pgm, src.ps_pgm, sizeof(out.ps_pgm));
+    std::memcpy(out.vs_user, src.vs_user, sizeof(out.vs_user));
+    std::memcpy(out.ps_user, src.ps_user, sizeof(out.ps_user));
+    out.gs = src.gs;
+    out.tess = src.tess;
+    out.prim = src.prim;
+    out.target_mask = src.target_mask;
+    out.cb_shader_mask = src.cb_shader_mask;
+    out.ps_col_format = src.ps_col_format;
+    std::memcpy(out.color, src.color, sizeof(out.color));
+    std::memcpy(out.blend, src.blend, sizeof(out.blend));
+    std::memcpy(out.color_extent, src.color_extent, sizeof(out.color_extent));
+    out.depth_extent = src.depth_extent;
+    std::memcpy(out.blend_const, src.blend_const, sizeof(out.blend_const));
+    out.depth_control = src.depth_control;
+    out.stencil_control = src.stencil_control;
+    out.stencil_ref = src.stencil_ref;
+    out.stencil_ref_bf = src.stencil_ref_bf;
+    out.render_control = src.render_control;
+    out.depth_clear = src.depth_clear;
+    out.stencil_clear = src.stencil_clear;
+    out.z_info = src.z_info;
+    out.stencil_info = src.stencil_info;
+    out.z_read_base = src.z_read_base;
+    out.depth_size = src.depth_size;
+    out.su_sc_mode = src.su_sc_mode;
+    out.clip_cntl = src.clip_cntl;
+    out.ps_input_ena = src.ps_input_ena;
+    out.ps_in_control = src.ps_in_control;
+    out.vs_out_cntl = src.vs_out_cntl;
+    std::memcpy(out.ps_input_cntl, src.ps_input_cntl, sizeof(out.ps_input_cntl));
+    out.ps_input_count = src.ps_input_count;
+    std::memcpy(out.vport, src.vport, sizeof(out.vport));
+    std::memcpy(out.screen_scissor, src.screen_scissor, sizeof(out.screen_scissor));
+    std::memcpy(out.generic_scissor, src.generic_scissor, sizeof(out.generic_scissor));
+    std::memcpy(out.vport_scissor, src.vport_scissor, sizeof(out.vport_scissor));
+    out.sc_mode_cntl_0 = src.sc_mode_cntl_0;
+    out.base_vertex = src.base_vertex;
+    return out;
+}
+
+}  // namespace
+
 bool host_gpu_draw(const GpuDraw& d) {
-    std::lock_guard<std::mutex> lock(mutex());
-    Counters& c = counters();
-    ++c.draws;
-    // Step 1 of the graphics half (5B-2b): what this draw is, from the guest's own
-    // registers and from nothing else - the two stage programs, the targets and
-    // their formats, the depth format, the scissor. No field is guessed, and an
-    // identity this port cannot build a pipeline for is refused by name here
-    // rather than dropped by a counter.
-    // The stage list is the session's answer (`GpuDrawInputs::stages`, i.e.
-    // VGT_SHADER_STAGES_EN); with no GX inputs there is nothing to say it, so 0.
-    const std::uint32_t stages =
-        d.gx != nullptr ? d.gx->stages : (d.ctx != nullptr ? d.ctx[0x2d5] : 0u);
-    const DrawIdentity identity = DecodeDraw(d.sh, d.ctx, d.uconfig, stages);
-    const std::uint64_t fingerprint = DrawFingerprint(identity);
-    if (identity.verdict != DrawVerdict::kOk) {
-        ++c.draw_refusals;
-        if (c.logged_draw_refusals.insert(fingerprint).second) {
-            std::fprintf(stderr, "host_gpu: draw %llu refused: %s\n", static_cast<unsigned long long>(c.draws),
-                         DrawIdentityLine(identity).c_str());
+    GuestGpuBinding snap{};
+    bool has_binding = false;
+    DrawIdentity identity{};
+    std::uint64_t draw_num = 0;
+    bool log_refusal = false;
+    bool log_identified = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex());
+        Counters& c = counters();
+        draw_num = ++c.draws;
+        if (g_bound != nullptr) {
+            snap = *g_bound;
+            has_binding = true;
         }
-        Publish();
+        const std::uint32_t stages =
+            d.gx != nullptr ? d.gx->stages : (d.ctx != nullptr ? d.ctx[0x2d5] : 0u);
+        if (d.gx != nullptr && d.gx_render) {
+            const GxDrawInputs gx_in = GxInputsFromGpuDraw(*d.gx);
+            if (d.gx_partial) {
+                const GxDrawInputs reg_in = InputsFromRegisters(d.sh, d.ctx, d.uconfig);
+                identity = DecodeDrawInputs(MergeGxDrawInputs(reg_in, gx_in), stages);
+            } else {
+                identity = DecodeDrawInputs(gx_in, stages);
+            }
+        } else {
+            identity = DecodeDraw(d.sh, d.ctx, d.uconfig, stages);
+        }
+        const std::uint64_t fingerprint = DrawFingerprint(identity);
+        if (identity.verdict != DrawVerdict::kOk) {
+            ++c.draw_refusals;
+            log_refusal = c.logged_draw_refusals.insert(fingerprint).second &&
+                          c.logged_draw_refusals.size() <= 32;
+            Publish();
+        } else {
+            ++c.draws_identified;
+            log_identified = c.logged_draws.insert(fingerprint).second &&
+                             c.logged_draws.size() <= 24;
+        }
+    }
+
+    if (identity.verdict != DrawVerdict::kOk) {
+        if (log_refusal) {
+            char msg[512];
+            std::snprintf(msg, sizeof(msg), "host_gpu: draw %llu refused: %s",
+                          static_cast<unsigned long long>(draw_num),
+                          DrawIdentityLine(identity).c_str());
+            std::fprintf(stderr, "%s\n", msg);
+            if (has_binding && snap.log_line != nullptr) {
+                snap.log_line(snap.user, /*warn=*/true, msg);
+            }
+        }
         return false;
     }
-    ++c.draws_identified;
-    if (c.logged_draws.insert(fingerprint).second) {
-        std::fprintf(stderr, "host_gpu: draw %llu: %s\n", static_cast<unsigned long long>(c.draws),
-                     DrawIdentityLine(identity).c_str());
+
+    if (log_identified) {
+        char msg[512];
+        std::snprintf(msg, sizeof(msg), "host_gpu: draw %llu: %s",
+                      static_cast<unsigned long long>(draw_num),
+                      DrawIdentityLine(identity).c_str());
+        std::fprintf(stderr, "%s\n", msg);
+        if (has_binding && snap.log_line != nullptr) {
+            snap.log_line(snap.user, /*warn=*/false, msg);
+        }
     }
-    const GuestGpuBinding* gpu = g_bound;
-    if (gpu && gpu->draw) {
-        if (gpu->draw(gpu->user, d, identity)) {
-            ++c.draws_executed;
+
+    // Release `host_gpu_d3d12`'s internal `mutex()` across `snap.draw()` so cold
+    // graphics PSO compilation (`EnsureGraphicsPso`) never holds `host_gpu_d3d12`
+    // mutex while `ui-main` or other threads query `host_gpu_work_needs` / stats!
+    if (has_binding && snap.draw != nullptr) {
+        if (snap.draw(snap.user, d, identity)) {
+            std::lock_guard<std::mutex> lock(mutex());
+            ++counters().draws_executed;
             Publish();
             return true;
         }
     }
-    ++c.draw_pipeline_missing;
-    if (c.logged_draws.size() <= 8 || c.draw_pipeline_missing == 1) {
-        std::fprintf(stderr,
-                     "host_gpu: draw %llu identified but not recorded (%s)\n",
-                     static_cast<unsigned long long>(c.draws),
-                     (gpu && gpu->draw) ? "graphics pipeline refused or cache miss" : "no graphics hook installed");
+
+    bool log_miss = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex());
+        Counters& c = counters();
+        ++c.draw_pipeline_missing;
+        log_miss = (c.draw_pipeline_missing <= 16);
+        Publish();
     }
-    Publish();
+    if (log_miss) {
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "host_gpu: draw %llu identified but not recorded (%s)",
+                      static_cast<unsigned long long>(draw_num),
+                      (has_binding && snap.draw) ? "graphics pipeline refused or cache miss"
+                                                 : "no graphics hook installed");
+        std::fprintf(stderr, "%s\n", msg);
+        if (has_binding && snap.log_line != nullptr) {
+            snap.log_line(snap.user, /*warn=*/true, msg);
+        }
+    }
     return false;
 }
 

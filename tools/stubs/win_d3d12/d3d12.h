@@ -364,7 +364,12 @@ enum D3D12_SHADER_COMPONENT_MAPPING : UINT {
     D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1 = 1,
     D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2 = 2,
     D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3 = 3,
+    D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0 = 4,
+    D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1 = 5,
 };
+#define D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(Src0, Src1, Src2, Src3) \
+    ((((Src0) & 0x7u) | (((Src1) & 0x7u) << 3) | (((Src2) & 0x7u) << 6) | \
+      (((Src3) & 0x7u) << 9) | (1u << 12)))
 constexpr UINT D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING = 0x1688;
 constexpr UINT D3D12_APPEND_ALIGNED_ELEMENT = 0xFFFFFFFF;
 
@@ -523,6 +528,10 @@ struct D3D12_RECT {
     LONG left = 0, top = 0, right = 0, bottom = 0;
 };
 
+struct D3D12_BOX {
+    UINT left = 0, top = 0, front = 0, right = 0, bottom = 0, back = 1;
+};
+
 struct D3D12_RANGE {
     SIZE_T Begin = 0;
     SIZE_T End = 0;
@@ -611,6 +620,14 @@ struct D3D12_SHADER_RESOURCE_VIEW_DESC {
         UINT PlaneSlice = 0;
         UINT ResourceMinLODClamp = 0;
     } Texture2D;
+    struct {
+        UINT MostDetailedMip = 0;
+        UINT MipLevels = 1;
+        UINT FirstArraySlice = 0;
+        UINT ArraySize = 1;
+        UINT PlaneSlice = 0;
+        UINT ResourceMinLODClamp = 0;
+    } Texture2DArray;
     struct {
         UINT FirstElement = 0;
         UINT NumElements = 0;
@@ -821,6 +838,7 @@ struct DECLSPEC_UUID("6b3b2502-6e51-45b3-90ee-9884265e8df3") ID3D12DescriptorHea
 struct DECLSPEC_UUID("696442be-a72e-4059-bc79-5b5c98040fad") ID3D12Resource : ID3D12Pageable {
     virtual HRESULT Map(UINT subresource, const D3D12_RANGE* read_range, void** data) = 0;
     virtual void Unmap(UINT subresource, const D3D12_RANGE* written_range) = 0;
+    virtual D3D12_RESOURCE_DESC GetDesc() = 0;
     virtual HRESULT WriteToSubresource(UINT subresource, const void* region, const void* src,
                                       UINT src_row_pitch, UINT src_depth_pitch) = 0;
     virtual HRESULT ReadFromSubresource(void* dst, UINT dst_row_pitch, UINT dst_depth_pitch,
@@ -859,7 +877,7 @@ struct DECLSPEC_UUID("5b160d0f-ac1b-4185-8ba8-b3aec28e8000") ID3D12GraphicsComma
     virtual void CopyBufferRegion(ID3D12Resource* destination, UINT64 destination_offset,
                                   ID3D12Resource* source, UINT64 source_offset, UINT64 bytes) = 0;
     virtual void CopyTextureRegion(const void* destination, UINT destination_x, UINT destination_y,
-                                  UINT destination_z, const void* source, const D3D12_RECT* rect) = 0;
+                                  UINT destination_z, const void* source, const D3D12_BOX* box) = 0;
     virtual void CopyResource(ID3D12Resource* destination, ID3D12Resource* source) = 0;
     virtual void BeginQuery(void* heap, UINT type, UINT index) = 0;
     virtual void EndQuery(void* heap, UINT type, UINT index) = 0;

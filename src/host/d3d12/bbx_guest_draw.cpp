@@ -35,6 +35,9 @@ constexpr std::uint32_t kClipCntl = 0x204;       // PA_CL_CLIP_CNTL
 constexpr std::uint32_t kSuScMode = 0x205;       // PA_SU_SC_MODE_CNTL
 constexpr std::uint32_t kVsOutCntl = 0x207;      // PA_CL_VS_OUT_CNTL
 constexpr std::uint32_t kDepthControl = 0x200;   // DB_DEPTH_CONTROL
+constexpr std::uint32_t kRenderControl = 0x00;   // DB_RENDER_CONTROL
+constexpr std::uint32_t kStencilClear = 0x0a;    // DB_STENCIL_CLEAR
+constexpr std::uint32_t kDepthClear = 0x0b;      // DB_DEPTH_CLEAR
 constexpr std::uint32_t kZInfo = 0x10;           // DB_Z_INFO
 constexpr std::uint32_t kStencilInfo = 0x11;     // DB_STENCIL_INFO
 constexpr std::uint32_t kZReadBase = 0x12;       // DB_Z_READ_BASE
@@ -147,14 +150,15 @@ DrawStencilOp DecodeStencilOp(std::uint32_t op) {
 // corner on one leaves the other alone), everything when that is empty - exactly
 // host/render.cpp's draw_scissor - and viewport scissor 0 when PA_SC_MODE_CNTL_0
 // enables it (bit 1).
-void DecodeScissor(const std::uint32_t* ctx, std::int32_t out[4]) {
+void DecodeScissorFromInputs(const GxDrawInputs& in, std::int32_t out[4]) {
     const auto tl = [](std::uint32_t v) {
-        return std::make_pair(static_cast<std::int32_t>(v & 0x7fffu), static_cast<std::int32_t>((v >> 16) & 0x7fffu));
+        return std::make_pair(static_cast<std::int32_t>(v & 0x7fffu),
+                              static_cast<std::int32_t>((v >> 16) & 0x7fffu));
     };
-    const auto [sx0, sy0] = tl(ctx[kScreenScissor]);
-    const auto [sx1, sy1] = tl(ctx[kScreenScissor + 1]);
-    const auto [gx0, gy0] = tl(ctx[kGenericScissor]);
-    const auto [gx1, gy1] = tl(ctx[kGenericScissor + 1]);
+    const auto [sx0, sy0] = tl(in.screen_scissor[0]);
+    const auto [sx1, sy1] = tl(in.screen_scissor[1]);
+    const auto [gx0, gy0] = tl(in.generic_scissor[0]);
+    const auto [gx1, gy1] = tl(in.generic_scissor[1]);
     std::int32_t x0 = std::max(sx0, gx0), y0 = std::max(sy0, gy0);
     std::int32_t x1 = sx1 && gx1 ? std::min(sx1, gx1) : std::max(sx1, gx1);
     std::int32_t y1 = sy1 && gy1 ? std::min(sy1, gy1) : std::max(sy1, gy1);
@@ -164,9 +168,9 @@ void DecodeScissor(const std::uint32_t* ctx, std::int32_t out[4]) {
         x1 = 16384;
         y1 = 16384;
     }
-    if ((ctx[kScModeCntl0] & 2u) != 0) {
-        const auto [vx0, vy0] = tl(ctx[kVportScissor]);
-        const auto [vx1, vy1] = tl(ctx[kVportScissor + 1]);
+    if ((in.sc_mode_cntl_0 & 2u) != 0) {
+        const auto [vx0, vy0] = tl(in.vport_scissor[0]);
+        const auto [vx1, vy1] = tl(in.vport_scissor[1]);
         x0 = std::max(x0, vx0);
         y0 = std::max(y0, vy0);
         x1 = std::max(x0, std::min(x1, vx1));
@@ -178,13 +182,13 @@ void DecodeScissor(const std::uint32_t* ctx, std::int32_t out[4]) {
     out[3] = y1;
 }
 
-void DecodeViewport(const std::uint32_t* ctx, DrawViewport* out) {
-    const float xs = BitsToFloat(ctx[kVport + 0]);
-    const float xo = BitsToFloat(ctx[kVport + 1]);
-    const float ys = BitsToFloat(ctx[kVport + 2]);
-    const float yo = BitsToFloat(ctx[kVport + 3]);
-    const float zs = BitsToFloat(ctx[kVport + 4]);
-    const float zo = BitsToFloat(ctx[kVport + 5]);
+void DecodeViewportFromInputs(const GxDrawInputs& in, DrawViewport* out) {
+    const float xs = in.vport[0];
+    const float xo = in.vport[1];
+    const float ys = in.vport[2];
+    const float yo = in.vport[3];
+    const float zs = in.vport[4];
+    const float zo = in.vport[5];
     const float w = 2.0f * std::fabs(xs);
     const float h = 2.0f * std::fabs(ys);
     if (std::isfinite(w) && std::isfinite(h) && w > 0.0f && h > 0.0f) {
@@ -204,6 +208,105 @@ void DecodeViewport(const std::uint32_t* ctx, DrawViewport* out) {
         out->valid = true;
     } else {
         *out = DrawViewport{};
+    }
+}
+
+float HalfBitsToFloat(std::uint16_t h) {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+    const std::uint32_t exp = (h >> 10) & 0x1fu;
+    const std::uint32_t mant = h & 0x03ffu;
+    std::uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            float val = std::ldexp(static_cast<float>(mant), -24);
+            if (sign != 0) val = -val;
+            return val;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    return BitsToFloat(bits);
+}
+
+std::uint32_t FloatToBits(float v) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+bool VertexFormatLayout(std::uint32_t dfmt, int* out_count, int out_bits[4]) {
+    switch (dfmt) {
+    case 1: *out_count = 1; out_bits[0] = 8; return true;
+    case 2: *out_count = 1; out_bits[0] = 16; return true;
+    case 3: *out_count = 2; out_bits[0] = out_bits[1] = 8; return true;
+    case 4: *out_count = 1; out_bits[0] = 32; return true;
+    case 5: *out_count = 2; out_bits[0] = out_bits[1] = 16; return true;
+    case 6: *out_count = 3; out_bits[0] = 10; out_bits[1] = 11; out_bits[2] = 11; return true;
+    case 7: *out_count = 3; out_bits[0] = 11; out_bits[1] = 11; out_bits[2] = 10; return true;
+    case 8: *out_count = 4; out_bits[0] = 10; out_bits[1] = 10; out_bits[2] = 10; out_bits[3] = 2; return true;
+    case 9: *out_count = 4; out_bits[0] = 2; out_bits[1] = 10; out_bits[2] = 10; out_bits[3] = 10; return true;
+    case 10: *out_count = 4; out_bits[0] = out_bits[1] = out_bits[2] = out_bits[3] = 8; return true;
+    case 11: *out_count = 2; out_bits[0] = out_bits[1] = 32; return true;
+    case 12: *out_count = 4; out_bits[0] = out_bits[1] = out_bits[2] = out_bits[3] = 16; return true;
+    case 13: *out_count = 3; out_bits[0] = out_bits[1] = out_bits[2] = 32; return true;
+    case 14: *out_count = 4; out_bits[0] = out_bits[1] = out_bits[2] = out_bits[3] = 32; return true;
+    default: return false;
+    }
+}
+
+std::int32_t SignExtendBits(std::uint32_t raw, int bits) {
+    if (bits >= 32) return static_cast<std::int32_t>(raw);
+    const std::uint32_t mask = (1u << bits) - 1u;
+    const std::uint32_t sign = 1u << (bits - 1);
+    const std::uint32_t v = raw & mask;
+    return static_cast<std::int32_t>((v ^ sign) - sign);
+}
+
+std::uint32_t ConvertVertexComponent(std::uint32_t raw, int bits, std::uint32_t nfmt) {
+    switch (nfmt & 7u) {
+    case 0: {  // UNORM
+        if (bits >= 32) return FloatToBits(static_cast<float>(static_cast<double>(raw) / 4294967295.0));
+        const float denom = static_cast<float>((1u << bits) - 1u);
+        return FloatToBits(static_cast<float>(raw & ((1u << bits) - 1u)) / denom);
+    }
+    case 1: {  // SNORM
+        if (bits <= 1) return FloatToBits(0.0f);
+        const std::int32_t sv = SignExtendBits(raw, bits);
+        const float denom = static_cast<float>((1 << (bits - 1)) - 1);
+        return FloatToBits(std::clamp(static_cast<float>(sv) / denom, -1.0f, 1.0f));
+    }
+    case 2:  // USCALED
+        return FloatToBits(static_cast<float>(bits >= 32 ? raw : (raw & ((1u << bits) - 1u))));
+    case 3:  // SSCALED
+        return FloatToBits(static_cast<float>(SignExtendBits(raw, bits)));
+    case 4:  // UINT
+        return bits >= 32 ? raw : (raw & ((1u << bits) - 1u));
+    case 5:  // SINT
+        return static_cast<std::uint32_t>(SignExtendBits(raw, bits));
+    case 7:  // FLOAT
+        if (bits == 32) return raw;
+        if (bits == 16) return FloatToBits(HalfBitsToFloat(static_cast<std::uint16_t>(raw & 0xffffu)));
+        if (bits == 11) {
+            const std::uint32_t e = (raw >> 6) & 0x1fu;
+            const std::uint32_t m = raw & 0x3fu;
+            if (e == 0) return FloatToBits(std::ldexp(static_cast<float>(m), -20));
+            if (e == 31) return 0x7f800000u | (m << 17);
+            return ((e + 112u) << 23) | (m << 17);
+        }
+        if (bits == 10) {
+            const std::uint32_t e = (raw >> 5) & 0x1fu;
+            const std::uint32_t m = raw & 0x1fu;
+            if (e == 0) return FloatToBits(std::ldexp(static_cast<float>(m), -19));
+            if (e == 31) return 0x7f800000u | (m << 18);
+            return ((e + 112u) << 23) | (m << 18);
+        }
+        return FloatToBits(0.0f);
+    default:
+        return 0u;
     }
 }
 
@@ -251,64 +354,120 @@ DrawTopologyInfo DecodeTopology(std::uint32_t prim) {
     }
 }
 
-DrawIdentity DecodeDraw(const std::uint32_t* sh, const std::uint32_t* ctx, const std::uint32_t* uconfig,
-                        std::uint32_t stages) {
+GxDrawInputs InputsFromRegisters(const std::uint32_t* sh, const std::uint32_t* ctx,
+                                 const std::uint32_t* uconfig) {
+    GxDrawInputs in{};
+    if (sh == nullptr || ctx == nullptr || uconfig == nullptr) return in;
+    std::memcpy(in.vs_pgm, sh + kVsProgram, sizeof(in.vs_pgm));
+    std::memcpy(in.ps_pgm, sh + kPsProgram, sizeof(in.ps_pgm));
+    std::memcpy(in.vs_user, sh + kVsUser, sizeof(in.vs_user));
+    std::memcpy(in.ps_user, sh + kPsUser, sizeof(in.ps_user));
+    in.prim = uconfig[kPrimitiveType];
+    in.target_mask = ctx[kTargetMask];
+    in.cb_shader_mask = ctx[kShaderMask];
+    in.ps_col_format = ctx[kColFormat];
+    for (std::uint32_t t = 0; t < 8; ++t) {
+        std::memcpy(in.color[t], ctx + kColor + t * kColorStride, sizeof(in.color[t]));
+        in.blend[t] = ctx[kBlendControl + t];
+    }
+    for (int i = 0; i < 4; ++i) {
+        in.blend_const[i] = BitsToFloat(ctx[kBlendConst + static_cast<std::uint32_t>(i)]);
+    }
+    in.depth_control = ctx[kDepthControl];
+    in.stencil_control = ctx[kStencilControl];
+    in.stencil_ref = ctx[kStencilRefMask];
+    in.stencil_ref_bf = ctx[kStencilRefMask + 1];
+    in.render_control = ctx[kRenderControl];
+    in.depth_clear = ctx[kDepthClear];
+    in.stencil_clear = ctx[kStencilClear];
+    in.z_info = ctx[kZInfo];
+    in.stencil_info = ctx[kStencilInfo];
+    in.z_read_base = ctx[kZReadBase];
+    in.depth_size = ctx[kDepthSize];
+    in.su_sc_mode = ctx[kSuScMode];
+    in.clip_cntl = ctx[kClipCntl];
+    in.ps_input_ena = ctx[kPsInputEna];
+    in.ps_in_control = ctx[kPsInControl];
+    in.vs_out_cntl = ctx[kVsOutCntl];
+    std::memcpy(in.ps_input_cntl, ctx + kPsInputCntl, sizeof(in.ps_input_cntl));
+    for (int i = 0; i < 6; ++i) {
+        in.vport[i] = BitsToFloat(ctx[kVport + static_cast<std::uint32_t>(i)]);
+    }
+    in.screen_scissor[0] = ctx[kScreenScissor];
+    in.screen_scissor[1] = ctx[kScreenScissor + 1];
+    in.generic_scissor[0] = ctx[kGenericScissor];
+    in.generic_scissor[1] = ctx[kGenericScissor + 1];
+    in.vport_scissor[0] = ctx[kVportScissor];
+    in.vport_scissor[1] = ctx[kVportScissor + 1];
+    in.sc_mode_cntl_0 = ctx[kScModeCntl0];
+    in.base_vertex = static_cast<std::int32_t>(ctx[kBaseVertex]);
+    return in;
+}
+
+GxDrawInputs MergeGxDrawInputs(const GxDrawInputs& reg_inputs, const GxDrawInputs& partial_gx) {
+    // Matches `render.cpp:24071-24084` (`d.gx_partial` for YEBIS post-processing):
+    // program addresses, user SGPRs, PS linkage, shader mask, and col_format come
+    // from GX's object state while targets, blend, depth, and scissors come from
+    // the context register file.
+    GxDrawInputs merged = reg_inputs;
+    std::memcpy(merged.vs_pgm, partial_gx.vs_pgm, sizeof(merged.vs_pgm));
+    std::memcpy(merged.ps_pgm, partial_gx.ps_pgm, sizeof(merged.ps_pgm));
+    std::memcpy(merged.vs_user, partial_gx.vs_user, sizeof(merged.vs_user));
+    std::memcpy(merged.ps_user, partial_gx.ps_user, sizeof(merged.ps_user));
+    std::memcpy(merged.ps_input_cntl, partial_gx.ps_input_cntl, sizeof(merged.ps_input_cntl));
+    merged.ps_input_count = partial_gx.ps_input_count;
+    merged.vs_out_cntl = partial_gx.vs_out_cntl;
+    merged.ps_input_ena = partial_gx.ps_input_ena;
+    merged.ps_in_control = partial_gx.ps_in_control;
+    merged.cb_shader_mask = partial_gx.cb_shader_mask;
+    merged.ps_col_format = partial_gx.ps_col_format;
+    return merged;
+}
+
+DrawIdentity DecodeDrawInputs(const GxDrawInputs& in, std::uint32_t stages) {
     DrawIdentity out;
-    if (sh == nullptr || ctx == nullptr || uconfig == nullptr) {
-        out.verdict = DrawVerdict::kNoVertexProgram;
-        out.why = "the draw has no register file";
-        return out;
-    }
-    // A stage other than the two this file decodes, first: drawing it as a VS/PS
-    // draw would be a frame built from the wrong program, and the alternative -
-    // skipping it quietly - is a frame with a hole nobody can attribute.
-    if ((stages & 0x7u) != 0) {
+    if ((stages & 0x7u) != 0 || in.gs || in.tess) {
+        const std::string detail = (stages & 0x7u) != 0
+                                       ? ("VGT_SHADER_STAGES_EN " + Hex(stages))
+                                       : std::string(in.tess ? "GX tessellation" : "GX geometry stage");
         return Refuse(out, DrawVerdict::kExtraStage,
-                      "VGT_SHADER_STAGES_EN " + Hex(stages) + " enables the ES/GS/HS/LS bits, and this port draws VS/PS");
+                      detail + " enables a stage other than VS/PS, and this port draws VS/PS");
     }
-    // The two stage programs first: a draw names both, and one without the other
-    // is not a draw this port can build a pipeline for.
-    DecodeProgram(sh + kVsProgram, sh + kVsUser, &out.vs);
-    DecodeProgram(sh + kPsProgram, sh + kPsUser, &out.ps);
-    if (!out.vs.present()) {
-        return Refuse(out, DrawVerdict::kNoVertexProgram,
-                      "SPI_SHADER_PGM_LO/HI_VS are " + Hex(sh[kVsProgram]) + "/" + Hex(sh[kVsProgram + 1]));
-    }
-    if (!out.ps.present()) {
-        return Refuse(out, DrawVerdict::kNoPixelProgram,
-                      "SPI_SHADER_PGM_LO/HI_PS are " + Hex(sh[kPsProgram]) + "/" + Hex(sh[kPsProgram + 1]));
-    }
-    out.ps_input_ena = ctx[kPsInputEna];
-    out.ps_in_control = ctx[kPsInControl];
-    out.vs_out_cntl = ctx[kVsOutCntl];
-    out.target_mask = ctx[kTargetMask];
-    out.shader_mask = ctx[kShaderMask];
-    out.col_format = ctx[kColFormat];
-    out.z_info = ctx[kZInfo];
-    out.prim = uconfig[kPrimitiveType];
-    out.base_vertex = static_cast<std::int32_t>(ctx[kBaseVertex]);
-    for (std::uint32_t i = 0; i < 32; ++i) out.ps_input_cntl[i] = ctx[kPsInputCntl + i];
-    for (int i = 0; i < 4; ++i) out.blend_const[i] = BitsToFloat(ctx[kBlendConst + static_cast<std::uint32_t>(i)]);
-    DecodeScissor(ctx, out.scissor);
-    DecodeViewport(ctx, &out.viewport);
+
+    DecodeProgram(in.vs_pgm, in.vs_user, &out.vs);
+    DecodeProgram(in.ps_pgm, in.ps_user, &out.ps);
+    out.ps_input_ena = in.ps_input_ena;
+    out.ps_in_control = in.ps_in_control;
+    out.vs_out_cntl = in.vs_out_cntl;
+    out.target_mask = in.target_mask;
+    out.shader_mask = in.cb_shader_mask;
+    out.col_format = in.ps_col_format;
+    out.z_info = in.z_info;
+    out.prim = in.prim;
+    out.base_vertex = in.base_vertex;
+    std::memcpy(out.ps_input_cntl, in.ps_input_cntl, sizeof(out.ps_input_cntl));
+    std::memcpy(out.blend_const, in.blend_const, sizeof(out.blend_const));
+    DecodeScissorFromInputs(in, out.scissor);
+    DecodeViewportFromInputs(in, &out.viewport);
 
     // Rasterizer state: PA_SU_SC_MODE_CNTL & PA_CL_CLIP_CNTL (render.cpp:3874-3880).
-    const std::uint32_t su_mode = ctx[kSuScMode];
+    const std::uint32_t su_mode = in.su_sc_mode;
     out.raster.cull_front = (su_mode & 1u) != 0;
     out.raster.cull_back = (su_mode & 2u) != 0;
     out.raster.front_cw = (su_mode & 4u) != 0;
     out.raster.wireframe = ((su_mode & 0x10u) != 0) && (((su_mode >> 5) & 7u) == 1u);
-    const std::uint32_t clip = ctx[kClipCntl];
+    const std::uint32_t clip = in.clip_cntl;
     out.raster.depth_clip = (clip & ((1u << 16) | (1u << 26) | (1u << 27))) == 0;
 
     // Blend state per target slot 0..7 (CB_BLENDn_CONTROL, render.cpp:3992-4005).
     for (std::uint32_t t = 0; t < 8; ++t) {
         DrawBlendTarget& b = out.blend[t];
-        const std::uint32_t bc = ctx[kBlendControl + t];
+        const std::uint32_t bc = in.blend[t];
         const std::uint32_t target_nibble = (out.target_mask >> (4 * t)) & 0xfu;
         const std::uint32_t shader_nibble = (out.shader_mask >> (4 * t)) & 0xfu;
         b.write_mask = static_cast<std::uint8_t>(target_nibble & shader_nibble);
-        b.enable = (bc & (1u << 30)) != 0;
+        const bool blend_bypass = ((in.color[t][4] >> 16) & 1u) != 0;
+        b.enable = !blend_bypass && (bc & (1u << 30)) != 0;
         if (b.enable) {
             bool clamped = false;
             b.src_color = DecodeBlendFactor(bc & 0x1fu, &clamped);
@@ -328,19 +487,14 @@ DrawIdentity DecodeDraw(const std::uint32_t* sh, const std::uint32_t* ctx, const
         }
     }
 
-    // The targets: a target exists when its nibble of CB_TARGET_MASK is non-zero
-    // and its CB_COLORn_BASE is set, which is the pair host/render.cpp skips on.
+    // Color render targets: CB_COLORn_PITCH is in 8-pixel units and CB_COLORn_SLICE
+    // is in 64-pixel (8x8 micro-tile) units (`render.cpp:22958-22971`). When GX
+    // provides `color_extent[t] = (w << 16) | h`, prefer exact unpadded dimensions
+    // so GX draws and ClearView hit the identical `TargetKey` in `GuestGraphics`.
     for (std::uint32_t t = 0; t < 8; ++t) {
-        const std::uint32_t* c = ctx + kColor + t * kColorStride;
+        const std::uint32_t* c = in.color[t];
         const std::uint32_t mask = (out.target_mask >> (4 * t)) & 0xfu;
         if (mask == 0 || c[0] == 0) continue;
-        // CB_COLORn_INFO: FORMAT [6:2], NUMBER_TYPE [10:8], COMP_SWAP [12:11] -
-        // CbInfo::from in host/render.cpp. The FORMAT field is the same
-        // enumeration a T#'s dfmt uses, so this port's own table decodes it; the
-        // NUMBER_TYPE field differs from a T#'s nfmt in exactly one value, sRGB
-        // (6 in a colour target, 9 in a T#), and that is written out rather than
-        // passed through - a target that silently lost its sRGB twin would be a
-        // frame that is right in the wrong colour space.
         const std::uint32_t info = c[4];
         const std::uint32_t number_type = (info >> 8) & 7u;
         const std::uint32_t nfmt = number_type == 6u ? 9u : number_type;
@@ -351,44 +505,43 @@ DrawIdentity DecodeDraw(const std::uint32_t* sh, const std::uint32_t* ctx, const
                               std::to_string((info >> 2) & 0x1fu) + " number type " + std::to_string((info >> 8) & 7u) +
                               ", which this port does not map");
         }
-        const std::uint32_t pitch = ((c[1] & 0x7ffu) + 1u) * 8u;
+        const std::uint32_t pitch_px = ((c[1] & 0x7ffu) + 1u) * 8u;
         const std::uint32_t slice_px = ((c[2] & 0x3fffffu) + 1u) * 64u;
-        const std::uint32_t padded_h = slice_px / pitch;
+        const std::uint32_t padded_h = slice_px / pitch_px;
         if (padded_h == 0) {
-            // A slice shorter than one row: the registers name a target with no
-            // rows in it, which is a view of zero pixels - refused rather than
-            // rounded up to one.
             return Refuse(out, DrawVerdict::kNoTargetExtent,
-                          "target " + std::to_string(t) + " has a pitch of " + std::to_string(pitch) +
-                              " bytes and a slice of " + std::to_string(slice_px) + " bytes");
+                          "target " + std::to_string(t) + " has a pitch of " + std::to_string(pitch_px) +
+                              " pixels and a slice of " + std::to_string(slice_px) + " pixels");
         }
+        std::uint32_t width = pitch_px;
+        std::uint32_t height = padded_h;
+        if (in.color_extent[t] != 0) {
+            const std::uint32_t ew = in.color_extent[t] >> 16;
+            const std::uint32_t eh = in.color_extent[t] & 0xffffu;
+            if (ew > 0 && eh > 0 && ew <= pitch_px && eh <= padded_h) {
+                width = ew;
+                height = eh;
+            }
+        }
+        const bool linear_general = ((info >> 7) & 1u) != 0;
         DrawTarget& target = out.targets[out.target_count++];
         target.index = t;
-        target.base = static_cast<std::uint64_t>(c[0]) << 8;
+        target.base = (static_cast<std::uint64_t>(c[0]) << 8) |
+                      (linear_general ? static_cast<std::uint64_t>(c[3] & 0xffu) : 0ull);
         target.format = static_cast<std::uint32_t>(format.format);
         target.srgb = format.srgb;
-        // The width is the pitch over the format's bytes per pixel-block, and the
-        // height is the padded slice's: the extent the view is made with.
-        const std::uint32_t bytes = format.bytes_per_block != 0 ? format.bytes_per_block : 4u;
-        target.width = pitch / bytes;
-        target.height = padded_h;
+        target.width = width;
+        target.height = height;
         target.set_mask = mask;
     }
-    if (out.target_count == 0 || out.shader_mask == 0) {
-        return Refuse(out, DrawVerdict::kNoTarget,
-                      "CB_TARGET_MASK " + Hex(out.target_mask) + " and CB_SHADER_MASK " + Hex(out.shader_mask) +
-                          " select no target");
-    }
 
-    // The depth target: DB_Z_INFO's format field (its two low bits), with the
-    // stencil plane when DB_STENCIL_INFO says one is there - the rule
-    // host/render.cpp's db_format uses, decided by the port's own table.
+    // Depth-stencil state + DB_RENDER_CONTROL fast clears.
     const std::uint32_t z_format = out.z_info & 3u;
-    const bool stencil = (ctx[kStencilInfo] & 1u) != 0;
-    const std::uint32_t dc = ctx[kDepthControl];
-    const std::uint32_t sc = ctx[kStencilControl];
-    const std::uint32_t sref = ctx[kStencilRefMask];
-    out.depth_write = (dc & 2u) != 0;  // preserves existing contract for DB_DEPTH_CONTROL Z enable
+    const bool stencil = (in.stencil_info & 1u) != 0;
+    const std::uint32_t dc = in.depth_control;
+    const std::uint32_t sc = in.stencil_control;
+    const std::uint32_t sref = in.stencil_ref;
+    out.depth_write = (dc & 2u) != 0;
     out.depth_stencil.depth_test = (dc & 2u) != 0;
     out.depth_stencil.depth_write_enable = (dc & 4u) != 0;
     out.depth_stencil.depth_func = DecodeCompareOp((dc >> 4) & 7u);
@@ -408,22 +561,105 @@ DrawIdentity DecodeDraw(const std::uint32_t* sh, const std::uint32_t* ctx, const
         out.depth_stencil.back.depth_fail_op = DecodeStencilOp((sc >> 20) & 0xfu);
         out.depth_stencil.back.func = DecodeCompareOp((dc >> 20) & 7u);
     }
-    out.depth_stencil.depth_base = static_cast<std::uint64_t>(ctx[kZReadBase]) << 8;
-    if (ctx[kDepthSize] != 0) {
-        out.depth_stencil.depth_width = ((ctx[kDepthSize] & 0x7ffu) + 1u) * 8u;
-        out.depth_stencil.depth_height = (((ctx[kDepthSize] >> 11) & 0x7ffu) + 1u) * 8u;
+    out.depth_stencil.depth_base = static_cast<std::uint64_t>(in.z_read_base) << 8;
+    if (in.depth_extent != 0) {
+        const std::uint32_t dw = in.depth_extent >> 16;
+        const std::uint32_t dh = in.depth_extent & 0xffffu;
+        if (dw > 0 && dh > 0) {
+            out.depth_stencil.depth_width = dw;
+            out.depth_stencil.depth_height = dh;
+        }
+    }
+    if ((out.depth_stencil.depth_width == 0 || out.depth_stencil.depth_height == 0) &&
+        in.depth_size != 0) {
+        out.depth_stencil.depth_width = ((in.depth_size & 0x7ffu) + 1u) * 8u;
+        out.depth_stencil.depth_height = (((in.depth_size >> 11) & 0x7ffu) + 1u) * 8u;
     }
     if (z_format != 0 || stencil) {
         out.depth_format = static_cast<std::uint32_t>(FromDepthFormat(z_format, stencil).format);
+    }
+    if (out.depth_format != 0 && out.depth_stencil.depth_base != 0 &&
+        (in.render_control & 3u) != 0) {
+        out.render_control_clear_depth = (in.render_control & 1u) != 0 && z_format != 0;
+        out.render_control_clear_stencil = (in.render_control & 2u) != 0 && stencil;
+        out.depth_clear_value = BitsToFloat(in.depth_clear);
+        out.stencil_clear_value = static_cast<std::uint8_t>(in.stencil_clear & 0xffu);
+    }
+
+    const bool has_color = out.target_count > 0 && out.shader_mask != 0;
+    if (!has_color) {
+        out.target_count = 0;
+        const bool has_dsv_clear = out.render_control_clear_depth || out.render_control_clear_stencil;
+        const bool has_dsv_write = out.depth_format != 0 && out.depth_stencil.depth_base != 0 &&
+                                   (out.depth_stencil.depth_write_enable || out.depth_stencil.stencil_enable);
+        // Pure DB_RENDER_CONTROL depth/stencil fast-clear draw (`render.cpp:24237-24250`):
+        // clears DSV without rasterizing when there is no color target, no PS, and no DSV write.
+        if (has_dsv_clear && !out.ps.present() && !has_dsv_write) {
+            out.clear_only_draw = true;
+            out.verdict = DrawVerdict::kOk;
+            return out;
+        }
+        if (has_dsv_write) {
+            if (!out.vs.present()) {
+                return Refuse(out, DrawVerdict::kNoVertexProgram,
+                              "SPI_SHADER_PGM_LO/HI_VS are " + Hex(in.vs_pgm[0]) + "/" + Hex(in.vs_pgm[1]));
+            }
+            out.verdict = DrawVerdict::kOk;
+            return out;
+        }
+        if (!out.vs.present()) {
+            return Refuse(out, DrawVerdict::kNoVertexProgram,
+                          "SPI_SHADER_PGM_LO/HI_VS are " + Hex(in.vs_pgm[0]) + "/" + Hex(in.vs_pgm[1]));
+        }
+        if (!out.ps.present()) {
+            return Refuse(out, DrawVerdict::kNoPixelProgram,
+                          "SPI_SHADER_PGM_LO/HI_PS are " + Hex(in.ps_pgm[0]) + "/" + Hex(in.ps_pgm[1]));
+        }
+        return Refuse(out, DrawVerdict::kNoTarget,
+                      "CB_TARGET_MASK " + Hex(out.target_mask) + " and CB_SHADER_MASK " + Hex(out.shader_mask) +
+                          " select no target");
+    }
+
+    if (!out.vs.present()) {
+        return Refuse(out, DrawVerdict::kNoVertexProgram,
+                      "SPI_SHADER_PGM_LO/HI_VS are " + Hex(in.vs_pgm[0]) + "/" + Hex(in.vs_pgm[1]));
+    }
+    if (!out.ps.present()) {
+        return Refuse(out, DrawVerdict::kNoPixelProgram,
+                      "SPI_SHADER_PGM_LO/HI_PS are " + Hex(in.ps_pgm[0]) + "/" + Hex(in.ps_pgm[1]));
     }
     out.verdict = DrawVerdict::kOk;
     return out;
 }
 
-PsoKey GraphicsPsoKey(std::uint64_t vs_key, std::uint64_t ps_key, const DrawIdentity& identity) {
+DrawIdentity DecodeDraw(const std::uint32_t* sh, const std::uint32_t* ctx, const std::uint32_t* uconfig,
+                        std::uint32_t stages) {
+    if (sh == nullptr || ctx == nullptr || uconfig == nullptr) {
+        DrawIdentity out;
+        out.verdict = DrawVerdict::kNoVertexProgram;
+        out.why = "the draw has no register file";
+        return out;
+    }
+    return DecodeDrawInputs(InputsFromRegisters(sh, ctx, uconfig), stages);
+}
+
+PsoKey GraphicsPsoKey(std::uint64_t vs_key, std::uint64_t ps_key, const DrawIdentity& identity,
+                      std::span<const std::uint32_t> input_formats) {
     PsoKeyInput in{};
     in.vs = vs_key;
     in.ps = ps_key;
+    if (!input_formats.empty()) {
+        std::uint64_t il_hash = 1469598103934665603ull;
+        const auto mix32 = [&il_hash](std::uint32_t v) {
+            for (int b = 0; b < 4; ++b) {
+                il_hash ^= (v >> (b * 8)) & 0xffu;
+                il_hash *= 1099511628211ull;
+            }
+        };
+        mix32(static_cast<std::uint32_t>(input_formats.size()));
+        for (const std::uint32_t fmt : input_formats) mix32(fmt);
+        in.input_layout = il_hash;
+    }
     // Attachment N is CB slot N, gaps included (matches render.cpp:3963).
     std::uint8_t num_rtvs = 0;
     for (std::uint32_t i = 0; i < identity.target_count; ++i) {
@@ -436,7 +672,9 @@ PsoKey GraphicsPsoKey(std::uint64_t vs_key, std::uint64_t ps_key, const DrawIden
         }
     }
     in.rtv_count = num_rtvs;
-    in.dsv_format = identity.depth_format;
+    const bool active_dsv = identity.depth_format != 0 && identity.depth_stencil.depth_base != 0 &&
+                            (identity.depth_stencil.depth_test || identity.depth_stencil.stencil_enable);
+    in.dsv_format = active_dsv ? identity.depth_format : 0u;
     in.sample_count = 1;
 
     std::uint32_t blend_hash = 2166136261u;
@@ -553,11 +791,10 @@ DecodedClearView DecodeClearView(const ClearViewInput& in) {
             out.height = in.extent & 0xffffu;
         }
         if (out.width == 0 || out.height == 0) {
-            const std::uint32_t pitch = ((in.color[1] & 0x7ffu) + 1u) * 8u;
+            const std::uint32_t pitch_px = ((in.color[1] & 0x7ffu) + 1u) * 8u;
             const std::uint32_t slice_px = ((in.color[2] & 0x3fffffu) + 1u) * 64u;
-            const std::uint32_t padded_h = slice_px / pitch;
-            const std::uint32_t bpp = fmt.bytes_per_block != 0 ? fmt.bytes_per_block : 4u;
-            out.width = pitch / bpp;
+            const std::uint32_t padded_h = slice_px / pitch_px;
+            out.width = pitch_px;
             out.height = padded_h;
         }
         if (out.width == 0 || out.height == 0 || out.width > 8192 || out.height > 8192) {
@@ -612,6 +849,129 @@ DecodedClearView DecodeClearView(const ClearViewInput& in) {
     out.ok = true;
     out.why = "";
     return out;
+}
+
+DxgiFormat VertexBufferDxgiFormat(std::uint32_t dfmt) {
+    // Matches `render.cpp:18716-18733`: raw unsigned IA format wide enough to
+    // carry each component of `BUF_DATA_FORMAT` into `uint4 INn` without clamp.
+    switch (dfmt & 0xfu) {
+    case 1: return DxgiFormat::kR8Uint;
+    case 2: return DxgiFormat::kR16Uint;
+    case 3: return DxgiFormat::kR8G8Uint;
+    case 4: return DxgiFormat::kR32Uint;
+    case 5: return DxgiFormat::kR16G16Uint;
+    case 6:
+    case 7:
+    case 8:
+    case 9: return DxgiFormat::kR32Uint;
+    case 10: return DxgiFormat::kR8G8B8A8Uint;
+    case 11: return DxgiFormat::kR32G32Uint;
+    case 12: return DxgiFormat::kR16G16B16A16Uint;
+    case 13: return DxgiFormat::kR32G32B32Uint;
+    case 14: return DxgiFormat::kR32G32B32A32Uint;
+    default: return DxgiFormat::kUnknown;
+    }
+}
+
+std::uint32_t VertexFormatBytes(std::uint32_t dfmt) {
+    switch (dfmt & 0xfu) {
+    case 1: return 1u;
+    case 2:
+    case 3: return 2u;
+    case 4:
+    case 5:
+    case 6:
+    case 7:
+    case 8:
+    case 9:
+    case 10: return 4u;
+    case 11:
+    case 12: return 8u;
+    case 13: return 12u;
+    case 14: return 16u;
+    default: return 0u;
+    }
+}
+
+std::uint32_t VertexFormatDescriptor(std::uint32_t w3, std::uint32_t packed) {
+    // Exact port of `gcn::vertex_format_descriptor` (`gcn/translate.h:145-180`),
+    // consumed at runtime by baked DXIL shaders via `StageParams::vertex_formats`
+    // at byte offset 288.
+    const std::uint32_t dfmt = (w3 >> 15) & 0xfu;
+    const std::uint32_t nfmt = (w3 >> 12) & 7u;
+    std::uint32_t count = 0, bits = 0;
+    switch (dfmt) {
+    case 1: count = 1; bits = 8; break;
+    case 2: count = 1; bits = 16; break;
+    case 3: count = 2; bits = 8; break;
+    case 4: count = 1; bits = 32; break;
+    case 5: count = 2; bits = 16; break;
+    case 10: count = 4; bits = 8; break;
+    case 11: count = 2; bits = 32; break;
+    case 12: count = 4; bits = 16; break;
+    case 13: count = 3; bits = 32; break;
+    case 14: count = 4; bits = 32; break;
+    default: return 0;
+    }
+    std::uint32_t kind = 0;
+    if (bits == 32 && (nfmt == 7 || nfmt == 0 || nfmt == 1)) kind = 1;
+    else if (nfmt == 4 || (nfmt == 5 && bits == 32)) kind = 2;
+    else if (nfmt == 0 && bits == 8) kind = 3;
+    else if (nfmt == 5 && bits == 16) kind = 4;
+    else return 0;
+
+    std::uint32_t ones = 0;
+    for (std::uint32_t k = 0; k < 4; ++k) {
+        const std::uint32_t s3 = (w3 >> (3 * k)) & 7u;
+        if (k < count) {
+            if (s3 != 4u + k) return 0;
+        } else if (s3 == 1u) {
+            ones |= (1u << k);
+        } else if (s3 != 0u) {
+            return 0;
+        }
+    }
+    const std::uint32_t packing =
+        (packed == 8u && bits == 8u) ? 1u : ((packed == 16u && bits == 16u) ? 2u : 0u);
+    return kind | (count << 4) | (ones << 8) | (packing << 12);
+}
+
+std::uint32_t FallbackDecodedVertexDescriptor(std::uint32_t w3) {
+    const std::uint32_t nfmt = (w3 >> 12) & 7u;
+    const std::uint32_t kind = (nfmt == 4u || nfmt == 5u) ? 2u : 1u;
+    return kind | (4u << 4);
+}
+
+bool DecodeGcnVertexElement(const std::uint8_t* src, std::uint32_t w3,
+                            std::uint32_t out_words[4]) {
+    if (src == nullptr || out_words == nullptr) return false;
+    const std::uint32_t dfmt = (w3 >> 15) & 0xfu;
+    const std::uint32_t nfmt = (w3 >> 12) & 7u;
+    int count = 0;
+    int bits[4] = {};
+    if (!VertexFormatLayout(dfmt, &count, bits)) return false;
+
+    const std::uint32_t elem_bytes = VertexFormatBytes(dfmt);
+    std::uint32_t raw_dwords[4] = {};
+    if (elem_bytes > 0 && elem_bytes <= 16) {
+        std::memcpy(raw_dwords, src, elem_bytes);
+    }
+
+    const std::uint32_t one = (nfmt == 4u || nfmt == 5u) ? 1u : FloatToBits(1.0f);
+    std::uint32_t comps[4] = {0u, 0u, 0u, one};
+    int bit = 0;
+    for (int k = 0; k < count; ++k) {
+        const std::uint32_t word = raw_dwords[bit / 32];
+        const int shift = bit % 32;
+        const std::uint32_t c = bits[k] >= 32 ? word : ((word >> shift) & ((1u << bits[k]) - 1u));
+        comps[k] = ConvertVertexComponent(c, bits[k], nfmt);
+        bit += bits[k];
+    }
+    for (int k = 0; k < 4; ++k) {
+        const std::uint32_t s3 = (w3 >> (3 * k)) & 7u;
+        out_words[k] = s3 >= 4u ? comps[s3 - 4u] : (s3 == 1u ? one : 0u);
+    }
+    return true;
 }
 
 }  // namespace bbx::d3d12

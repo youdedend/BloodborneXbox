@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -49,17 +50,22 @@
 #include "gcn/translate.h"
 #include "hle/modules.h"
 #include "host/shader_patch.h"
+#include "src/host/core/bbx_self.h"
 #include "src/host/d3d12/bbx_cache.h"
 #include "src/host/d3d12/bbx_descriptors.h"
+#include "src/host/d3d12/bbx_format.h"
 #include "src/host/d3d12/bbx_guest_binding.h"
 #include "src/host/d3d12/bbx_guest_path.h"
 #include "src/host/d3d12/bbx_guest_root.h"
 #include "src/host/d3d12/bbx_path_table.h"
 #include "src/host/d3d12/bbx_psocache.h"
+#include "src/host/d3d12/bbx_shader_bake.h"
 #include "src/host/d3d12/bbx_shader_cache.h"
 #include "src/host/d3d12/device.h"
 #include "src/host/d3d12/pipeline.h"
 #include "xbox/platform/guest_compute.h"
+#include "xbox/platform/host_fs.h"
+#include "xbox/platform/hostfs_extra.h"
 #include "xbox/platform/log.h"
 
 #if defined(BBX_HAVE_ZLIB)
@@ -89,10 +95,34 @@ using bbx::d3d12::GuestStage;
 using bbx::d3d12::PsoKey;
 using bbx::d3d12::Stage;
 
+struct ImagePlan {
+    std::uint32_t binding = 0;
+    bbx::d3d12::PathPlan path{};
+    bool storage = false;
+    bool r128 = false;
+    bool arrayed = false;
+    bool cube = false;
+    std::uint32_t dim = 1;
+    std::uint32_t kind = 0;
+};
+
+struct FetchElement {
+    std::uint8_t slot = 0;
+    std::uint8_t vdata = 0;
+    std::uint8_t count = 0;
+    std::uint32_t byte_offset = 0;
+};
+
+struct FetchProgram {
+    std::vector<std::uint32_t> words;
+    std::uint64_t hash = 0;
+};
+
 struct ExtractedProgram {
     std::vector<std::uint32_t> words;
     std::string name;
     std::uint64_t hash = 0;
+    int fetch_sgpr = -2;  // -2 unknown, -1 none
 };
 
 struct NotedShader {
@@ -100,7 +130,389 @@ struct NotedShader {
     std::uint64_t key = 0;
     std::uint32_t element_count = 0;
     bool formats_from_params = false;
+    std::uint16_t cb_ranged_mask = 0;
+    std::uint16_t cb_indexed_mask = 0;
+    std::array<std::uint8_t, 16> elem_vdata{};
+    std::array<std::uint8_t, 16> elem_comps{};
+    std::vector<ImagePlan> images;
 };
+
+void BuildBufferMasks(const gcn::TranslateResult& tr, std::uint16_t* out_ranged, std::uint16_t* out_indexed) {
+    std::uint16_t ranged = 0;
+    std::uint16_t indexed = 0;
+    for (std::size_t i = 0; i < tr.buffers.size() && i < 16; ++i) {
+        if (tr.buffers[i].ranged) ranged = static_cast<std::uint16_t>(ranged | (1u << i));
+        if (tr.buffers[i].indexed) indexed = static_cast<std::uint16_t>(indexed | (1u << i));
+    }
+    *out_ranged = ranged;
+    *out_indexed = indexed;
+}
+
+int FindFetchUserSgpr(const gcn::Program& vs) {
+    for (const gcn::Inst& in : vs.insts) {
+        if (in.enc == gcn::Enc::SOP1 && in.op == 33) {  // s_swappc_b64
+            return in.src0 < 16 ? static_cast<int>(in.src0) : -1;
+        }
+    }
+    return -1;
+}
+
+std::vector<ImagePlan> BuildImagePlans(const gcn::TranslateResult& tr) {
+    std::vector<ImagePlan> out;
+    out.reserve(tr.images.size());
+    for (const gcn::ImageBinding& b : tr.images) {
+        ImagePlan p{};
+        p.binding = b.binding;
+        p.path.user_sgpr = b.path.user_sgpr;
+        p.path.final_offset_dw = b.path.final_offset_dw;
+        p.path.final_vsharp = b.path.final_vsharp;
+        p.path.immediate = b.path.immediate;
+        for (const gcn::ResourceStep& s : b.path.loads) {
+            p.path.loads.push_back(bbx::d3d12::PathStep{s.offset_dw, s.vsharp});
+        }
+        p.storage = b.storage;
+        p.r128 = b.r128;
+        p.arrayed = b.arrayed;
+        p.cube = b.cube;
+        p.dim = b.dim;
+        p.kind = b.kind;
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+
+bool ExtractFetchProgram(std::uint64_t va, FetchProgram* out) {
+    if (va == 0 || !hle_kernel_va_mapped(va, 4)) return false;
+    const auto* p = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(va));
+    std::size_t limit = 0;
+    while (limit < 4096 && hle_kernel_va_mapped(va + limit * 4, 4)) limit += 256;
+    while (limit > 0 && !hle_kernel_va_mapped(va, limit * 4)) --limit;
+    if (limit == 0) return false;
+    gcn::Inst in{};
+    for (std::size_t i = 0; i < limit && gcn::decode_one(p, limit, i, in); i += in.size) {
+        if (in.enc == gcn::Enc::SOP1 && in.op == 32) {  // s_setpc_b64
+            out->words.assign(p, p + i + in.size);
+            out->hash = bbx::Fnv1a64(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(out->words.data()),
+                out->words.size() * sizeof(std::uint32_t)));
+            return true;
+        }
+        if (in.enc == gcn::Enc::SOPP && in.op == 1) break;  // s_endpgm
+    }
+    return false;
+}
+
+bool ParseFetchElements(const std::vector<std::uint32_t>& words, std::uint32_t table_ud,
+                        std::vector<FetchElement>* out) {
+    out->clear();
+    const gcn::Program p = gcn::decode(words.data(), words.size());
+    if (!p.errors.empty()) return false;
+    std::array<std::int16_t, 108> record_at{};
+    record_at.fill(-1);
+    bool returned = false;
+    for (const gcn::Inst& in : p.insts) {
+        if (returned) return false;
+        const char* name = gcn::mnemonic(in);
+        if (in.enc == gcn::Enc::SMRD && std::strcmp(name, "s_load_dwordx4") == 0) {
+            const std::uint32_t dwords =
+                in.imm_flag ? static_cast<std::uint32_t>(in.imm) : (in.has_literal ? in.literal : ~0u);
+            if (in.src0 != table_ud || dwords == ~0u || (dwords % 4) != 0 || (dwords / 4) >= 16 ||
+                in.sdst + 4 > 104) {
+                return false;
+            }
+            record_at[in.sdst] = static_cast<std::int16_t>(dwords / 4);
+        } else if (std::strcmp(name, "s_waitcnt") == 0) {
+            // Wait on SMRD loads.
+        } else if (in.enc == gcn::Enc::MUBUF && in.op <= 3) {
+            if (in.srsrc >= record_at.size() || record_at[in.srsrc] < 0 ||
+                in.vaddr != 0 || !in.idxen || in.offen || in.addr64 ||
+                in.soffset < 128 || in.soffset > 192) {
+                return false;
+            }
+            out->push_back(FetchElement{
+                static_cast<std::uint8_t>(record_at[in.srsrc]),
+                static_cast<std::uint8_t>(in.vdata),
+                static_cast<std::uint8_t>(in.op + 1),
+                static_cast<std::uint32_t>(in.offset12) + (in.soffset - 128u),
+            });
+        } else if (in.enc == gcn::Enc::SOP1 && in.op == 32) {
+            returned = true;
+        } else {
+            return false;
+        }
+    }
+    return returned && !out->empty() && out->size() <= 16;
+}
+
+bool VertexTableFromMemory(const std::vector<std::uint32_t>& fetch_words, const std::uint32_t vs_user[16],
+                           std::uint8_t* out_ud, std::uint16_t* out_valid,
+                           std::uint32_t out_rec[16][4]) {
+    const gcn::Program p = gcn::decode(fetch_words.data(), fetch_words.size());
+    if (!p.errors.empty()) return false;
+    int ud = -1;
+    std::uint16_t slots = 0;
+    for (const gcn::Inst& in : p.insts) {
+        if (in.enc != gcn::Enc::SMRD || std::strcmp(gcn::mnemonic(in), "s_load_dwordx4") != 0) continue;
+        const std::uint32_t dwords =
+            in.imm_flag ? static_cast<std::uint32_t>(in.imm) : (in.has_literal ? in.literal : ~0u);
+        if (in.src0 >= 15 || (ud >= 0 && ud != static_cast<int>(in.src0)) ||
+            dwords == ~0u || (dwords % 4) != 0 || (dwords / 4) >= 16) {
+            return false;
+        }
+        ud = static_cast<int>(in.src0);
+        slots |= static_cast<std::uint16_t>(1u << (dwords / 4));
+    }
+    if (ud < 0 || slots == 0) return false;
+    const std::uint64_t table =
+        (static_cast<std::uint64_t>(vs_user[ud]) | (static_cast<std::uint64_t>(vs_user[ud + 1]) << 32)) &
+        ((1ull << 48) - 1ull);
+    if (table == 0) return false;
+    *out_ud = static_cast<std::uint8_t>(ud);
+    *out_valid = 0;
+    for (std::uint32_t slot = 0; slot < 16; ++slot) {
+        if (((slots >> slot) & 1u) == 0) continue;
+        const std::uint64_t at = table + 16ull * slot;
+        if (!hle_kernel_va_mapped(at, 16)) return false;
+        std::memcpy(out_rec[slot], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), 16);
+        *out_valid |= static_cast<std::uint16_t>(1u << slot);
+    }
+    return true;
+}
+
+const std::uint8_t* GxObjectRecord(const GxStageRecords& st, std::uint32_t type, std::uint32_t slot) {
+    switch (type) {
+    case 0x0: case 0x1: case 0xd: case 0xe: case 0x8:
+        return (slot < 64 && ((st.obj_tex_set >> slot) & 1ull) != 0)
+                   ? (st.obj_tex + static_cast<std::size_t>(slot) * 32)
+                   : nullptr;
+    case 0x2: case 0x3: case 0xf: case 0x10: case 0x9:
+        return (slot < 16 && ((st.obj_smp_set >> slot) & 1u) != 0)
+                   ? (st.obj_smp + static_cast<std::size_t>(slot) * 32)
+                   : nullptr;
+    case 0x4: case 0x11: case 0xa:
+        return (slot < 16 && (((st.obj_smp_set | st.obj_smp_default) >> slot) & 1u) != 0)
+                   ? (st.obj_smp + static_cast<std::size_t>(slot) * 32)
+                   : nullptr;
+    case 0x5: case 0x12: case 0xb:
+        return (slot < 14 && ((st.obj_cb_set >> slot) & 1u) != 0)
+                   ? (st.obj_cb + static_cast<std::size_t>(slot) * 16)
+                   : nullptr;
+    default:
+        return nullptr;
+    }
+}
+
+void ApplyGxImmediateUserData(const GxStageRecords& st, std::uint32_t user[16]) {
+    const std::uint32_t count = st.ndesc < 64u ? st.ndesc : 64u;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint32_t d = st.desc[i];
+        const std::uint32_t type = d & 0xffu;
+        const std::uint32_t ud = (d >> 8) & 0xffu;
+        const std::uint32_t slot = (d >> 16) & 0xffu;
+        if (ud >= 16u) continue;
+        if (type <= 0x5u) {
+            const std::uint32_t n = (type == 0x1u || type == 0x3u) ? 8u : 4u;
+            if (ud + n > 16u) continue;
+            std::uint32_t w[8] = {};
+            if (const std::uint8_t* rec = GxObjectRecord(st, type, slot)) {
+                std::memcpy(w, rec, n * 4u);
+            }
+            std::memcpy(user + ud, w, n * 4u);
+        } else if (type == 0x6u) {
+            user[ud] = st.compute ? 0x00200020u : 0x20u;
+        }
+    }
+}
+
+bool ResolveGxRecord(const bbx::d3d12::PathPlan& path, const GxStageRecords& st, int ndw, std::uint32_t* out) {
+    if (path.user_sgpr < 0 || ndw <= 0) return false;
+    const auto find_desc = [&st](std::uint32_t ud) -> const std::uint32_t* {
+        const std::uint32_t n = st.ndesc < 64u ? st.ndesc : 64u;
+        for (std::uint32_t i = 0; i < n; ++i) {
+            if (((st.desc[i] >> 8) & 0xffu) == ud) return &st.desc[i];
+        }
+        return nullptr;
+    };
+    const std::uint32_t* d = find_desc(static_cast<std::uint32_t>(path.user_sgpr));
+    if (d == nullptr) return false;
+    std::uint32_t type = *d & 0xffu;
+    std::uint32_t slot = (*d >> 16) & 0xffu;
+    if (path.immediate) {
+        if ((type >= 0x8u && type <= 0xbu) || type >= 0x15u) return false;
+    } else {
+        if (!path.loads.empty() || path.final_vsharp || path.final_offset_dw < 0) return false;
+        const std::uint32_t off = static_cast<std::uint32_t>(path.final_offset_dw);
+        if ((type == 0x8u || type == 0x9u) && (off % 8u) == 0u) {
+            slot = off / 8u;
+        } else if ((type == 0xau || type == 0xbu) && (off % 4u) == 0u) {
+            slot = off / 4u;
+        } else if (type == 0x1au) {
+            const std::uint32_t* e = find_desc(16u + off);
+            if (e == nullptr) return false;
+            type = *e & 0xffu;
+            slot = (*e >> 16) & 0xffu;
+        } else {
+            return false;
+        }
+    }
+    std::uint32_t dw = 0;
+    switch (type) {
+    case 0x0: case 0xd: case 0x2: case 0xf: case 0x4: case 0x11: case 0xa: case 0x5: case 0x12: case 0xb:
+        dw = 4u;
+        break;
+    case 0x1: case 0xe: case 0x8: case 0x3: case 0x10: case 0x9:
+        dw = 8u;
+        break;
+    default:
+        return false;
+    }
+    if (static_cast<std::uint32_t>(ndw) > dw) return false;
+    const std::uint8_t* rec = GxObjectRecord(st, type, slot);
+    if (rec == nullptr) return false;
+    std::memcpy(out, rec, static_cast<std::size_t>(ndw) * sizeof(std::uint32_t));
+    return true;
+}
+
+UINT GcnSwizzleMapping(std::uint32_t dst_sel, bool rb_swap) {
+    auto map_comp = [rb_swap](std::uint32_t sel, D3D12_SHADER_COMPONENT_MAPPING identity) -> D3D12_SHADER_COMPONENT_MAPPING {
+        switch (sel & 7u) {
+        case 0: return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+        case 1: return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
+        case 4: return rb_swap ? D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2
+                               : D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0;
+        case 5: return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1;
+        case 6: return rb_swap ? D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0
+                               : D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2;
+        case 7: return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3;
+        default: return identity;
+        }
+    };
+    const auto c0 = map_comp(dst_sel >> 0, rb_swap ? D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2
+                                                   : D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0);
+    const auto c1 = map_comp(dst_sel >> 3, D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1);
+    const auto c2 = map_comp(dst_sel >> 6, rb_swap ? D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0
+                                                   : D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2);
+    const auto c3 = map_comp(dst_sel >> 9, D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3);
+    return D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(c0, c1, c2, c3);
+}
+
+std::uint64_t TSharpBase(const std::uint32_t w[8]) {
+    const std::uint64_t full =
+        (static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xffu) << 32)) << 8;
+    if (full != 0 && hle_kernel_va_mapped(full, 16)) return full;
+    const std::uint64_t low = static_cast<std::uint64_t>(w[0]) << 8;
+    if (low != 0 && hle_kernel_va_mapped(low, 16)) return low;
+    return full;
+}
+
+inline std::uint32_t ThinMicroIndex(std::uint32_t x, std::uint32_t y) {
+    return (x & 1u) | ((y & 1u) << 1) | ((x & 2u) << 1) | ((y & 2u) << 2) | ((x & 4u) << 2) | ((y & 4u) << 3);
+}
+
+struct GcnMacroMode {
+    std::uint32_t bank_height = 1;
+    std::uint32_t aspect = 1;
+    std::uint32_t banks = 8;
+};
+
+GcnMacroMode MacroModeFor(std::uint32_t esize) {
+    const std::uint32_t split = std::min<std::uint32_t>(1024u, 64u * esize);
+    switch (split / 64u) {
+    case 1: return {4u, 4u, 16u};
+    case 2: return {2u, 2u, 16u};
+    case 4:
+    case 8: return {1u, 2u, 16u};
+    default: return {1u, 1u, 8u};
+    }
+}
+
+std::size_t Tiled2dOffset(std::uint32_t x, std::uint32_t y, std::uint32_t pitch_e, std::uint32_t esize,
+                          const GcnMacroMode& mm) {
+    const std::uint32_t micro_bytes = 64u * esize;
+    const std::uint32_t macro_pitch = 64u * mm.aspect;
+    const std::uint32_t macro_height = 8u * mm.bank_height * mm.banks / mm.aspect;
+    const std::size_t macro_bytes =
+        static_cast<std::size_t>(micro_bytes) * (macro_pitch / 8u) * (macro_height / 8u);
+    const std::uint32_t macros_per_row = std::max(1u, (pitch_e + macro_pitch - 1u) / macro_pitch);
+    const std::size_t macro_offset =
+        (static_cast<std::size_t>(y / macro_height) * macros_per_row + (x / macro_pitch)) * macro_bytes;
+    const std::uint32_t tx = x >> 3;
+    const std::uint32_t ty = y >> 3;
+    const std::uint32_t x3 = tx & 1u, x4 = (tx >> 1) & 1u, x5 = (tx >> 2) & 1u;
+    const std::uint32_t y3 = ty & 1u, y4 = (ty >> 1) & 1u, y5 = (ty >> 2) & 1u;
+    const std::uint32_t pipe = (x4 ^ y3 ^ x5) | ((x3 ^ y4) << 1) | ((x5 ^ y5) << 2);
+    const std::uint32_t bx = x >> 6;
+    std::uint32_t bh_shift = 0;
+    while ((1u << bh_shift) < mm.bank_height) ++bh_shift;
+    const std::uint32_t by = y >> (3u + bh_shift);
+    const std::uint32_t bx3 = bx & 1u, bx4 = (bx >> 1) & 1u, bx5 = (bx >> 2) & 1u, bx6 = (bx >> 3) & 1u;
+    const std::uint32_t by3 = by & 1u, by4 = (by >> 1) & 1u, by5 = (by >> 2) & 1u, by6 = (by >> 3) & 1u;
+    std::uint32_t bank = 0, bank_bits = 0;
+    switch (mm.banks) {
+    case 16: bank = (bx3 ^ by6) | ((bx4 ^ by5 ^ by6) << 1) | ((bx5 ^ by4) << 2) | ((bx6 ^ by3) << 3); bank_bits = 4; break;
+    case 8:  bank = (bx3 ^ by5) | ((bx4 ^ by4 ^ by5) << 1) | ((bx5 ^ by3) << 2); bank_bits = 3; break;
+    case 4:  bank = (bx3 ^ by4) | ((bx4 ^ by3 ^ by4) << 1); bank_bits = 2; break;
+    default: bank = bx3 ^ by3; bank_bits = 1; break;
+    }
+    const std::size_t elem = static_cast<std::size_t>(ThinMicroIndex(x & 7u, y & 7u)) * esize +
+                             static_cast<std::size_t>(ty & (mm.bank_height - 1u)) * micro_bytes;
+    const std::size_t total = macro_offset + elem;
+    const std::size_t low = total & 255u;
+    const std::size_t high = (total >> 8) << (11u + bank_bits);
+    return high | (static_cast<std::size_t>(bank) << 11) | (static_cast<std::size_t>(pipe) << 8) | low;
+}
+
+bool UntileTextureSlice(std::uint8_t* dst, std::uint32_t dst_row_pitch, const std::uint8_t* src,
+                        std::size_t src_avail, std::uint32_t tiling, std::uint32_t width_e,
+                        std::uint32_t height_e, std::uint32_t pitch_e, std::uint32_t esize) {
+    if (width_e == 0 || height_e == 0 || esize == 0) return false;
+    if (tiling == 8u || tiling == 9u) {
+        const std::size_t row_bytes = static_cast<std::size_t>(width_e) * esize;
+        for (std::uint32_t y = 0; y < height_e; ++y) {
+            const std::size_t off = static_cast<std::size_t>(y) * pitch_e * esize;
+            std::uint8_t* dst_row = dst + static_cast<std::size_t>(y) * dst_row_pitch;
+            if (off + row_bytes > src_avail) {
+                std::memset(dst_row, 0, row_bytes);
+            } else {
+                std::memcpy(dst_row, src + off, row_bytes);
+            }
+        }
+        return true;
+    }
+    if (tiling == 13u || tiling == 5u || tiling == 0u) {
+        const std::uint32_t tiles_per_row = (pitch_e + 7u) / 8u;
+        const std::size_t tile_bytes = 64ull * esize;
+        for (std::uint32_t y = 0; y < height_e; ++y) {
+            std::uint8_t* dst_row = dst + static_cast<std::size_t>(y) * dst_row_pitch;
+            for (std::uint32_t x = 0; x < width_e; ++x) {
+                const std::size_t tile = static_cast<std::size_t>(y / 8u) * tiles_per_row + (x / 8u);
+                const std::size_t off = tile * tile_bytes + static_cast<std::size_t>(ThinMicroIndex(x & 7u, y & 7u)) * esize;
+                if (off + esize > src_avail) {
+                    std::memset(dst_row + static_cast<std::size_t>(x) * esize, 0, esize);
+                } else {
+                    std::memcpy(dst_row + static_cast<std::size_t>(x) * esize, src + off, esize);
+                }
+            }
+        }
+        return true;
+    }
+    if (tiling == 14u || tiling == 10u || tiling == 2u || tiling == 3u || tiling == 4u || tiling == 16u) {
+        const GcnMacroMode mm = MacroModeFor(esize);
+        for (std::uint32_t y = 0; y < height_e; ++y) {
+            std::uint8_t* dst_row = dst + static_cast<std::size_t>(y) * dst_row_pitch;
+            for (std::uint32_t x = 0; x < width_e; ++x) {
+                const std::size_t off = Tiled2dOffset(x, y, pitch_e, esize, mm);
+                if (off + esize > src_avail) {
+                    std::memset(dst_row + static_cast<std::size_t>(x) * esize, 0, esize);
+                } else {
+                    std::memcpy(dst_row + static_cast<std::size_t>(x) * esize, src + off, esize);
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
 
 bool ExtractProgram(std::uint64_t code_va, ExtractedProgram* out) {
     if (code_va == 0 || !hle_kernel_va_mapped(code_va, 4)) return false;
@@ -124,6 +536,7 @@ bool ExtractProgram(std::uint64_t code_va, ExtractedProgram* out) {
         shader_patch_apply(out->name, out->words);
         out->hash = bbx::Fnv1a64(std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(out->words.data()), out->words.size() * sizeof(std::uint32_t)));
+        out->fetch_sgpr = FindFetchUserSgpr(gcn::decode(out->words.data(), out->words.size()));
         return true;
     }
     const gcn::Program prog = gcn::decode(reinterpret_cast<const std::uint32_t*>(p), limit / 4);
@@ -138,6 +551,7 @@ bool ExtractProgram(std::uint64_t code_va, ExtractedProgram* out) {
     out->name = "no-footer";
     out->hash = bbx::Fnv1a64(std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(out->words.data()), out->words.size() * sizeof(std::uint32_t)));
+    out->fetch_sgpr = FindFetchUserSgpr(prog);
     return true;
 }
 
@@ -261,18 +675,61 @@ D3D12_PRIMITIVE_TOPOLOGY ToD3d12Topology(DrawTopology topo) {
     return D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 }
 
-std::uint64_t EstimateTextureBytes(std::uint32_t width, std::uint32_t height, std::uint32_t dxgi_format) {
-    std::uint32_t bpp = 4;
+std::uint64_t EstimateTextureBytes(std::uint32_t width, std::uint32_t height, std::uint32_t dxgi_format,
+                                   std::uint32_t slices = 1) {
+    const std::uint32_t layers = slices > 0 ? slices : 1u;
     switch (dxgi_format) {
-    case DXGI_FORMAT_R8_UNORM: bpp = 1; break;
-    case DXGI_FORMAT_R16_UINT: bpp = 2; break;
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+        return static_cast<std::uint64_t>((width + 3u) / 4u) * ((height + 3u) / 4u) * 8ull * layers;
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        return static_cast<std::uint64_t>((width + 3u) / 4u) * ((height + 3u) / 4u) * 16ull * layers;
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SINT:
+        return static_cast<std::uint64_t>(width) * height * 1ull * layers;
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SINT:
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+        return static_cast<std::uint64_t>(width) * height * 2ull * layers;
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    case DXGI_FORMAT_R32G32_FLOAT: bpp = 8; break;
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        return static_cast<std::uint64_t>(width) * height * 8ull * layers;
     case DXGI_FORMAT_R32G32B32A32_FLOAT:
-    case DXGI_FORMAT_R32G32B32A32_UINT: bpp = 16; break;
-    default: bpp = 4; break;
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+        return static_cast<std::uint64_t>(width) * height * 16ull * layers;
+    default:
+        return static_cast<std::uint64_t>(width) * height * 4ull * layers;
     }
-    return static_cast<std::uint64_t>(width) * height * bpp;
 }
 
 D3D12_RESOURCE_BARRIER TransitionBarrier(ID3D12Resource* res, D3D12_RESOURCE_STATES before,
@@ -342,12 +799,32 @@ struct NotedKeyHash {
     }
 };
 
+struct TexKey {
+    std::uint64_t va = 0;
+    std::uint32_t format = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t tiling = 0;
+    std::uint32_t slices = 1;
+    bool operator==(const TexKey&) const = default;
+};
+
+struct TexKeyHash {
+    std::size_t operator()(const TexKey& k) const noexcept {
+        std::uint64_t h = k.va ^ 0x9e3779b97f4a7c15ull;
+        h ^= (static_cast<std::uint64_t>(k.format) << 32 | k.width) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= (static_cast<std::uint64_t>(k.height) << 32 | (k.tiling << 8) | k.slices) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return static_cast<std::size_t>(h);
+    }
+};
+
 struct FallbackKey {
     int stage = 0;
     std::uint64_t hash = 0;
     std::uint32_t rsrc1 = 0;
     std::uint32_t rsrc2 = 0;
     std::uint32_t mask = 0;
+    std::uint64_t elem_fp = 0;
     bool operator==(const FallbackKey&) const = default;
 };
 
@@ -356,6 +833,7 @@ struct FallbackKeyHash {
         std::uint64_t h = k.hash ^ (static_cast<std::uint64_t>(k.stage) * 0x9e3779b97f4a7c15ull);
         h ^= (static_cast<std::uint64_t>(k.rsrc1) << 32 | k.rsrc2) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
         h ^= static_cast<std::uint64_t>(k.mask) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= k.elem_fp + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
         return static_cast<std::size_t>(h);
     }
 };
@@ -365,15 +843,26 @@ struct FallbackKeyHash {
 struct GuestGraphics::Impl {
     static constexpr std::uint32_t kParamSlices = 4;
     static constexpr std::uint32_t kParamSlotsPerSlice = 1024;
-    static constexpr std::uint32_t kParamSlots = kParamSlices * kParamSlotsPerSlice;  // 2 MiB (2 slots per draw)
+    static constexpr std::uint32_t kParamSlots = kParamSlices * kParamSlotsPerSlice;  // 3 MiB (2 slots per draw)
     static constexpr std::uint32_t kMaxRtvs = 128;
     static constexpr std::uint32_t kMaxDsvs = 32;
+    static constexpr std::uint32_t kMaxCachedTextures = 192;
+    static constexpr std::uint64_t kMaxCachedTextureBytes = 128ull << 20;
     static constexpr std::uint32_t kIndexSlices = 4;
     static constexpr std::uint64_t kIndexSliceBytes = 1ull << 20;
     static constexpr std::uint64_t kIndexStagingBytes = kIndexSlices * kIndexSliceBytes;  // 4 MiB DEFAULT IB ring
     static constexpr std::uint32_t kIndexUploadSlices = 4;
     static constexpr std::uint64_t kIndexUploadSliceBytes = 1ull << 20;
     static constexpr std::uint64_t kIndexUploadBytes = kIndexUploadSlices * kIndexUploadSliceBytes;  // 4 MiB UPLOAD IB ring
+    static constexpr std::uint32_t kVertexSlices = 4;
+    static constexpr std::uint64_t kVertexSliceBytes = 4ull << 20;
+    static constexpr std::uint64_t kVertexStagingBytes = kVertexSlices * kVertexSliceBytes;  // 16 MiB DEFAULT VB ring
+    static constexpr std::uint32_t kVertexUploadSlices = 4;
+    static constexpr std::uint64_t kVertexUploadSliceBytes = 4ull << 20;
+    static constexpr std::uint64_t kVertexUploadBytes = kVertexUploadSlices * kVertexUploadSliceBytes;  // 16 MiB UPLOAD VB ring
+    static constexpr std::uint32_t kTexUploadSlices = 4;
+    static constexpr std::uint64_t kTexUploadSliceBytes = 4ull << 20;
+    static constexpr std::uint64_t kTexUploadBytes = kTexUploadSlices * kTexUploadSliceBytes;  // 16 MiB UPLOAD Tex ring
     static constexpr std::uint32_t kIndirectSlices = 4;
     static constexpr std::uint64_t kIndirectSliceBytes = 16384ull;
     static constexpr std::uint64_t kIndirectStagingBytes = kIndirectSlices * kIndirectSliceBytes;  // 64 KiB DEFAULT indirect
@@ -400,7 +889,7 @@ struct GuestGraphics::Impl {
     ComPtr<ID3D12DescriptorHeap> dsv_heap;
     D3D12_CPU_DESCRIPTOR_HANDLE null_rtv_cpu{};
 
-    // StageParams 4-slice upload ring (512 B per stage, 2 slots consumed per draw).
+    // StageParams 4-slice upload ring (768 B per stage, 2 slots consumed per draw).
     ComPtr<ID3D12Resource> params;
     void* params_mapped = nullptr;
     std::uint32_t param_slice = 0;
@@ -408,7 +897,7 @@ struct GuestGraphics::Impl {
     std::array<std::uint64_t, kParamSlices> param_slice_fence{};
     std::uint32_t param_slices_pending_mask = 0;
 
-    // 4-slice fence-tracked staging rings for indexed and indirect draws.
+    // 4-slice fence-tracked staging rings for indexed, vertex, texture, and indirect draws.
     ComPtr<ID3D12Resource> index_staging;
     bool index_staging_budgeted = false;
     std::uint32_t idx_slice = 0;
@@ -423,6 +912,31 @@ struct GuestGraphics::Impl {
     std::uint64_t idx_up_slice_cursor = 0;
     std::array<std::uint64_t, kIndexUploadSlices> idx_up_slice_fence{};
     std::uint32_t idx_up_slices_pending_mask = 0;
+
+    ComPtr<ID3D12Resource> vertex_staging;
+    bool vertex_staging_budgeted = false;
+    std::uint32_t vtx_slice = 0;
+    std::uint64_t vtx_slice_cursor = 0;
+    std::array<std::uint64_t, kVertexSlices> vtx_slice_fence{};
+    std::uint32_t vtx_slices_pending_mask = 0;
+
+    ComPtr<ID3D12Resource> vertex_upload;
+    void* vertex_upload_mapped = nullptr;
+    bool vertex_upload_budgeted = false;
+    std::uint32_t vtx_up_slice = 0;
+    std::uint64_t vtx_up_slice_cursor = 0;
+    std::array<std::uint64_t, kVertexUploadSlices> vtx_up_slice_fence{};
+    std::uint32_t vtx_up_slices_pending_mask = 0;
+
+    ComPtr<ID3D12Resource> zero_vb;
+
+    ComPtr<ID3D12Resource> tex_upload;
+    void* tex_upload_mapped = nullptr;
+    bool tex_upload_budgeted = false;
+    std::uint32_t tex_up_slice = 0;
+    std::uint64_t tex_up_slice_cursor = 0;
+    std::array<std::uint64_t, kTexUploadSlices> tex_up_slice_fence{};
+    std::uint32_t tex_up_slices_pending_mask = 0;
 
     ComPtr<ID3D12Resource> indirect_staging;
     std::uint32_t indirect_slice = 0;
@@ -480,13 +994,20 @@ struct GuestGraphics::Impl {
     std::vector<RetiredPso> retired_psos;
     std::uint64_t clock = 0;
 
-    // Cached native 2D render targets and depth-stencil textures.
+    // Cached native 2D render targets, depth-stencil textures, and untiled guest 2D textures.
     struct TargetEntry {
         ComPtr<ID3D12Resource> resource;
         std::uint32_t slot = 0;
         std::uint64_t bytes = 0;
         std::uint64_t last_used_seq = 0;
         bool gpu_rendered = false;
+    };
+    struct TexEntry {
+        ComPtr<ID3D12Resource> resource;
+        std::uint64_t src_bytes = 0;
+        std::uint64_t gpu_bytes = 0;
+        std::uint64_t last_used_seq = 0;
+        bool rb_swap = false;
     };
     struct RetiredTarget {
         ComPtr<ID3D12Resource> resource;
@@ -495,6 +1016,8 @@ struct GuestGraphics::Impl {
     };
     std::unordered_map<TargetKey, TargetEntry, TargetKeyHash> rtv_pool;
     std::unordered_map<TargetKey, TargetEntry, TargetKeyHash> dsv_pool;
+    std::unordered_map<TexKey, TexEntry, TexKeyHash> tex_pool;
+    std::uint64_t tex_pool_bytes = 0;
     std::vector<std::uint32_t> free_rtv_slots;
     std::vector<std::uint32_t> free_dsv_slots;
     std::vector<RetiredTarget> retired_targets;
@@ -512,7 +1035,8 @@ struct GuestGraphics::Impl {
     std::atomic<std::uint64_t> shaders_noted_atomic{0};
     std::unordered_map<NotedKey, NotedShader, NotedKeyHash> noted_by_hash;
     std::unordered_map<std::uint64_t, ExtractedProgram> programs;
-    std::unordered_map<FallbackKey, std::uint64_t, FallbackKeyHash> fallback_keys;
+    std::unordered_map<std::uint64_t, FetchProgram> fetch_programs;
+    std::unordered_map<FallbackKey, NotedShader, FallbackKeyHash> fallback_keys;
 
     // Ring-buffered space-1 descriptor state for VS (stage 0) and PS (stage 1).
     struct SrvCopy {
@@ -526,16 +1050,21 @@ struct GuestGraphics::Impl {
         std::array<std::uint32_t, 16> user_data{};
         std::array<std::uint32_t, 16> cb_stride{};
         std::array<std::uint32_t, 16> cb_w3{};
+        std::uint32_t cb_valid = 0;
         d3d12::DescriptorSlice slice{};
         std::uint64_t srv_ring_gen = 0;
         bool valid = false;
         std::vector<SrvCopy> srv_copies;
+        std::vector<ID3D12Resource*> rt_srv_resources;
     };
     std::array<StageBindState, 2> stage_state{};
 
     std::unordered_set<std::uint64_t> logged_misses;
     std::unordered_set<std::uint64_t> logged_pso_failures;
     std::unordered_set<std::uint64_t> logged_binding_refusals;
+    std::uint32_t milestone_draws = 0;
+    std::uint32_t milestone_psos = 0;
+    std::uint32_t milestone_tex = 0;
     Counts counts;
     std::uint64_t completed = 0;
     // The last batch's close+submit, the last PSO build and the keys of the last
@@ -695,6 +1224,27 @@ struct GuestGraphics::Impl {
             }
         }
         idx_up_slices_pending_mask = 0;
+
+        for (std::uint32_t s = 0; s < kVertexSlices; ++s) {
+            if ((vtx_slices_pending_mask & (1u << s)) != 0) {
+                if (fence > vtx_slice_fence[s]) vtx_slice_fence[s] = fence;
+            }
+        }
+        vtx_slices_pending_mask = 0;
+
+        for (std::uint32_t s = 0; s < kVertexUploadSlices; ++s) {
+            if ((vtx_up_slices_pending_mask & (1u << s)) != 0) {
+                if (fence > vtx_up_slice_fence[s]) vtx_up_slice_fence[s] = fence;
+            }
+        }
+        vtx_up_slices_pending_mask = 0;
+
+        for (std::uint32_t s = 0; s < kTexUploadSlices; ++s) {
+            if ((tex_up_slices_pending_mask & (1u << s)) != 0) {
+                if (fence > tex_up_slice_fence[s]) tex_up_slice_fence[s] = fence;
+            }
+        }
+        tex_up_slices_pending_mask = 0;
 
         for (std::uint32_t s = 0; s < kIndirectSlices; ++s) {
             if ((indirect_slices_pending_mask & (1u << s)) != 0) {
@@ -868,6 +1418,130 @@ struct GuestGraphics::Impl {
         return true;
     }
 
+    bool ReserveVertexStaging(std::uint64_t bytes, std::uint64_t* out_offset) {
+        if (device == nullptr || device->DeviceLost() || vertex_staging == nullptr || bytes == 0 ||
+            bytes > kVertexStagingBytes) {
+            return false;
+        }
+        const std::uint64_t aligned = (bytes + 15ull) & ~15ull;
+        if (aligned > kVertexSliceBytes) {
+            FlushBatch();
+            std::uint64_t max_fence = 0;
+            for (const std::uint64_t f : vtx_slice_fence) {
+                if (f > max_fence) max_fence = f;
+            }
+            if (!d3d12::WaitForRetirement(*device, max_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
+            *out_offset = 0;
+            const std::uint32_t covered =
+                static_cast<std::uint32_t>((aligned + kVertexSliceBytes - 1ull) / kVertexSliceBytes);
+            for (std::uint32_t s = 0; s < covered && s < kVertexSlices; ++s) {
+                vtx_slices_pending_mask |= (1u << s);
+            }
+            vtx_slice = std::min<std::uint32_t>(covered > 0 ? covered - 1 : 0, kVertexSlices - 1);
+            vtx_slice_cursor = kVertexSliceBytes;
+            return true;
+        }
+        if (vtx_slice_cursor + aligned > kVertexSliceBytes) {
+            const std::uint32_t next = (vtx_slice + 1) % kVertexSlices;
+            if ((vtx_slices_pending_mask & (1u << next)) != 0) {
+                FlushBatch();
+            }
+            const std::uint64_t wait_fence = vtx_slice_fence[next];
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
+            vtx_slice = next;
+            vtx_slice_cursor = 0;
+        }
+        *out_offset = static_cast<std::uint64_t>(vtx_slice) * kVertexSliceBytes + vtx_slice_cursor;
+        vtx_slice_cursor += aligned;
+        vtx_slices_pending_mask |= (1u << vtx_slice);
+        return true;
+    }
+
+    bool ReserveVertexUpload(std::uint64_t bytes, std::uint64_t* out_offset) {
+        if (device == nullptr || device->DeviceLost() || vertex_upload == nullptr || vertex_upload_mapped == nullptr ||
+            bytes == 0 || bytes > kVertexUploadBytes) {
+            return false;
+        }
+        const std::uint64_t aligned = (bytes + 15ull) & ~15ull;
+        if (aligned > kVertexUploadSliceBytes) {
+            FlushBatch();
+            std::uint64_t max_fence = 0;
+            for (const std::uint64_t f : vtx_up_slice_fence) {
+                if (f > max_fence) max_fence = f;
+            }
+            if (!d3d12::WaitForRetirement(*device, max_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
+            *out_offset = 0;
+            const std::uint32_t covered =
+                static_cast<std::uint32_t>((aligned + kVertexUploadSliceBytes - 1ull) / kVertexUploadSliceBytes);
+            for (std::uint32_t s = 0; s < covered && s < kVertexUploadSlices; ++s) {
+                vtx_up_slices_pending_mask |= (1u << s);
+            }
+            vtx_up_slice = std::min<std::uint32_t>(covered > 0 ? covered - 1 : 0, kVertexUploadSlices - 1);
+            vtx_up_slice_cursor = kVertexUploadSliceBytes;
+            return true;
+        }
+        if (vtx_up_slice_cursor + aligned > kVertexUploadSliceBytes) {
+            const std::uint32_t next = (vtx_up_slice + 1) % kVertexUploadSlices;
+            if ((vtx_up_slices_pending_mask & (1u << next)) != 0) {
+                FlushBatch();
+            }
+            const std::uint64_t wait_fence = vtx_up_slice_fence[next];
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
+            vtx_up_slice = next;
+            vtx_up_slice_cursor = 0;
+        }
+        *out_offset = static_cast<std::uint64_t>(vtx_up_slice) * kVertexUploadSliceBytes + vtx_up_slice_cursor;
+        vtx_up_slice_cursor += aligned;
+        vtx_up_slices_pending_mask |= (1u << vtx_up_slice);
+        return true;
+    }
+
+    bool ReserveTexUpload(std::uint64_t bytes, std::uint64_t* out_offset) {
+        if (device == nullptr || device->DeviceLost() || tex_upload == nullptr || tex_upload_mapped == nullptr ||
+            bytes == 0 || bytes > kTexUploadBytes) {
+            return false;
+        }
+        const std::uint64_t aligned = (bytes + 511ull) & ~511ull;
+        if (aligned > kTexUploadBytes) return false;
+        if (aligned > kTexUploadSliceBytes) {
+            FlushBatch();
+            std::uint64_t max_fence = 0;
+            for (const std::uint64_t f : tex_up_slice_fence) {
+                if (f > max_fence) max_fence = f;
+            }
+            if (!d3d12::WaitForRetirement(*device, max_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
+            *out_offset = 0;
+            const std::uint32_t covered =
+                static_cast<std::uint32_t>((aligned + kTexUploadSliceBytes - 1ull) / kTexUploadSliceBytes);
+            for (std::uint32_t s = 0; s < covered && s < kTexUploadSlices; ++s) {
+                tex_up_slices_pending_mask |= (1u << s);
+            }
+            tex_up_slice = std::min<std::uint32_t>(covered > 0 ? covered - 1 : 0, kTexUploadSlices - 1);
+            tex_up_slice_cursor = kTexUploadSliceBytes;
+            return true;
+        }
+        if (tex_up_slice_cursor + aligned > kTexUploadSliceBytes) {
+            const std::uint32_t next = (tex_up_slice + 1) % kTexUploadSlices;
+            if ((tex_up_slices_pending_mask & (1u << next)) != 0) {
+                FlushBatch();
+            }
+            const std::uint64_t wait_fence = tex_up_slice_fence[next];
+            if (!d3d12::WaitForRetirement(*device, wait_fence)) return false;
+            ReclaimCompleted(device->CompletedValue());
+            tex_up_slice = next;
+            tex_up_slice_cursor = 0;
+        }
+        *out_offset = static_cast<std::uint64_t>(tex_up_slice) * kTexUploadSliceBytes + tex_up_slice_cursor;
+        tex_up_slice_cursor += aligned;
+        tex_up_slices_pending_mask |= (1u << tex_up_slice);
+        return true;
+    }
+
     bool ReserveIndirectOffset(std::uint64_t aligned_bytes, std::uint64_t* out_offset) {
         if (device == nullptr || device->DeviceLost()) return false;
         if (indirect_slice_cursor + aligned_bytes > kIndirectSliceBytes) {
@@ -992,27 +1666,338 @@ struct GuestGraphics::Impl {
         return true;
     }
 
+    void ClampGraphicsBufferWords(std::uint32_t words[4]) const {
+        if (memory == nullptr) return;
+        const d3d12::VSharpView view = d3d12::DecodeVSharp(words);
+        if (view.null() || view.bytes == 0 || (view.base & 3u) != 0) return;
+        const d3d12::SlotDecision decision = d3d12::DecideSlot(words, d3d12::kGuestWindowBytes);
+        std::vector<d3d12::GuestRun> runs;
+        if (decision.verdict == d3d12::SlotVerdict::kBindable &&
+            view.bytes <= (16ull << 20) &&
+            d3d12::SlabRuns(memory->Table(), view.base, view.bytes, &runs)) {
+            return;
+        }
+        const std::uint64_t region_end =
+            ((view.base / d3d12::kL1RegionBytes) + 1ull) * d3d12::kL1RegionBytes;
+        const std::uint64_t max_probe = std::min<std::uint64_t>(
+            region_end > view.base ? (region_end - view.base) : 0ull,
+            std::min<std::uint64_t>(view.bytes, 4ull << 20));
+        if (max_probe < 4) return;
+        std::uint64_t mapped = 0;
+        const std::uint64_t first_step =
+            std::min<std::uint64_t>(max_probe, d3d12::kPageBytes - (view.base & (d3d12::kPageBytes - 1ull)));
+        if (!memory->Table().IsMapped(view.base)) return;
+        mapped = first_step;
+        while (mapped < max_probe) {
+            const std::uint64_t probe_va = view.base + mapped;
+            if (!memory->Table().IsMapped(probe_va)) break;
+            mapped = std::min<std::uint64_t>(max_probe, mapped + d3d12::kPageBytes);
+        }
+        const std::uint32_t clamped_records =
+            view.stride != 0 ? static_cast<std::uint32_t>(mapped / view.stride)
+                             : static_cast<std::uint32_t>(mapped);
+        if (clamped_records > 0) {
+            words[2] = clamped_records;
+        }
+    }
+
+    d3d12::BindingWrite DecideStageBufferWrite(const d3d12::BindingPlan& plan, const std::uint32_t user_data[16],
+                                               const GxStageRecords* gx_stage) const {
+        d3d12::BindingWrite out{};
+        out.binding = plan.binding;
+        out.kind = plan.kind;
+        std::uint32_t words[4] = {0, 0, 0, 0};
+        bool resolved = gx_stage != nullptr && ResolveGxRecord(plan.path, *gx_stage, 4, words);
+        if (!resolved) {
+            const d3d12::PathResult pr =
+                d3d12::ResolvePath(plan.path, user_data, 4, ReadGuestMemory, nullptr, words);
+            if (pr.verdict != d3d12::PathVerdict::kResolved) {
+                out.verdict = d3d12::BindingVerdict::kUnreadable;
+                out.why = std::string("step 1 (path ") + plan.path.str() + "): " + d3d12::PathVerdictName(pr.verdict);
+                return out;
+            }
+        }
+        ClampGraphicsBufferWords(words);
+        const d3d12::SlotDecision decision = d3d12::DecideSlot(words, d3d12::kGuestWindowBytes);
+        out.view = decision.view;
+        if (decision.verdict == d3d12::SlotVerdict::kEmpty) {
+            out.verdict = d3d12::BindingVerdict::kNull;
+            out.why = "step 2: the V# is null";
+            return out;
+        }
+        if (decision.verdict != d3d12::SlotVerdict::kBindable) {
+            out.verdict = d3d12::BindingVerdict::kRefusedSlot;
+            out.why = std::string("step 2: ") + d3d12::SlotVerdictName(decision.verdict);
+            return out;
+        }
+        std::vector<d3d12::GuestRun> runs;
+        if (d3d12::SlabRuns(memory->Table(), decision.view.base, decision.view.bytes, &runs)) {
+            out.verdict = d3d12::BindingVerdict::kWrite;
+            out.dwords = static_cast<std::uint32_t>((decision.view.bytes + 3ull) / 4ull);
+            return out;
+        }
+        out.verdict = d3d12::BindingVerdict::kNotContiguous;
+        out.why = "step 3: unmapped guest range";
+        return out;
+    }
+
+    static bool IsSrvCompatibleTargetFormat(std::uint32_t fmt) {
+        switch (static_cast<DXGI_FORMAT>(fmt)) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_UNORM:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R8_UNORM:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    bool EnsureSampledTexture(const ImagePlan& img, const std::uint32_t tw[8],
+                              ID3D12Resource* const* bound_rtvs, std::uint32_t num_rtvs,
+                              D3D12_CPU_DESCRIPTOR_HANDLE dst_cpu, ID3D12Resource** out_rt_srv) {
+        *out_rt_srv = nullptr;
+        const std::uint64_t base = TSharpBase(tw);
+        const std::uint64_t vbase =
+            static_cast<std::uint64_t>(tw[0]) | (static_cast<std::uint64_t>(tw[1] & 0xffu) << 32);
+        const std::uint32_t dfmt = (tw[1] >> 20) & 0x3fu;
+        const std::uint32_t nfmt = (tw[1] >> 26) & 0xfu;
+        const std::uint32_t width = (tw[2] & 0x3fffu) + 1u;
+        const std::uint32_t height = ((tw[2] >> 14) & 0x3fffu) + 1u;
+        const std::uint32_t dst_sel = tw[3] & 0xfffu;
+        const std::uint32_t tiling = (tw[3] >> 20) & 0x1fu;
+        const std::uint32_t type = (tw[3] >> 28) & 0xfu;
+        const std::uint32_t depth_field = (tw[4] & 0x1fffu) + 1u;
+        const std::uint32_t pitch_field = ((tw[4] >> 13) & 0x3fffu) + 1u;
+        if (base == 0 && vbase == 0) return false;
+
+        // 1. Check live GPU-rendered RTV pool first (handles YEBIS post-FX, UI compositing, G-buffer reads).
+        if (!img.storage && !img.r128 && img.dim == 1u) {
+            auto best_rt = rtv_pool.end();
+            for (auto it = rtv_pool.begin(); it != rtv_pool.end(); ++it) {
+                if ((it->first.va != base && it->first.va != vbase) ||
+                    !it->second.gpu_rendered || it->second.resource == nullptr ||
+                    !IsSrvCompatibleTargetFormat(it->first.format)) {
+                    continue;
+                }
+                bool active_output = false;
+                for (std::uint32_t r = 0; r < num_rtvs; ++r) {
+                    if (bound_rtvs != nullptr && bound_rtvs[r] == it->second.resource.Get()) {
+                        active_output = true;
+                        break;
+                    }
+                }
+                if (active_output) continue;
+                if (best_rt == rtv_pool.end() || it->second.last_used_seq > best_rt->second.last_used_seq) {
+                    best_rt = it;
+                }
+            }
+            if (best_rt != rtv_pool.end()) {
+                best_rt->second.last_used_seq = ++target_use_seq;
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                srv.Format = static_cast<DXGI_FORMAT>(best_rt->first.format);
+                srv.Shader4ComponentMapping = GcnSwizzleMapping(dst_sel, false);
+                if (img.arrayed) {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    srv.Texture2DArray.MipLevels = 1;
+                    srv.Texture2DArray.ArraySize = 1;
+                } else {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    srv.Texture2D.MipLevels = 1;
+                }
+                device->Get()->CreateShaderResourceView(best_rt->second.resource.Get(), &srv, dst_cpu);
+                *out_rt_srv = best_rt->second.resource.Get();
+                return true;
+            }
+        }
+
+        // 2. Untile and cache guest 2D / 2DArray textures (fonts, UI atlases, albedo/normal maps).
+        if (img.storage || img.r128 || img.cube || img.dim != 1u) return false;
+        if (base == 0 || width == 0 || height == 0 || width > 4096 || height > 4096) return false;
+        if (type != 9u && type != 13u && type != 14u) return false;
+
+        const d3d12::FormatInfo fmt_info = d3d12::FromGcnFormat(dfmt, nfmt);
+        if (fmt_info.format == d3d12::DxgiFormat::kUnknown || fmt_info.bytes_per_block == 0) return false;
+        const DXGI_FORMAT dxgi_fmt = static_cast<DXGI_FORMAT>(fmt_info.format);
+        if (dxgi_fmt == DXGI_FORMAT_D16_UNORM || dxgi_fmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+            dxgi_fmt == DXGI_FORMAT_D32_FLOAT || dxgi_fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+            return false;
+        }
+
+        const std::uint32_t slices = (img.arrayed && type == 13u) ? std::min<std::uint32_t>(depth_field, 16u) : 1u;
+        const std::uint32_t res_w = fmt_info.compressed ? ((width + 3u) & ~3u) : width;
+        const std::uint32_t res_h = fmt_info.compressed ? ((height + 3u) & ~3u) : height;
+        const TexKey tex_key{base, static_cast<std::uint32_t>(dxgi_fmt), res_w, res_h, tiling, slices};
+
+        const auto write_tex_srv = [&](ID3D12Resource* res, bool rb_swap) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = dxgi_fmt;
+            srv.Shader4ComponentMapping = GcnSwizzleMapping(dst_sel, rb_swap);
+            if (img.arrayed) {
+                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                srv.Texture2DArray.MipLevels = 1;
+                srv.Texture2DArray.ArraySize = slices;
+            } else {
+                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                srv.Texture2D.MipLevels = 1;
+            }
+            device->Get()->CreateShaderResourceView(res, &srv, dst_cpu);
+        };
+
+        if (const auto it = tex_pool.find(tex_key); it != tex_pool.end()) {
+            it->second.last_used_seq = ++target_use_seq;
+            write_tex_srv(it->second.resource.Get(), it->second.rb_swap);
+            return true;
+        }
+
+        const std::uint32_t width_e = fmt_info.compressed ? (res_w / 4u) : res_w;
+        const std::uint32_t height_e = fmt_info.compressed ? (res_h / 4u) : res_h;
+        const std::uint32_t raw_pitch_px = pitch_field >= res_w ? pitch_field : res_w;
+        const std::uint32_t pitch_e = fmt_info.compressed ? ((raw_pitch_px + 3u) / 4u) : raw_pitch_px;
+        const std::uint32_t esize = fmt_info.bytes_per_block;
+        const std::uint32_t padded_h_e = (tiling == 8u) ? height_e : ((height_e + 7u) & ~7u);
+        const std::uint64_t src_slice_bytes = static_cast<std::uint64_t>(pitch_e) * padded_h_e * esize;
+        const std::uint64_t min_src_bytes = static_cast<std::uint64_t>(width_e) * height_e * esize;
+        if (!hle_kernel_va_mapped(base, static_cast<std::size_t>(min_src_bytes))) return false;
+        const std::uint64_t mapped_src_slice =
+            hle_kernel_va_mapped(base, static_cast<std::size_t>(src_slice_bytes * slices)) ? src_slice_bytes : min_src_bytes;
+
+        const std::uint32_t row_pitch = (width_e * esize + 255u) & ~255u;
+        const std::uint64_t dst_slice_bytes = static_cast<std::uint64_t>(row_pitch) * height_e;
+        const std::uint64_t aligned_dst_slice = (dst_slice_bytes + 511ull) & ~511ull;
+        const std::uint64_t total_upload = aligned_dst_slice * slices;
+        if (total_upload == 0 || total_upload > kTexUploadSliceBytes) return false;
+
+        // Evict LRU cached textures if pool bounds are reached.
+        const std::uint64_t gpu_bytes = EstimateTextureBytes(res_w, res_h, static_cast<std::uint32_t>(dxgi_fmt), slices);
+        while (!tex_pool.empty() &&
+               (tex_pool.size() >= kMaxCachedTextures || tex_pool_bytes + gpu_bytes > kMaxCachedTextureBytes)) {
+            auto victim = tex_pool.end();
+            for (auto it = tex_pool.begin(); it != tex_pool.end(); ++it) {
+                if (victim == tex_pool.end() || it->second.last_used_seq < victim->second.last_used_seq) {
+                    victim = it;
+                }
+            }
+            if (victim == tex_pool.end()) break;
+            const std::uint64_t retire_fence = batch_open ? (device->SubmittedValue() + 1ull) : device->SubmittedValue();
+            if (tex_pool_bytes >= victim->second.gpu_bytes) tex_pool_bytes -= victim->second.gpu_bytes;
+            retired_targets.push_back({std::move(victim->second.resource), victim->second.gpu_bytes, retire_fence});
+            tex_pool.erase(victim);
+        }
+
+        std::uint64_t up_off = 0;
+        if (!ReserveTexUpload(total_upload, &up_off)) return false;
+        if (!device->Memory().Allocate(d3d12::Owner::kHeaps, gpu_bytes).ok) return false;
+
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = res_w;
+        desc.Height = res_h;
+        desc.DepthOrArraySize = static_cast<UINT16>(slices);
+        desc.MipLevels = 1;
+        desc.Format = dxgi_fmt;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        ComPtr<ID3D12Resource> tex;
+        if (FAILED(device->Get()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                          D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                          IID_PPV_ARGS(tex.GetAddressOf())))) {
+            device->Memory().Free(d3d12::Owner::kHeaps, gpu_bytes);
+            return false;
+        }
+
+        const auto* src_base = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(base));
+        auto* dst_base = static_cast<std::uint8_t*>(tex_upload_mapped) + up_off;
+        for (std::uint32_t s = 0; s < slices; ++s) {
+            const std::uint64_t src_off = static_cast<std::uint64_t>(s) * mapped_src_slice;
+            if (!hle_kernel_va_mapped(base + src_off, static_cast<std::size_t>(mapped_src_slice))) {
+                std::memset(dst_base + s * aligned_dst_slice, 0, static_cast<std::size_t>(dst_slice_bytes));
+                continue;
+            }
+            UntileTextureSlice(dst_base + s * aligned_dst_slice, row_pitch, src_base + src_off,
+                               static_cast<std::size_t>(mapped_src_slice), tiling, width_e,
+                               height_e, pitch_e, esize);
+        }
+
+        if (!BeginBatch()) {
+            device->Memory().Free(d3d12::Owner::kHeaps, gpu_bytes);
+            return false;
+        }
+        tex_up_slices_pending_mask |= (1u << ((up_off / kTexUploadSliceBytes) % kTexUploadSlices));
+        ID3D12GraphicsCommandList* list = active_cmd.list.Get();
+        for (std::uint32_t s = 0; s < slices; ++s) {
+            D3D12_TEXTURE_COPY_LOCATION dst_loc{};
+            dst_loc.pResource = tex.Get();
+            dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst_loc.SubresourceIndex = s;
+            D3D12_TEXTURE_COPY_LOCATION src_loc{};
+            src_loc.pResource = tex_upload.Get();
+            src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src_loc.PlacedFootprint.Offset = up_off + s * aligned_dst_slice;
+            src_loc.PlacedFootprint.Footprint.Format = dxgi_fmt;
+            src_loc.PlacedFootprint.Footprint.Width = res_w;
+            src_loc.PlacedFootprint.Footprint.Height = res_h;
+            src_loc.PlacedFootprint.Footprint.Depth = 1;
+            src_loc.PlacedFootprint.Footprint.RowPitch = row_pitch;
+            list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+        }
+        const D3D12_RESOURCE_BARRIER post =
+            TransitionBarrier(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &post);
+
+        write_tex_srv(tex.Get(), fmt_info.rb_swap);
+        tex_pool_bytes += gpu_bytes;
+        tex_pool.emplace(tex_key, TexEntry{std::move(tex), mapped_src_slice * slices, gpu_bytes,
+                                           ++target_use_seq, fmt_info.rb_swap});
+        if (milestone_tex < 16) {
+            ++milestone_tex;
+            LogMilestone(Level::kInfo, "guest graphics tex #%u: va=0x%llx %ux%ux%u dxgi=%u tiling=%u (%llu KiB)",
+                         milestone_tex, static_cast<unsigned long long>(base), res_w, res_h, slices,
+                         static_cast<unsigned>(dxgi_fmt), tiling,
+                         static_cast<unsigned long long>((gpu_bytes + 1023ull) / 1024ull));
+        }
+        return true;
+    }
+
     // Ring-buffered VS (stage 0) and PS (stage 1) space-1 resource binding:
-    // reuses the active slice when `(stage_key, user_data, srv_ring_gen)` match;
-    // otherwise allocates a fresh 319-slot slice and retires the previous one
-    // with the batch fence, eliminating every per-draw GPU WaitFor stall.
+    // resolves GX host-draw records + user SGPR paths for both V# buffers and T# images.
     std::uint32_t BindStageResources(std::uint32_t stage_idx, std::uint64_t stage_key,
-                                     const std::uint32_t user_data[16], std::uint64_t metadata_offset) {
+                                     const NotedShader& shader_meta,
+                                     const std::uint32_t user_data[16], const GxStageRecords* gx_stage,
+                                     ID3D12Resource* const* bound_rtvs, std::uint32_t num_rtvs,
+                                     std::uint64_t metadata_offset) {
         const std::uint32_t static_null_offset = arena_base + GuestHeapLayout::StageRegion(stage_idx);
-        if (compute->Paths().status() != d3d12::PathTableStatus::kOk) return static_null_offset;
+        const bool paths_ok = compute->Paths().status() == d3d12::PathTableStatus::kOk;
 
         StageBindState& st = stage_state[stage_idx];
-        // Every view carries a pointer in this operation's fenced params slice;
-        // never reuse a descriptor naming an earlier operation's upload bytes.
         const d3d12::BindingPlan* active_plans[GuestHeapLayout::kSpace1Count];
         std::uint32_t active_bindings[GuestHeapLayout::kSpace1Count];
         std::uint32_t planned = 0;
-        for (std::uint32_t binding = 0; binding < GuestHeapLayout::kSpace1Count; ++binding) {
-            const d3d12::BindingPlan* plan = compute->Paths().Find(stage_key, binding);
-            if (plan == nullptr) continue;
-            active_plans[planned] = plan;
-            active_bindings[planned] = binding;
-            ++planned;
+        if (paths_ok) {
+            for (std::uint32_t binding = 0; binding < GuestHeapLayout::kSpace1Count; ++binding) {
+                const d3d12::BindingPlan* plan = compute->Paths().Find(stage_key, binding);
+                if (plan == nullptr) continue;
+                active_plans[planned] = plan;
+                active_bindings[planned] = binding;
+                ++planned;
+            }
         }
 
         if (st.slice.valid()) {
@@ -1020,12 +2005,14 @@ struct GuestGraphics::Impl {
             st.slice = {};
         }
         st.srv_copies.clear();
+        st.rt_srv_resources.clear();
         st.cb_stride.fill(0);
         st.cb_w3.fill(0);
+        st.cb_valid = 0;
         st.key = stage_key;
         std::memcpy(st.user_data.data(), user_data, sizeof(st.user_data));
 
-        if (planned == 0) {
+        if (planned == 0 && shader_meta.images.empty()) {
             st.srv_ring_gen = compute->SrvRingGeneration();
             st.valid = true;
             return static_null_offset;
@@ -1041,14 +2028,12 @@ struct GuestGraphics::Impl {
             const d3d12::BindingPlan* plan = active_plans[i];
             const std::uint32_t binding = active_bindings[i];
             d3d12::GuestHeapSlot slot{};
-            const d3d12::GuestRangeKind kind =
-                d3d12::GuestRangeKind::kSrv;
+            const d3d12::GuestRangeKind kind = d3d12::GuestRangeKind::kSrv;
             if (!d3d12::GuestHeapSlotFor(GuestStage::kGraphics, kind, binding, d3d12::kGuestParamsSpace, &slot)) {
                 ++counts.bindings_refused;
                 continue;
             }
-            const d3d12::BindingWrite write =
-                d3d12::DecideBindingWrite(*plan, user_data, memory->Table(), ReadGuestMemory, nullptr, d3d12::kGuestWindowBytes, true);
+            const d3d12::BindingWrite write = DecideStageBufferWrite(*plan, user_data, gx_stage);
             switch (write.verdict) {
             case d3d12::BindingVerdict::kNull:
                 ++counts.bindings_null;
@@ -1060,15 +2045,22 @@ struct GuestGraphics::Impl {
                     return UINT32_MAX;
                 }
                 const auto buf_idx = binding - gcn::kBindingStorageBuffer0;
-                st.cb_stride[buf_idx] = write.view.stride != 0 ? write.view.stride : write.dwords;
+                if ((shader_meta.cb_ranged_mask & (1u << buf_idx)) != 0) {
+                    st.cb_stride[buf_idx] = write.dwords;
+                } else if ((shader_meta.cb_indexed_mask & (1u << buf_idx)) != 0) {
+                    st.cb_stride[buf_idx] = write.view.stride;
+                } else {
+                    st.cb_stride[buf_idx] = write.view.stride != 0 ? write.view.stride : write.dwords;
+                }
                 st.cb_w3[buf_idx] = write.view.word3;
+                st.cb_valid |= (1u << buf_idx);
                 const auto header = d3d12::BufferHeaderFor(write);
                 std::memcpy(static_cast<std::uint8_t*>(params_mapped) + metadata_offset + buf_idx * d3d12::kGuestBufferHeaderBytes, &header, sizeof(header));
                 D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
                 srv.Format = DXGI_FORMAT_R32_TYPELESS;
                 srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
                 srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                srv.Buffer.FirstElement = (metadata_offset + buf_idx * d3d12::kGuestBufferHeaderBytes) / 4;
+                srv.Buffer.FirstElement = static_cast<UINT>((metadata_offset + buf_idx * d3d12::kGuestBufferHeaderBytes) / 4);
                 srv.Buffer.NumElements = 4;
                 srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
                 device->Get()->CreateShaderResourceView(params.Get(), &srv, VisibleCpu(new_slice.offset + slot.index));
@@ -1085,22 +2077,77 @@ struct GuestGraphics::Impl {
                 break;
             }
         }
+
+        // Bind sampled 2D / 2DArray textures and aliased render targets at t16..t47 (space1).
+        for (const ImagePlan& img : shader_meta.images) {
+            if (img.storage) continue;
+            d3d12::GuestHeapSlot slot{};
+            if (!d3d12::GuestHeapSlotFor(GuestStage::kGraphics, d3d12::GuestRangeKind::kSrv, img.binding,
+                                         d3d12::kGuestParamsSpace, &slot)) {
+                continue;
+            }
+            const std::uint32_t ndw = img.r128 ? 4u : 8u;
+            std::uint32_t tw[8] = {};
+            bool resolved = gx_stage != nullptr && ResolveGxRecord(img.path, *gx_stage, ndw, tw);
+            if (!resolved) {
+                resolved = d3d12::ResolvePath(img.path, user_data, ndw, ReadGuestMemory, nullptr, tw).verdict ==
+                           d3d12::PathVerdict::kResolved;
+            }
+            if (!resolved) continue;
+            ID3D12Resource* rt_srv = nullptr;
+            if (EnsureSampledTexture(img, tw, bound_rtvs, num_rtvs, VisibleCpu(new_slice.offset + slot.index),
+                                     &rt_srv)) {
+                ++counts.bindings_srv;
+                if (rt_srv != nullptr) {
+                    bool seen = false;
+                    for (ID3D12Resource* existing : st.rt_srv_resources) {
+                        if (existing == rt_srv) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) st.rt_srv_resources.push_back(rt_srv);
+                }
+            }
+        }
+
         st.slice = new_slice;
         st.srv_ring_gen = compute->SrvRingGeneration();
         st.valid = true;
         return st.slice.offset;
     }
 
+    template <typename PoolMap>
+    static auto FindCompatibleTarget(PoolMap& pool, std::uint64_t va, std::uint32_t format,
+                                     std::uint32_t width, std::uint32_t height) {
+        const TargetKey exact{va, format, width, height};
+        if (auto it = pool.find(exact); it != pool.end()) return it;
+        const std::uint32_t aligned_h = (height + 63u) & ~63u;
+        auto best = pool.end();
+        for (auto it = pool.begin(); it != pool.end(); ++it) {
+            if (it->first.va == va && it->first.format == format && it->first.width == width &&
+                ((it->first.height + 63u) & ~63u) == aligned_h) {
+                if (best == pool.end() || it->second.last_used_seq > best->second.last_used_seq) {
+                    best = it;
+                }
+            }
+        }
+        return best;
+    }
+
     // Resolves or creates a native 2D RTV texture for a guest DrawTarget.
-    bool EnsureRenderTarget(const DrawTarget& t, bool mark_rendered, D3D12_CPU_DESCRIPTOR_HANDLE* out_handle) {
+    bool EnsureRenderTarget(const DrawTarget& t, bool mark_rendered, D3D12_CPU_DESCRIPTOR_HANDLE* out_handle,
+                            ID3D12Resource** out_resource = nullptr) {
         if (t.width == 0 || t.height == 0 || t.width > 8192 || t.height > 8192 || t.format == 0) return false;
-        const TargetKey key{t.base, t.format, t.width, t.height};
-        if (const auto it = rtv_pool.find(key); it != rtv_pool.end()) {
+        if (const auto it = FindCompatibleTarget(rtv_pool, t.base, t.format, t.width, t.height);
+            it != rtv_pool.end()) {
             it->second.last_used_seq = ++target_use_seq;
             if (mark_rendered) it->second.gpu_rendered = true;
             *out_handle = RtvCpu(it->second.slot);
+            if (out_resource != nullptr) *out_resource = it->second.resource.Get();
             return true;
         }
+        const TargetKey key{t.base, t.format, t.width, t.height};
         // Evict LRU if all kMaxRtvs slots are occupied.
         if (free_rtv_slots.empty()) {
             auto victim = rtv_pool.end();
@@ -1151,10 +2198,12 @@ struct GuestGraphics::Impl {
         D3D12_RENDER_TARGET_VIEW_DESC rtv{};
         rtv.Format = desc.Format;
         rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        device->Get()->CreateRenderTargetView(res.Get(), &rtv, RtvCpu(slot));
+        ID3D12Resource* raw_res = res.Get();
+        device->Get()->CreateRenderTargetView(raw_res, &rtv, RtvCpu(slot));
         rtv_pool.emplace(key, TargetEntry{std::move(res), slot, bytes, ++target_use_seq, mark_rendered});
         ++counts.targets_created;
         *out_handle = RtvCpu(slot);
+        if (out_resource != nullptr) *out_resource = raw_res;
         return true;
     }
 
@@ -1162,12 +2211,13 @@ struct GuestGraphics::Impl {
     bool EnsureDepthTarget(std::uint64_t depth_va, std::uint32_t format, std::uint32_t width, std::uint32_t height,
                            D3D12_CPU_DESCRIPTOR_HANDLE* out_handle) {
         if (width == 0 || height == 0 || width > 8192 || height > 8192 || format == 0) return false;
-        const TargetKey key{depth_va, format, width, height};
-        if (const auto it = dsv_pool.find(key); it != dsv_pool.end()) {
+        if (const auto it = FindCompatibleTarget(dsv_pool, depth_va, format, width, height);
+            it != dsv_pool.end()) {
             it->second.last_used_seq = ++target_use_seq;
             *out_handle = DsvCpu(it->second.slot);
             return true;
         }
+        const TargetKey key{depth_va, format, width, height};
         if (free_dsv_slots.empty()) {
             auto victim = dsv_pool.end();
             for (auto it = dsv_pool.begin(); it != dsv_pool.end(); ++it) {
@@ -1225,19 +2275,27 @@ struct GuestGraphics::Impl {
         return true;
     }
 
-    // Fallback stage key computation when NoteShaderCreated did not observe the
-    // Sony Shdr container before the first draw.
-    std::uint64_t FallbackStageKey(int stage, const ExtractedProgram& prog_data, const DrawIdentity& id) {
+    // Fallback stage metadata + key computation when NoteShaderCreated did not
+    // observe the Sony Shdr container before the first draw.
+    const NotedShader* FallbackStageInfo(int stage, const ExtractedProgram& prog_data, const DrawIdentity& id,
+                                         std::span<const FetchElement> fetch_elems) {
         const std::uint32_t rsrc1 = stage == 0 ? id.vs.rsrc1 : id.ps.rsrc1;
         const std::uint32_t rsrc2 = stage == 0 ? id.vs.rsrc2 : id.ps.rsrc2;
         const std::uint32_t mask = stage == 0 ? id.vs_out_cntl : id.ps_input_ena;
-        const FallbackKey cache_id{stage, prog_data.hash, rsrc1, rsrc2, mask};
-        if (const auto it = fallback_keys.find(cache_id); it != fallback_keys.end()) return it->second;
+        std::uint64_t elem_fp = 0;
+        if (stage == 0 && !fetch_elems.empty()) {
+            elem_fp = bbx::Fnv1a64(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(fetch_elems.data()),
+                fetch_elems.size() * sizeof(FetchElement)));
+        }
+        const FallbackKey cache_id{stage, prog_data.hash, rsrc1, rsrc2, mask, elem_fp};
+        if (const auto it = fallback_keys.find(cache_id); it != fallback_keys.end()) return &it->second;
 
+        NotedShader info{};
+        info.stage = stage;
         const gcn::Program decoded = gcn::decode(prog_data.words.data(), prog_data.words.size());
         if (!decoded.errors.empty()) {
-            fallback_keys.emplace(cache_id, 0);
-            return 0;
+            return &fallback_keys.emplace(cache_id, std::move(info)).first->second;
         }
         gcn::TranslateOptions opts;
         opts.stage = stage == 0 ? gcn::Stage::Vertex : gcn::Stage::Pixel;
@@ -1245,10 +2303,23 @@ struct GuestGraphics::Impl {
         opts.rsrc2 = rsrc2;
         opts.vs_out_cntl = stage == 0 ? id.vs_out_cntl : 0;
         opts.ps_input_ena = stage == 1 ? id.ps_input_ena : 0;
+        if (stage == 0 && !fetch_elems.empty()) {
+            opts.vertex_formats_from_params = true;
+            for (std::size_t k = 0; k < fetch_elems.size() && k < 16; ++k) {
+                gcn::VertexElement ve{};
+                ve.location = static_cast<std::uint32_t>(k);
+                ve.vdata = fetch_elems[k].vdata;
+                ve.count = fetch_elems[k].count;
+                opts.vertex_input.push_back(ve);
+                info.elem_vdata[k] = fetch_elems[k].vdata;
+                info.elem_comps[k] = fetch_elems[k].count;
+            }
+            info.element_count = static_cast<std::uint32_t>(opts.vertex_input.size());
+            info.formats_from_params = true;
+        }
         const gcn::TranslateResult tr = gcn::translate(decoded, opts);
         if (!tr.errors.empty()) {
-            fallback_keys.emplace(cache_id, 0);
-            return 0;
+            return &fallback_keys.emplace(cache_id, std::move(info)).first->second;
         }
         ConsoleStageKey key;
         key.stage = stage == 0 ? Stage::kVertex : Stage::kPixel;
@@ -1256,6 +2327,12 @@ struct GuestGraphics::Impl {
         key.rsrc2 = rsrc2;
         key.mask = mask;
         key.early_fragment_tests = false;
+        if (stage == 0 && !opts.vertex_input.empty()) {
+            key.formats_from_params = true;
+            for (const gcn::VertexElement& ve : opts.vertex_input) {
+                key.elements.push_back(d3d12::ConsoleVertexElementWord(ve.location, ve.vdata, ve.count, true));
+            }
+        }
         for (const gcn::PredictedImage& img : gcn::predict_image_dims(decoded, tr)) {
             key.dims.push_back((img.dim << 1) | (img.arrayed ? 1u : 0u));
         }
@@ -1272,13 +2349,15 @@ struct GuestGraphics::Impl {
                 if ((cntl & (1u << 10)) != 0 && i < 32) key.flat_mask |= (1u << i);
             }
         }
-        const std::uint64_t computed = d3d12::ConsoleStageKeyOf(prog_data.words, key);
-        fallback_keys.emplace(cache_id, computed);
-        return computed;
+        info.key = d3d12::ConsoleStageKeyOf(prog_data.words, key);
+        BuildBufferMasks(tr, &info.cb_ranged_mask, &info.cb_indexed_mask);
+        info.images = BuildImagePlans(tr);
+        return &fallback_keys.emplace(cache_id, std::move(info)).first->second;
     }
 
     ID3D12PipelineState* EnsureGraphicsPso(const PsoKey& pso_key, const d3d12::BakedBlob& vs_blob,
-                                           const d3d12::BakedBlob& ps_blob, std::uint32_t vs_elements,
+                                           const d3d12::BakedBlob* ps_blob, std::uint32_t vs_elements,
+                                           std::span<const std::uint32_t> input_formats,
                                            const DrawIdentity& id, const DrawTopologyInfo& topo) {
         const PsoMapKey map_key{pso_key.lo, pso_key.hi};
         if (const auto it = pso_objects.find(map_key); it != pso_objects.end()) {
@@ -1291,7 +2370,7 @@ struct GuestGraphics::Impl {
         ID3D12Device* const dev_ptr = device->Get();
         ID3D12RootSignature* const root_ptr = root;
         std::vector<std::uint8_t> vs_dxil(vs_blob.raw_size);
-        std::vector<std::uint8_t> ps_dxil(ps_blob.raw_size);
+        std::vector<std::uint8_t> ps_dxil(ps_blob != nullptr ? ps_blob->raw_size : 0u);
         bool inflate_ok = false;
         ID3D12PipelineState* pso = nullptr;
         HRESULT hr = E_FAIL;
@@ -1313,22 +2392,27 @@ struct GuestGraphics::Impl {
                 }
             } relock{*this};
 
-            inflate_ok = Inflate(vs_blob, &vs_dxil) && Inflate(ps_blob, &ps_dxil);
+            inflate_ok = Inflate(vs_blob, &vs_dxil) && (ps_blob == nullptr || Inflate(*ps_blob, &ps_dxil));
             if (inflate_ok) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = root_ptr;
         desc.VS.pShaderBytecode = vs_dxil.data();
         desc.VS.BytecodeLength = vs_dxil.size();
-        desc.PS.pShaderBytecode = ps_dxil.data();
-        desc.PS.BytecodeLength = ps_dxil.size();
+        if (ps_blob != nullptr && !ps_dxil.empty()) {
+            desc.PS.pShaderBytecode = ps_dxil.data();
+            desc.PS.BytecodeLength = ps_dxil.size();
+        }
 
         // Vertex input elements match `gcn/hlsl.cpp`'s `uint4 ... : INn` semantics.
         std::array<D3D12_INPUT_ELEMENT_DESC, 16> input_elements{};
         const std::uint32_t elem_count = vs_elements > 16u ? 16u : vs_elements;
         for (std::uint32_t k = 0; k < elem_count; ++k) {
+            const std::uint32_t fmt =
+                (k < input_formats.size() && input_formats[k] != 0) ? input_formats[k]
+                                                                    : static_cast<std::uint32_t>(DXGI_FORMAT_R32G32B32A32_UINT);
             input_elements[k].SemanticName = "IN";
             input_elements[k].SemanticIndex = k;
-            input_elements[k].Format = DXGI_FORMAT_R32G32B32A32_UINT;
+            input_elements[k].Format = static_cast<DXGI_FORMAT>(fmt);
             input_elements[k].InputSlot = k;
             input_elements[k].AlignedByteOffset = 0;
             input_elements[k].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
@@ -1348,7 +2432,8 @@ struct GuestGraphics::Impl {
             }
         }
         desc.NumRenderTargets = num_rtvs;
-        desc.DSVFormat = id.depth_format != 0 ? static_cast<DXGI_FORMAT>(id.depth_format) : DXGI_FORMAT_UNKNOWN;
+        const bool active_dsv = id.has_active_depth_target();
+        desc.DSVFormat = active_dsv ? static_cast<DXGI_FORMAT>(id.depth_format) : DXGI_FORMAT_UNKNOWN;
 
         const auto is_integer_format = [](DXGI_FORMAT fmt) noexcept {
             switch (static_cast<bbx::d3d12::DxgiFormat>(fmt)) {
@@ -1423,15 +2508,16 @@ struct GuestGraphics::Impl {
         desc.RasterizerState.FrontCounterClockwise = id.raster.front_cw ? FALSE : TRUE;
         desc.RasterizerState.DepthClipEnable = id.raster.depth_clip ? TRUE : FALSE;
 
-        // Depth-stencil state (only enable stencil if DSVFormat carries a stencil plane).
+        // Depth-stencil state (strictly gated on active_dsv so DSVFormat==UNKNOWN never enables depth/stencil).
         const bool has_stencil_plane =
-            id.depth_format == static_cast<std::uint32_t>(bbx::d3d12::DxgiFormat::kD24UnormS8Uint) ||
-            id.depth_format == static_cast<std::uint32_t>(bbx::d3d12::DxgiFormat::kD32FloatS8X24Uint);
+            active_dsv &&
+            (id.depth_format == static_cast<std::uint32_t>(bbx::d3d12::DxgiFormat::kD24UnormS8Uint) ||
+             id.depth_format == static_cast<std::uint32_t>(bbx::d3d12::DxgiFormat::kD32FloatS8X24Uint));
         desc.DepthStencilState.DepthEnable =
-            (id.depth_format != 0 && id.depth_stencil.depth_test) ? TRUE : FALSE;
+            (active_dsv && id.depth_stencil.depth_test) ? TRUE : FALSE;
         desc.DepthStencilState.DepthWriteMask =
-            (id.depth_format != 0 && id.depth_stencil.depth_write_enable) ? D3D12_DEPTH_WRITE_MASK_ALL
-                                                                          : D3D12_DEPTH_WRITE_MASK_ZERO;
+            (active_dsv && id.depth_stencil.depth_write_enable) ? D3D12_DEPTH_WRITE_MASK_ALL
+                                                               : D3D12_DEPTH_WRITE_MASK_ZERO;
         desc.DepthStencilState.DepthFunc = ToD3d12Compare(id.depth_stencil.depth_func);
         desc.DepthStencilState.StencilEnable =
             (has_stencil_plane && id.depth_stencil.stencil_enable) ? TRUE : FALSE;
@@ -1484,6 +2570,14 @@ struct GuestGraphics::Impl {
             return it->second;
         }
         ++counts.created_psos;
+        if (milestone_psos < 20) {
+            ++milestone_psos;
+            LogMilestone(Level::kInfo, "guest graphics PSO #%u: key=%016llx:%016llx rtvs=%u dsv=0x%x elems=%u (%llu us)",
+                         milestone_psos, static_cast<unsigned long long>(pso_key.lo),
+                         static_cast<unsigned long long>(pso_key.hi), id.target_count,
+                         id.has_active_depth_target() ? id.depth_format : 0u, vs_elements,
+                         static_cast<unsigned long long>(pso_elapsed_us));
+        }
         const std::uint64_t estimated_bytes = static_cast<std::uint64_t>(vs_dxil.size() + ps_dxil.size() + 65536);
         const std::vector<PsoKey> evicted = psos->Insert(pso_key, pso_key.lo ^ pso_key.hi, estimated_bytes, ++clock);
         const std::uint64_t retire_fence = device->SubmittedValue();
@@ -1560,7 +2654,7 @@ d3d12::Status GuestGraphics::Create(d3d12::Device& device, d3d12::PipelineSet& p
     impl.free_dsv_slots.clear();
     for (std::uint32_t i = Impl::kMaxDsvs; i > 0; --i) impl.free_dsv_slots.push_back(i - 1);
 
-    // StageParams 4-slice upload ring (VS + PS root CBVs, 2 MiB total).
+    // StageParams 4-slice upload ring (VS + PS root CBVs, 3 MiB total).
     D3D12_HEAP_PROPERTIES upload_heap{};
     upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
     D3D12_RESOURCE_DESC buf_desc{};
@@ -1607,6 +2701,63 @@ d3d12::Status GuestGraphics::Create(d3d12::Device& device, d3d12::PipelineSet& p
             impl.index_upload.Reset();
             impl.index_upload_mapped = nullptr;
             device.Memory().Free(d3d12::Owner::kHeaps, Impl::kIndexUploadBytes);
+        }
+    }
+
+    // DEFAULT-heap vertex staging ring (COPY_DEST resting state, 4 x 4 MiB).
+    D3D12_RESOURCE_DESC vb_desc = buf_desc;
+    vb_desc.Width = Impl::kVertexStagingBytes;
+    if (device.Memory().Allocate(d3d12::Owner::kHeaps, Impl::kVertexStagingBytes).ok) {
+        if (SUCCEEDED(device.Get()->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &vb_desc,
+                                                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                            IID_PPV_ARGS(impl.vertex_staging.GetAddressOf())))) {
+            impl.vertex_staging_budgeted = true;
+        } else {
+            device.Memory().Free(d3d12::Owner::kHeaps, Impl::kVertexStagingBytes);
+        }
+    }
+
+    // UPLOAD-heap vertex ring (4 x 4 MiB) + 64-byte zero vertex fallback buffer.
+    D3D12_RESOURCE_DESC vb_up_desc = buf_desc;
+    vb_up_desc.Width = Impl::kVertexUploadBytes;
+    if (device.Memory().Allocate(d3d12::Owner::kHeaps, Impl::kVertexUploadBytes).ok) {
+        if (SUCCEEDED(device.Get()->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &vb_up_desc,
+                                                            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                            IID_PPV_ARGS(impl.vertex_upload.GetAddressOf()))) &&
+            SUCCEEDED(impl.vertex_upload->Map(0, nullptr, &impl.vertex_upload_mapped))) {
+            impl.vertex_upload_budgeted = true;
+        } else {
+            impl.vertex_upload.Reset();
+            impl.vertex_upload_mapped = nullptr;
+            device.Memory().Free(d3d12::Owner::kHeaps, Impl::kVertexUploadBytes);
+        }
+    }
+
+    D3D12_RESOURCE_DESC zero_vb_desc = buf_desc;
+    zero_vb_desc.Width = 64;
+    if (SUCCEEDED(device.Get()->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &zero_vb_desc,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        IID_PPV_ARGS(impl.zero_vb.GetAddressOf())))) {
+        void* zero_ptr = nullptr;
+        if (SUCCEEDED(impl.zero_vb->Map(0, nullptr, &zero_ptr)) && zero_ptr != nullptr) {
+            std::memset(zero_ptr, 0, 64);
+            impl.zero_vb->Unmap(0, nullptr);
+        }
+    }
+
+    // UPLOAD-heap texture untile ring (4 x 4 MiB).
+    D3D12_RESOURCE_DESC tex_up_desc = buf_desc;
+    tex_up_desc.Width = Impl::kTexUploadBytes;
+    if (device.Memory().Allocate(d3d12::Owner::kHeaps, Impl::kTexUploadBytes).ok) {
+        if (SUCCEEDED(device.Get()->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &tex_up_desc,
+                                                            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                            IID_PPV_ARGS(impl.tex_upload.GetAddressOf()))) &&
+            SUCCEEDED(impl.tex_upload->Map(0, nullptr, &impl.tex_upload_mapped))) {
+            impl.tex_upload_budgeted = true;
+        } else {
+            impl.tex_upload.Reset();
+            impl.tex_upload_mapped = nullptr;
+            device.Memory().Free(d3d12::Owner::kHeaps, Impl::kTexUploadBytes);
         }
     }
 
@@ -1702,6 +2853,14 @@ void GuestGraphics::Destroy() {
         }
     }
     impl.dsv_pool.clear();
+    for (auto& [k, entry] : impl.tex_pool) {
+        (void)k;
+        if (impl.device != nullptr && entry.gpu_bytes != 0) {
+            impl.device->Memory().Free(d3d12::Owner::kHeaps, entry.gpu_bytes);
+        }
+    }
+    impl.tex_pool.clear();
+    impl.tex_pool_bytes = 0;
 
     impl.in_flight.clear();
     impl.free_lists.clear();
@@ -1731,6 +2890,45 @@ void GuestGraphics::Destroy() {
     impl.idx_up_slice_fence.fill(0);
     impl.idx_up_slices_pending_mask = 0;
 
+    if (impl.vertex_staging_budgeted && impl.device != nullptr) {
+        impl.device->Memory().Free(d3d12::Owner::kHeaps, Impl::kVertexStagingBytes);
+        impl.vertex_staging_budgeted = false;
+    }
+    impl.vertex_staging.Reset();
+    impl.vtx_slice = 0;
+    impl.vtx_slice_cursor = 0;
+    impl.vtx_slice_fence.fill(0);
+    impl.vtx_slices_pending_mask = 0;
+
+    if (impl.vertex_upload != nullptr && impl.vertex_upload_mapped != nullptr) {
+        impl.vertex_upload->Unmap(0, nullptr);
+    }
+    impl.vertex_upload_mapped = nullptr;
+    if (impl.vertex_upload_budgeted && impl.device != nullptr) {
+        impl.device->Memory().Free(d3d12::Owner::kHeaps, Impl::kVertexUploadBytes);
+        impl.vertex_upload_budgeted = false;
+    }
+    impl.vertex_upload.Reset();
+    impl.vtx_up_slice = 0;
+    impl.vtx_up_slice_cursor = 0;
+    impl.vtx_up_slice_fence.fill(0);
+    impl.vtx_up_slices_pending_mask = 0;
+    impl.zero_vb.Reset();
+
+    if (impl.tex_upload != nullptr && impl.tex_upload_mapped != nullptr) {
+        impl.tex_upload->Unmap(0, nullptr);
+    }
+    impl.tex_upload_mapped = nullptr;
+    if (impl.tex_upload_budgeted && impl.device != nullptr) {
+        impl.device->Memory().Free(d3d12::Owner::kHeaps, Impl::kTexUploadBytes);
+        impl.tex_upload_budgeted = false;
+    }
+    impl.tex_upload.Reset();
+    impl.tex_up_slice = 0;
+    impl.tex_up_slice_cursor = 0;
+    impl.tex_up_slice_fence.fill(0);
+    impl.tex_up_slices_pending_mask = 0;
+
     impl.indirect_staging.Reset();
     impl.indirect_slice = 0;
     impl.indirect_slice_cursor = 0;
@@ -1758,6 +2956,7 @@ void GuestGraphics::Destroy() {
         impl.shaders_noted_atomic.store(0, std::memory_order_relaxed);
     }
     impl.programs.clear();
+    impl.fetch_programs.clear();
     impl.fallback_keys.clear();
     impl.batch_retired_slices.clear();
     for (Impl::StageBindState& st : impl.stage_state) {
@@ -1783,6 +2982,34 @@ void GuestGraphics::SetGpuMutexHooks(void* user, GpuMutexHook unlock_fn, GpuMute
     impl_->relock_gpu_mutex = relock_fn;
 }
 
+std::uint32_t GuestGraphics::IndexEbootContainers(const std::string& eboot_path) {
+    if (impl_ == nullptr || eboot_path.empty()) return 0;
+    std::vector<std::uint8_t> raw;
+    if (!bbx::hostfs::ReadFileAll(eboot_path, &raw) || raw.empty()) {
+        return 0;
+    }
+    std::vector<std::uint8_t> elf;
+    bbx::core::FselfResult unwrapped = bbx::core::UnwrapOrbisImage(raw);
+    if (unwrapped.ok()) {
+        elf = std::move(unwrapped.elf);
+    } else {
+        elf = std::move(raw);
+    }
+    const std::vector<d3d12::EmbeddedContainerSpan> found = d3d12::ScanEbootForContainers(elf);
+    std::uint32_t indexed = 0;
+    for (const d3d12::EmbeddedContainerSpan& s : found) {
+        if ((s.type == 1u || s.type == 2u) && s.offset < elf.size() && s.size > 0 &&
+            s.offset + s.size <= elf.size()) {
+            NoteShaderCreated(0, elf.data() + s.offset, s.size);
+            ++indexed;
+        }
+    }
+    LogMilestone(Level::kInfo, "guest graphics pre-indexed %u/%zu static shader container(s) from %s (%llu unique noted)",
+                 indexed, found.size(), eboot_path.c_str(),
+                 static_cast<unsigned long long>(impl_->shaders_noted_atomic.load(std::memory_order_relaxed)));
+    return indexed;
+}
+
 void GuestGraphics::NoteShaderCreated(int /*creator*/, const std::uint8_t* container, std::size_t size) {
     if (impl_ == nullptr || container == nullptr || size < 16) return;
     Impl& impl = *impl_;
@@ -1793,7 +3020,8 @@ void GuestGraphics::NoteShaderCreated(int /*creator*/, const std::uint8_t* conta
     // Determine the graphics stage directly from the container's parsed type
     // so pixel shaders (creator 2) and kCreateShader15 vertex shaders (creator
     // 1) are both indexed alongside kCreateShader156 vertex shaders.
-    std::vector<std::uint8_t> buf(container, container + size);
+    const std::size_t cap = std::min<std::size_t>(size, 256u * 1024u);
+    std::vector<std::uint8_t> buf(container, container + cap);
     gcn::ShaderCode code;
     if (!gcn::shader_code(buf, code) || code.words.empty()) return;
     int norm_stage = -1;
@@ -1828,6 +3056,27 @@ void GuestGraphics::NoteShaderCreated(int /*creator*/, const std::uint8_t* conta
     opts.rsrc2 = cs.key.rsrc2;
     opts.vs_out_cntl = norm_stage == 0 ? cs.key.mask : 0;
     opts.ps_input_ena = norm_stage == 1 ? cs.key.mask : 0;
+    NotedShader noted{};
+    noted.stage = norm_stage;
+    noted.element_count = static_cast<std::uint32_t>(cs.key.elements.size());
+    noted.formats_from_params = cs.key.formats_from_params;
+    if (norm_stage == 0 && !cs.key.elements.empty()) {
+        opts.vertex_formats_from_params = cs.key.formats_from_params;
+        for (const std::uint32_t w : cs.key.elements) {
+            const std::uint32_t loc = w & 0xffu;
+            const std::uint8_t vdata = static_cast<std::uint8_t>((w >> 8) & 0xffu);
+            const std::uint8_t comps = static_cast<std::uint8_t>((w >> 16) & 0xffu);
+            gcn::VertexElement ve{};
+            ve.location = loc;
+            ve.vdata = vdata;
+            ve.count = comps;
+            opts.vertex_input.push_back(ve);
+            if (loc < 16u) {
+                noted.elem_vdata[loc] = vdata;
+                noted.elem_comps[loc] = comps;
+            }
+        }
+    }
     const gcn::TranslateResult tr = gcn::translate(decoded, opts);
     if (!tr.errors.empty()) return;
 
@@ -1842,14 +3091,11 @@ void GuestGraphics::NoteShaderCreated(int /*creator*/, const std::uint8_t* conta
         key.early_fragment_tests = false;
     }
 
-    const std::uint64_t stage_key = d3d12::ConsoleStageKeyOf(words, key);
-    NotedShader noted{};
-    noted.stage = norm_stage;
-    noted.key = stage_key;
-    noted.element_count = static_cast<std::uint32_t>(key.elements.size());
-    noted.formats_from_params = key.formats_from_params;
+    noted.key = d3d12::ConsoleStageKeyOf(words, key);
+    BuildBufferMasks(tr, &noted.cb_ranged_mask, &noted.cb_indexed_mask);
+    noted.images = BuildImagePlans(tr);
     std::lock_guard<std::mutex> lk(impl.noted_mutex);
-    if (impl.noted_by_hash.emplace(hash_key, noted).second) {
+    if (impl.noted_by_hash.emplace(hash_key, std::move(noted)).second) {
         impl.shaders_noted_atomic.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -1863,6 +3109,41 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         ++impl.counts.halted;
         return false;
     }
+
+    // Fast-path DB_RENDER_CONTROL depth/stencil clear-only draws (no VS/PS needed).
+    if (id.clear_only_draw) {
+        if (!id.has_active_depth_target()) return false;
+        const std::uint32_t dw = id.depth_stencil.depth_width != 0 ? id.depth_stencil.depth_width : 1920u;
+        const std::uint32_t dh = id.depth_stencil.depth_height != 0 ? id.depth_stencil.depth_height : 1080u;
+        D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle{};
+        if (!impl.EnsureDepthTarget(id.depth_stencil.depth_base, id.depth_format, dw, dh, &dsv_handle)) {
+            ++impl.counts.bad_target;
+            return false;
+        }
+        D3D12_CLEAR_FLAGS flags = static_cast<D3D12_CLEAR_FLAGS>(0);
+        if (id.render_control_clear_depth) {
+            flags = static_cast<D3D12_CLEAR_FLAGS>(flags | D3D12_CLEAR_FLAG_DEPTH);
+        }
+        const bool has_stencil_plane =
+            id.depth_format == static_cast<std::uint32_t>(bbx::d3d12::DxgiFormat::kD24UnormS8Uint) ||
+            id.depth_format == static_cast<std::uint32_t>(bbx::d3d12::DxgiFormat::kD32FloatS8X24Uint);
+        if (id.render_control_clear_stencil && has_stencil_plane) {
+            flags = static_cast<D3D12_CLEAR_FLAGS>(flags | D3D12_CLEAR_FLAG_STENCIL);
+        }
+        if (flags == 0) return true;
+        if (!impl.BeginBatch()) {
+            ++impl.counts.record_failed;
+            return false;
+        }
+        impl.active_cmd.list->ClearDepthStencilView(
+            dsv_handle, flags, id.depth_clear_value,
+            static_cast<UINT8>(id.stencil_clear_value & 0xffu), 0, nullptr);
+        ++impl.counts.target_clears;
+        ++impl.batch_ops;
+        if (impl.batch_ops >= Impl::kMaxBatchOps) impl.FlushBatch();
+        return true;
+    }
+
     if (!impl.compute->CacheReady()) {
         if (impl.unlock_gpu_mutex != nullptr && impl.relock_gpu_mutex != nullptr) {
             impl.unlock_gpu_mutex(impl.gpu_mutex_ctx);
@@ -1887,47 +3168,381 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         return false;
     }
 
-    // Extract VS and PS program words from guest memory (cached by code VA).
+    const bool active_dsv = id.has_active_depth_target();
+    const bool depth_only_draw = (id.target_count == 0 && active_dsv);
+    if (id.target_count == 0 && !active_dsv) {
+        ++impl.counts.bad_target;
+        return false;
+    }
+
+    // Extract VS and (when color targets are active or PS code_va != 0) PS program words.
     const auto get_program = [&impl](std::uint64_t code_va) -> const ExtractedProgram* {
+        if (code_va == 0) return nullptr;
         if (const auto it = impl.programs.find(code_va); it != impl.programs.end()) return &it->second;
         ExtractedProgram extracted;
         if (!ExtractProgram(code_va, &extracted)) return nullptr;
         return &impl.programs.emplace(code_va, std::move(extracted)).first->second;
     };
     const ExtractedProgram* vs_prog = get_program(id.vs.code_va);
-    const ExtractedProgram* ps_prog = get_program(id.ps.code_va);
-    if (vs_prog == nullptr || ps_prog == nullptr) {
+    const ExtractedProgram* ps_prog = id.ps.code_va != 0 ? get_program(id.ps.code_va) : nullptr;
+    if (vs_prog == nullptr || (ps_prog == nullptr && !depth_only_draw)) {
         ++impl.counts.bad_program;
         return false;
     }
 
-    // Resolve bake-identical VS/PS keys (prefer container-noted keys, fall back
-    // to register-derived keys if the container wasn't observed at creation).
-    std::uint64_t vs_key = 0;
-    std::uint32_t vs_elements = 0;
-    std::uint64_t ps_key = 0;
+    // Build effective VS/PS user SGPRs (incorporating GX immediate descriptors + fetch VA).
+    const GxStageRecords* gx_vs =
+        (d.gx_objects != nullptr && d.gx_objects->records != nullptr) ? &d.gx_objects->records->stage[0] : nullptr;
+    const GxStageRecords* gx_ps =
+        (d.gx_objects != nullptr && d.gx_objects->records != nullptr) ? &d.gx_objects->records->stage[1] : nullptr;
+    std::uint32_t vs_user[16]{};
+    std::uint32_t ps_user[16]{};
+    std::memcpy(vs_user, id.vs.user, sizeof(vs_user));
+    std::memcpy(ps_user, id.ps.user, sizeof(ps_user));
+    if (gx_vs != nullptr) ApplyGxImmediateUserData(*gx_vs, vs_user);
+    if (gx_ps != nullptr) ApplyGxImmediateUserData(*gx_ps, ps_user);
+
+    std::uint64_t fetch_va = 0;
+    if (d.gx_objects != nullptr && d.gx_objects->geometry && d.gx_objects->fetch_va != 0) {
+        fetch_va = d.gx_objects->fetch_va;
+        if (vs_prog->fetch_sgpr >= 0 && vs_prog->fetch_sgpr + 1 < 16) {
+            vs_user[vs_prog->fetch_sgpr] = static_cast<std::uint32_t>(fetch_va);
+            vs_user[vs_prog->fetch_sgpr + 1] = static_cast<std::uint32_t>(fetch_va >> 32);
+        }
+    } else if (vs_prog->fetch_sgpr >= 0 && vs_prog->fetch_sgpr + 1 < 16) {
+        fetch_va = (static_cast<std::uint64_t>(vs_user[vs_prog->fetch_sgpr]) |
+                    (static_cast<std::uint64_t>(vs_user[vs_prog->fetch_sgpr + 1]) << 32)) &
+                   ((1ull << 48) - 1ull);
+    }
+
+    // Extract & parse the GCN fetch shader (when present) and vertex V# table.
+    const FetchProgram* fetch_prog = nullptr;
+    if (fetch_va != 0) {
+        auto it = impl.fetch_programs.find(fetch_va);
+        if (it != impl.fetch_programs.end() &&
+            hle_kernel_va_mapped(fetch_va, it->second.words.size() * sizeof(std::uint32_t)) &&
+            std::memcmp(it->second.words.data(),
+                        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(fetch_va)),
+                        it->second.words.size() * sizeof(std::uint32_t)) == 0) {
+            fetch_prog = &it->second;
+        } else {
+            FetchProgram extracted_fetch;
+            if (ExtractFetchProgram(fetch_va, &extracted_fetch)) {
+                it = impl.fetch_programs.insert_or_assign(fetch_va, std::move(extracted_fetch)).first;
+                fetch_prog = &it->second;
+            }
+        }
+    }
+
+    std::uint16_t vtx_valid = 0;
+    std::uint32_t vtx_rec[16][4]{};
+    std::uint8_t vtx_table_ud = 0xff;
+    if (d.gx_objects != nullptr && d.gx_objects->vtx_ud != 0xff) {
+        vtx_table_ud = d.gx_objects->vtx_ud;
+        vtx_valid = d.gx_objects->vtx_valid;
+        std::memcpy(vtx_rec, d.gx_objects->vtx_rec, sizeof(vtx_rec));
+    } else if (fetch_prog != nullptr) {
+        for (std::size_t i = 0; i < fetch_prog->words.size();) {
+            gcn::Inst fi{};
+            if (!gcn::decode_one(fetch_prog->words.data(), fetch_prog->words.size(), i, fi)) break;
+            if (fi.enc == gcn::Enc::SMRD && fi.op == 2 && fi.imm && fi.src0 < 15) {
+                vtx_table_ud = static_cast<std::uint8_t>(fi.src0);
+                break;
+            }
+            i += fi.size;
+        }
+        std::uint8_t vtx_ud = 0xffu;
+        (void)VertexTableFromMemory(fetch_prog->words, vs_user, &vtx_ud, &vtx_valid, vtx_rec);
+    }
+
+    std::vector<FetchElement> fetch_elems;
+    if (fetch_prog != nullptr && vtx_table_ud < 15) {
+        (void)ParseFetchElements(fetch_prog->words, vtx_table_ud, &fetch_elems);
+    }
+
+    // Resolve bake-identical VS/PS metadata + keys (prefer container-noted metadata,
+    // falling back to register + fetch-shader derived metadata).
+    NotedShader vs_meta{};
+    NotedShader ps_meta{};
+    bool have_vs_noted = false;
+    bool have_ps_noted = false;
     {
         std::lock_guard<std::mutex> lk(impl.noted_mutex);
         if (const auto it = impl.noted_by_hash.find(NotedKey{0, vs_prog->hash}); it != impl.noted_by_hash.end()) {
-            vs_key = it->second.key;
-            vs_elements = it->second.element_count;
+            vs_meta = it->second;
+            have_vs_noted = true;
         }
-        if (const auto it = impl.noted_by_hash.find(NotedKey{1, ps_prog->hash}); it != impl.noted_by_hash.end()) {
-            ps_key = it->second.key;
+        if (ps_prog != nullptr) {
+            if (const auto it = impl.noted_by_hash.find(NotedKey{1, ps_prog->hash}); it != impl.noted_by_hash.end()) {
+                ps_meta = it->second;
+                have_ps_noted = true;
+            }
         }
     }
-    if (vs_key == 0) vs_key = impl.FallbackStageKey(0, *vs_prog, id);
-    if (ps_key == 0) ps_key = impl.FallbackStageKey(1, *ps_prog, id);
-    if (vs_key == 0 || ps_key == 0) {
+    if (!have_vs_noted) {
+        if (const NotedShader* fb = impl.FallbackStageInfo(0, *vs_prog, id, fetch_elems)) {
+            vs_meta = *fb;
+        }
+    }
+    if (ps_prog != nullptr && !have_ps_noted) {
+        if (const NotedShader* fb = impl.FallbackStageInfo(1, *ps_prog, id, {})) {
+            ps_meta = *fb;
+        }
+    }
+    const std::uint64_t vs_key = vs_meta.key;
+    const std::uint64_t ps_key = depth_only_draw ? 0ull : ps_meta.key;
+    if (vs_key == 0 || (!depth_only_draw && ps_key == 0)) {
         ++impl.counts.bad_program;
         return false;
     }
 
-    // The diagnostic's keys are the two stage keys this draw resolved, recorded
-    // after the PSO exists so a refused draw does not claim them.
-    // Check the live PSO table FIRST so cached draws skip both bbx_shaders.cache
-    // lookups and zlib decompression completely.
-    const PsoKey pso_key = d3d12::GraphicsPsoKey(vs_key, ps_key, id);
+    const std::uint32_t vs_elements = vs_meta.element_count > 16u ? 16u : vs_meta.element_count;
+
+    // Resolve indexed and indirect draw buffers up front so we also know exact index bounds for VBs.
+    const bool indexed = d.index_va != 0;
+    const bool indirect = d.indirect_va != 0;
+    std::vector<d3d12::GuestRun> ib_runs;
+    std::uint64_t ib_staged_off = 0;
+    std::uint64_t ib_bytes = 0;
+    bool ib_from_slab = false;
+    bool ib_from_upload = false;
+    std::uint32_t max_vertex_needed = 0;
+    D3D12_INDEX_BUFFER_VIEW ibv{};
+    if (indexed) {
+        const std::uint32_t idx_stride = d.index_type == 1 ? 4u : 2u;
+        const std::uint32_t count = indirect ? 65536u : d.index_count;
+        ib_bytes = static_cast<std::uint64_t>(count) * idx_stride;
+        if (ib_bytes == 0 || ib_bytes > Impl::kIndexStagingBytes) {
+            ++impl.counts.bad_index;
+            return false;
+        }
+        if (d3d12::SlabRuns(impl.memory->Table(), d.index_va, ib_bytes, &ib_runs)) {
+            if (impl.memory->EnsureRange(d.index_va, ib_bytes) != d3d12::Status::kOk ||
+                !impl.ReserveIndexStaging(ib_bytes, &ib_staged_off)) {
+                return false;
+            }
+            ib_from_slab = true;
+            ibv.BufferLocation = impl.index_staging->GetGPUVirtualAddress() + ib_staged_off;
+            ibv.SizeInBytes = static_cast<UINT>(ib_bytes);
+            ibv.Format = d.index_type == 1 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+        } else if (hle_kernel_va_mapped(d.index_va, static_cast<std::size_t>(ib_bytes)) &&
+                   impl.ReserveIndexUpload(ib_bytes, &ib_staged_off)) {
+            std::memcpy(static_cast<std::uint8_t*>(impl.index_upload_mapped) + ib_staged_off,
+                        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(d.index_va)),
+                        static_cast<std::size_t>(ib_bytes));
+            ib_from_upload = true;
+            ibv.BufferLocation = impl.index_upload->GetGPUVirtualAddress() + ib_staged_off;
+            ibv.SizeInBytes = static_cast<UINT>(ib_bytes);
+            ibv.Format = d.index_type == 1 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+        } else {
+            ++impl.counts.bad_index;
+            return false;
+        }
+
+        if (!indirect && count <= 65536u && hle_kernel_va_mapped(d.index_va, static_cast<std::size_t>(ib_bytes))) {
+            std::uint32_t max_idx = 0;
+            if (idx_stride == 2u) {
+                const auto* idx16 = reinterpret_cast<const std::uint16_t*>(static_cast<std::uintptr_t>(d.index_va));
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    if (idx16[i] != 0xffffu && idx16[i] > max_idx) max_idx = idx16[i];
+                }
+            } else {
+                const auto* idx32 = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(d.index_va));
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    if (idx32[i] != 0xffffffffu && idx32[i] > max_idx) max_idx = idx32[i];
+                }
+            }
+            const std::int64_t biased = static_cast<std::int64_t>(max_idx) + static_cast<std::int64_t>(id.base_vertex) + 1;
+            max_vertex_needed = biased > 0 ? static_cast<std::uint32_t>(std::min<std::int64_t>(biased, 0x00ffffffll)) : 1u;
+        } else {
+            max_vertex_needed = 65536u;
+        }
+    } else {
+        const std::uint32_t start_vtx = id.base_vertex > 0 ? static_cast<std::uint32_t>(id.base_vertex) : 0u;
+        max_vertex_needed = indirect ? 65536u : (start_vtx + d.index_count);
+    }
+    if (max_vertex_needed == 0) max_vertex_needed = 1u;
+
+    // Plan & stage VS vertex input buffers + compute StageParams::vertex_formats[16] & InputLayout formats.
+    std::array<std::uint32_t, 16> input_formats{};
+    std::array<std::uint32_t, 16> vertex_format_descs{};
+    std::array<D3D12_VERTEX_BUFFER_VIEW, 16> vb_views{};
+    struct StagedVbCopy {
+        std::uint64_t guest_base = 0;
+        std::uint64_t bytes = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS gpu_va = 0;
+        bool from_slab = false;
+        bool from_upload = false;
+        std::uint64_t ring_off = 0;
+        std::vector<d3d12::GuestRun> runs;
+    };
+    std::vector<StagedVbCopy> staged_vbs;
+
+    const D3D12_GPU_VIRTUAL_ADDRESS zero_gpu_va =
+        impl.zero_vb != nullptr ? impl.zero_vb->GetGPUVirtualAddress() : 0ull;
+
+    for (std::uint32_t k = 0; k < vs_elements; ++k) {
+        input_formats[k] = static_cast<std::uint32_t>(DXGI_FORMAT_R32G32B32A32_UINT);
+        vertex_format_descs[k] = 1u | (4u << 3);  // raw 4-dword passthrough for zero fallback
+        vb_views[k].BufferLocation = zero_gpu_va;
+        vb_views[k].SizeInBytes = zero_gpu_va != 0 ? 16u : 0u;
+        vb_views[k].StrideInBytes = 0u;
+
+        // Match this VS input location to its fetch-shader element by target VGPR.
+        const FetchElement* matched = nullptr;
+        const std::uint8_t target_vdata = vs_meta.elem_vdata[k];
+        for (const FetchElement& fe : fetch_elems) {
+            if (fe.vdata == target_vdata) {
+                matched = &fe;
+                break;
+            }
+        }
+        if (matched == nullptr && k < fetch_elems.size()) {
+            matched = &fetch_elems[k];
+        }
+        if (matched == nullptr || matched->slot >= 16u || ((vtx_valid >> matched->slot) & 1u) == 0) {
+            continue;
+        }
+
+        const std::uint32_t* rec = vtx_rec[matched->slot];
+        const std::uint64_t vb_base =
+            static_cast<std::uint64_t>(rec[0]) | (static_cast<std::uint64_t>(rec[1] & 0xffffu) << 32);
+        const std::uint32_t vb_stride = (rec[1] >> 16) & 0x3fffu;
+        const std::uint32_t vb_records = rec[2];
+        const std::uint32_t vb_w3 = rec[3];
+        const std::uint32_t dfmt = (vb_w3 >> 15) & 0xfu;
+        const std::uint32_t fmt_bytes = d3d12::VertexFormatBytes(dfmt);
+        if (vb_base == 0 || fmt_bytes == 0) continue;
+
+        if (vb_stride == 0 || vb_records == 0) {
+            // Zero-stride constant vertex attribute: decode 1 element at vb_base + byte_offset.
+            std::uint8_t raw_elem[16]{};
+            if (hle_kernel_va_mapped(vb_base + matched->byte_offset, fmt_bytes)) {
+                std::memcpy(raw_elem,
+                            reinterpret_cast<const void*>(static_cast<std::uintptr_t>(vb_base + matched->byte_offset)),
+                            fmt_bytes);
+                std::uint64_t up_off = 0;
+                if (impl.ReserveVertexUpload(16, &up_off)) {
+                    std::uint32_t unpacked[4]{};
+                    (void)d3d12::DecodeGcnVertexElement(raw_elem, vb_w3, unpacked);
+                    std::memcpy(static_cast<std::uint8_t*>(impl.vertex_upload_mapped) + up_off, unpacked, 16);
+                    StagedVbCopy copy_item{};
+                    copy_item.bytes = 16;
+                    copy_item.from_upload = true;
+                    copy_item.ring_off = up_off;
+                    copy_item.gpu_va = impl.vertex_upload->GetGPUVirtualAddress() + up_off;
+                    vb_views[k].BufferLocation = copy_item.gpu_va;
+                    vb_views[k].SizeInBytes = 16u;
+                    vb_views[k].StrideInBytes = 0u;
+                    vertex_format_descs[k] = d3d12::FallbackDecodedVertexDescriptor(vb_w3);
+                    staged_vbs.push_back(std::move(copy_item));
+                }
+            }
+            continue;
+        }
+
+        const std::uint32_t vtx_count = std::min<std::uint32_t>(vb_records, max_vertex_needed);
+        if (vtx_count == 0) continue;
+        const std::uint64_t needed_bytes =
+            static_cast<std::uint64_t>(vtx_count - 1u) * vb_stride +
+            std::max<std::uint64_t>(vb_stride, static_cast<std::uint64_t>(matched->byte_offset) + fmt_bytes);
+
+        const std::uint32_t hw_desc = d3d12::VertexFormatDescriptor(vb_w3, 0);
+        const std::uint32_t hw_dxgi =
+            hw_desc != 0 ? static_cast<std::uint32_t>(d3d12::VertexBufferDxgiFormat(dfmt)) : 0u;
+        const std::uint32_t comp_align = (dfmt == 1u || dfmt == 3u || dfmt == 10u) ? 1u
+                                         : (dfmt == 2u || dfmt == 5u || dfmt == 12u) ? 2u
+                                                                                      : 4u;
+        const bool can_hw_bind = hw_dxgi != 0 && ((vb_base + matched->byte_offset) % comp_align == 0) &&
+                                 (vb_stride % comp_align == 0) && needed_bytes <= Impl::kVertexSliceBytes;
+
+        if (can_hw_bind) {
+            D3D12_GPU_VIRTUAL_ADDRESS base_gpu_va = 0;
+            std::uint64_t staged_size = 0;
+            for (const StagedVbCopy& existing : staged_vbs) {
+                if (existing.guest_base == vb_base && existing.bytes >= needed_bytes) {
+                    base_gpu_va = existing.gpu_va;
+                    staged_size = existing.bytes;
+                    break;
+                }
+            }
+            if (base_gpu_va == 0) {
+                const std::uint64_t copy_base = vb_base & ~3ull;
+                const std::uint64_t head_pad = vb_base - copy_base;
+                const std::uint64_t aligned_bytes = (needed_bytes + head_pad + 3ull) & ~3ull;
+                std::vector<d3d12::GuestRun> vb_runs;
+                std::uint64_t ring_off = 0;
+                if ((vb_base & 3ull) == 0 && d3d12::SlabRuns(impl.memory->Table(), vb_base, aligned_bytes, &vb_runs) &&
+                    impl.memory->EnsureRange(vb_base, aligned_bytes) == d3d12::Status::kOk &&
+                    impl.ReserveVertexStaging(aligned_bytes, &ring_off)) {
+                    StagedVbCopy item{};
+                    item.guest_base = vb_base;
+                    item.bytes = aligned_bytes;
+                    item.from_slab = true;
+                    item.ring_off = ring_off;
+                    item.gpu_va = impl.vertex_staging->GetGPUVirtualAddress() + ring_off;
+                    item.runs = std::move(vb_runs);
+                    base_gpu_va = item.gpu_va;
+                    staged_size = needed_bytes;
+                    staged_vbs.push_back(std::move(item));
+                } else if (hle_kernel_va_mapped(vb_base, static_cast<std::size_t>(needed_bytes)) &&
+                           impl.ReserveVertexUpload(needed_bytes, &ring_off)) {
+                    std::memcpy(static_cast<std::uint8_t*>(impl.vertex_upload_mapped) + ring_off,
+                                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(vb_base)),
+                                static_cast<std::size_t>(needed_bytes));
+                    StagedVbCopy item{};
+                    item.guest_base = vb_base;
+                    item.bytes = needed_bytes;
+                    item.from_upload = true;
+                    item.ring_off = ring_off;
+                    item.gpu_va = impl.vertex_upload->GetGPUVirtualAddress() + ring_off;
+                    base_gpu_va = item.gpu_va;
+                    staged_size = needed_bytes;
+                    staged_vbs.push_back(std::move(item));
+                }
+            }
+            if (base_gpu_va != 0 && staged_size > matched->byte_offset) {
+                input_formats[k] = hw_dxgi;
+                vertex_format_descs[k] = hw_desc;
+                vb_views[k].BufferLocation = base_gpu_va + matched->byte_offset;
+                vb_views[k].SizeInBytes = static_cast<UINT>(staged_size - matched->byte_offset);
+                vb_views[k].StrideInBytes = vb_stride;
+                continue;
+            }
+        }
+
+        // CPU fallback unpack for packed/3-component/unaligned GCN formats (10_10_10_2, 11_11_10, 8_8_8, etc.).
+        const std::uint64_t unpack_bytes = static_cast<std::uint64_t>(vtx_count) * 16ull;
+        if (unpack_bytes <= Impl::kVertexUploadSliceBytes &&
+            hle_kernel_va_mapped(vb_base, static_cast<std::size_t>(needed_bytes))) {
+            std::uint64_t up_off = 0;
+            if (impl.ReserveVertexUpload(unpack_bytes, &up_off)) {
+                const auto* src_ptr = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(vb_base));
+                auto* dst_words = reinterpret_cast<std::uint32_t*>(
+                    static_cast<std::uint8_t*>(impl.vertex_upload_mapped) + up_off);
+                for (std::uint32_t v = 0; v < vtx_count; ++v) {
+                    const std::size_t elem_off =
+                        static_cast<std::size_t>(v) * vb_stride + matched->byte_offset;
+                    (void)d3d12::DecodeGcnVertexElement(src_ptr + elem_off, vb_w3, dst_words + v * 4u);
+                }
+                StagedVbCopy item{};
+                item.bytes = unpack_bytes;
+                item.from_upload = true;
+                item.ring_off = up_off;
+                item.gpu_va = impl.vertex_upload->GetGPUVirtualAddress() + up_off;
+                input_formats[k] = static_cast<std::uint32_t>(DXGI_FORMAT_R32G32B32A32_UINT);
+                vertex_format_descs[k] = d3d12::FallbackDecodedVertexDescriptor(vb_w3);
+                vb_views[k].BufferLocation = item.gpu_va;
+                vb_views[k].SizeInBytes = static_cast<UINT>(unpack_bytes);
+                vb_views[k].StrideInBytes = 16u;
+                staged_vbs.push_back(std::move(item));
+            }
+        }
+    }
+
+    // Lookup or build PSO (incorporating exact per-slot DXGI_FORMAT_*_UINT input layout!).
+    const std::span<const std::uint32_t> active_input_formats(input_formats.data(), vs_elements);
+    const PsoKey pso_key = d3d12::GraphicsPsoKey(vs_key, ps_key, id, active_input_formats);
     ID3D12PipelineState* pso = nullptr;
     const PsoMapKey pso_map_key{pso_key.lo, pso_key.hi};
     if (const auto it = impl.pso_objects.find(pso_map_key); it != impl.pso_objects.end()) {
@@ -1946,35 +3561,33 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
             }
             return false;
         }
-        if (!impl.compute->Cache().Lookup(ps_key, &ps_blob)) {
+        if (!depth_only_draw && !impl.compute->Cache().Lookup(ps_key, &ps_blob)) {
             ++impl.counts.miss_ps;
             if (impl.logged_misses.insert(ps_key).second) {
                 LogMessage(Level::kWarn, "guest graphics: PS key %016llx (%s) not in bbx_shaders.cache",
-                           static_cast<unsigned long long>(ps_key), ps_prog->name.c_str());
+                           static_cast<unsigned long long>(ps_key),
+                           ps_prog != nullptr ? ps_prog->name.c_str() : "none");
             }
             return false;
         }
-        pso = impl.EnsureGraphicsPso(pso_key, vs_blob, ps_blob, vs_elements, id, topo);
+        pso = impl.EnsureGraphicsPso(pso_key, vs_blob, depth_only_draw ? nullptr : &ps_blob,
+                                     vs_elements, active_input_formats, id, topo);
         if (pso == nullptr) return false;
     }
 
-    // The draw is going to be recorded: its two stage keys are what a "this
-    // frame went wrong" line quotes, so they are recorded here and not before the
-    // PSO existed.
     impl.last_vs_key = vs_key;
     impl.last_ps_key = ps_key;
 
-    // Ensure native 2D render targets (marking them GPU-rendered for zero-copy
-    // direct scanout) and optional depth-stencil target. Initialize all 8 slots
-    // with the null RTV descriptor so MRT slot gaps never pass a zero handle.
+    // Ensure native 2D render targets and optional active depth-stencil target.
     D3D12_CPU_DESCRIPTOR_HANDLE rtv_handles[8];
+    ID3D12Resource* bound_rtv_resources[8]{};
     for (std::uint32_t i = 0; i < 8; ++i) rtv_handles[i] = impl.null_rtv_cpu;
     std::uint32_t num_rtvs = 0;
     std::uint32_t primary_w = 0, primary_h = 0;
     for (std::uint32_t i = 0; i < id.target_count && i < 8; ++i) {
         const DrawTarget& t = id.targets[i];
         if (t.index >= 8) continue;
-        if (!impl.EnsureRenderTarget(t, true, &rtv_handles[t.index])) {
+        if (!impl.EnsureRenderTarget(t, true, &rtv_handles[t.index], &bound_rtv_resources[t.index])) {
             ++impl.counts.bad_target;
             return false;
         }
@@ -1984,65 +3597,33 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
             primary_h = t.height;
         }
     }
-    if (num_rtvs == 0) {
+    if (num_rtvs == 0 && !active_dsv) {
         ++impl.counts.bad_target;
         return false;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle{};
     bool has_dsv = false;
-    if (id.depth_format != 0) {
-        const std::uint32_t dw = id.depth_stencil.depth_width != 0 ? id.depth_stencil.depth_width : primary_w;
-        const std::uint32_t dh = id.depth_stencil.depth_height != 0 ? id.depth_stencil.depth_height : primary_h;
+    if (active_dsv) {
+        const std::uint32_t dw =
+            id.depth_stencil.depth_width != 0 ? id.depth_stencil.depth_width : (primary_w != 0 ? primary_w : 1920u);
+        const std::uint32_t dh =
+            id.depth_stencil.depth_height != 0 ? id.depth_stencil.depth_height : (primary_h != 0 ? primary_h : 1080u);
         if (!impl.EnsureDepthTarget(id.depth_stencil.depth_base, id.depth_format, dw, dh, &dsv_handle)) {
             ++impl.counts.bad_target;
             return false;
         }
         has_dsv = true;
-    }
-
-    // Resolve indexed and indirect draw buffers before recording.
-    const bool indexed = d.index_va != 0;
-    const bool indirect = d.indirect_va != 0;
-    std::vector<d3d12::GuestRun> ib_runs;
-    std::uint64_t ib_staged_off = 0;
-    std::uint64_t ib_bytes = 0;
-    bool ib_from_slab = false;
-    bool ib_from_upload = false;
-    D3D12_INDEX_BUFFER_VIEW ibv{};
-    if (indexed) {
-        const std::uint32_t idx_stride = d.index_type == 1 ? 4u : 2u;
-        const std::uint32_t count = indirect ? 65536u : d.index_count;
-        ib_bytes = static_cast<std::uint64_t>(count) * idx_stride;
-        if (ib_bytes == 0 || ib_bytes > Impl::kIndexStagingBytes) {
-            ++impl.counts.bad_index;
-            return false;
-        }
-        if (d3d12::SlabRuns(impl.memory->Table(), d.index_va, ib_bytes, &ib_runs)) {
-            if (impl.memory->EnsureRange(d.index_va, ib_bytes) != d3d12::Status::kOk ||
-                !impl.ReserveIndexStaging(ib_bytes, &ib_staged_off)) return false;
-            ib_from_slab = true;
-            ibv.BufferLocation = impl.index_staging->GetGPUVirtualAddress() + ib_staged_off;
-            ibv.SizeInBytes = static_cast<UINT>(ib_bytes);
-            ibv.Format = d.index_type == 1 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
-        } else if (hle_kernel_va_mapped(d.index_va, static_cast<std::size_t>(ib_bytes)) &&
-                   impl.ReserveIndexUpload(ib_bytes, &ib_staged_off)) {
-            std::memcpy(static_cast<std::uint8_t*>(impl.index_upload_mapped) + ib_staged_off,
-                        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(d.index_va)),
-                        static_cast<std::size_t>(ib_bytes));
-            ib_from_upload = true;
-            ibv.BufferLocation = impl.index_upload->GetGPUVirtualAddress() + ib_staged_off;
-            ibv.SizeInBytes = static_cast<UINT>(ib_bytes);
-            ibv.Format = d.index_type == 1 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
-        } else {
-            ++impl.counts.bad_index;
-            return false;
+        if (primary_w == 0) {
+            primary_w = dw;
+            primary_h = dh;
         }
     }
 
     std::vector<d3d12::GuestRun> indirect_runs;
     std::uint64_t indirect_dst_off = 0;
     const std::uint64_t indirect_bytes = indexed ? 5u * sizeof(std::uint32_t) : 4u * sizeof(std::uint32_t);
-    ID3D12CommandSignature* indirect_sig = indexed ? impl.indirect_draw_indexed_sig.Get() : impl.indirect_draw_sig.Get();
+    ID3D12CommandSignature* indirect_sig =
+        indexed ? impl.indirect_draw_indexed_sig.Get() : impl.indirect_draw_sig.Get();
     if (indirect) {
         if (!indirect_sig || !impl.indirect_staging ||
             !d3d12::SlabRuns(impl.memory->Table(), d.indirect_va, indirect_bytes, &indirect_runs) ||
@@ -2065,17 +3646,30 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
                       static_cast<std::size_t>(ps_slot) * d3d12::kStageParamsBytes;
     std::memset(vs_params, 0, d3d12::kStageParamsBytes);
     std::memset(ps_params, 0, d3d12::kStageParamsBytes);
-    std::memcpy(vs_params + 16, id.vs.user, sizeof(id.vs.user));
-    std::memcpy(ps_params + 16, id.ps.user, sizeof(id.ps.user));
+    std::memcpy(vs_params + 16, vs_user, sizeof(vs_user));
+    std::memcpy(ps_params + 16, ps_user, sizeof(ps_user));
 
     // Ring-buffered VS (stage 0) and PS (stage 1) space-1 descriptor tables.
-    const std::uint32_t vs_table_off = impl.BindStageResources(0, vs_key, id.vs.user, static_cast<std::uint64_t>(vs_slot) * d3d12::kStageParamsBytes + d3d12::kGuestBufferHeaderOffset);
-    const std::uint32_t ps_table_off = impl.BindStageResources(1, ps_key, id.ps.user, static_cast<std::uint64_t>(ps_slot) * d3d12::kStageParamsBytes + d3d12::kGuestBufferHeaderOffset);
+    const std::uint32_t vs_table_off = impl.BindStageResources(
+        0, vs_key, vs_meta, vs_user, gx_vs, bound_rtv_resources, num_rtvs,
+        static_cast<std::uint64_t>(vs_slot) * d3d12::kStageParamsBytes + d3d12::kGuestBufferHeaderOffset);
+    const std::uint32_t ps_table_off =
+        depth_only_draw
+            ? (impl.arena_base + GuestHeapLayout::StageRegion(1))
+            : impl.BindStageResources(
+                  1, ps_key, ps_meta, ps_user, gx_ps, bound_rtv_resources, num_rtvs,
+                  static_cast<std::uint64_t>(ps_slot) * d3d12::kStageParamsBytes + d3d12::kGuestBufferHeaderOffset);
     if (vs_table_off == UINT32_MAX || ps_table_off == UINT32_MAX) return false;
+
+    std::memcpy(vs_params + 80, &impl.stage_state[0].cb_valid, sizeof(std::uint32_t));
     std::memcpy(vs_params + 160, impl.stage_state[0].cb_stride.data(), 64);
     std::memcpy(vs_params + 224, impl.stage_state[0].cb_w3.data(), 64);
-    std::memcpy(ps_params + 160, impl.stage_state[1].cb_stride.data(), 64);
-    std::memcpy(ps_params + 224, impl.stage_state[1].cb_w3.data(), 64);
+    std::memcpy(vs_params + 288, vertex_format_descs.data(), 64);
+    if (!depth_only_draw) {
+        std::memcpy(ps_params + 80, &impl.stage_state[1].cb_valid, sizeof(std::uint32_t));
+        std::memcpy(ps_params + 160, impl.stage_state[1].cb_stride.data(), 64);
+        std::memcpy(ps_params + 224, impl.stage_state[1].cb_w3.data(), 64);
+    }
 
     // Open or reuse the active batched command list, and re-mark all ring slices
     // used by this draw as pending in case BindStageResources flushed an intermediate batch.
@@ -2101,18 +3695,60 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
             impl.idx_up_slices_pending_mask |= (1u << s);
         }
     }
+    bool vb_from_slab = false;
+    for (const StagedVbCopy& vb : staged_vbs) {
+        if (vb.from_slab && vb.bytes != 0) {
+            vb_from_slab = true;
+            const std::uint32_t first_slice = static_cast<std::uint32_t>(vb.ring_off / Impl::kVertexSliceBytes);
+            const std::uint32_t last_slice =
+                static_cast<std::uint32_t>((vb.ring_off + vb.bytes - 1ull) / Impl::kVertexSliceBytes);
+            for (std::uint32_t s = first_slice; s <= last_slice && s < Impl::kVertexSlices; ++s) {
+                impl.vtx_slices_pending_mask |= (1u << s);
+            }
+        }
+        if (vb.from_upload && vb.bytes != 0) {
+            const std::uint32_t first_slice = static_cast<std::uint32_t>(vb.ring_off / Impl::kVertexUploadSliceBytes);
+            const std::uint32_t last_slice =
+                static_cast<std::uint32_t>((vb.ring_off + vb.bytes - 1ull) / Impl::kVertexUploadSliceBytes);
+            for (std::uint32_t s = first_slice; s <= last_slice && s < Impl::kVertexUploadSlices; ++s) {
+                impl.vtx_up_slices_pending_mask |= (1u << s);
+            }
+        }
+    }
     if (indirect) {
         impl.indirect_slices_pending_mask |=
             (1u << ((indirect_dst_off / Impl::kIndirectSliceBytes) % Impl::kIndirectSlices));
     }
+
     const auto& vs_copies = impl.stage_state[0].srv_copies;
     const auto& ps_copies = impl.stage_state[1].srv_copies;
     for (const Impl::SrvCopy& copy : vs_copies) impl.compute->TouchSrvSnapshotOffset(copy.dst_offset);
-    for (const Impl::SrvCopy& copy : ps_copies) impl.compute->TouchSrvSnapshotOffset(copy.dst_offset);
+    if (!depth_only_draw) {
+        for (const Impl::SrvCopy& copy : ps_copies) impl.compute->TouchSrvSnapshotOffset(copy.dst_offset);
+    }
     ID3D12GraphicsCommandList* list = impl.active_cmd.list.Get();
 
-    // Pre-draw copies from space-3 slabs into SRV snapshot ring, IB staging, and
-    // indirect staging using stack arrays (zero heap allocations per draw).
+    // Optional DB_RENDER_CONTROL inline depth/stencil clear before this draw.
+    if (has_dsv && (id.render_control_clear_depth || id.render_control_clear_stencil)) {
+        D3D12_CLEAR_FLAGS clear_flags = static_cast<D3D12_CLEAR_FLAGS>(0);
+        if (id.render_control_clear_depth) {
+            clear_flags = static_cast<D3D12_CLEAR_FLAGS>(clear_flags | D3D12_CLEAR_FLAG_DEPTH);
+        }
+        const bool has_stencil_plane =
+            id.depth_format == static_cast<std::uint32_t>(bbx::d3d12::DxgiFormat::kD24UnormS8Uint) ||
+            id.depth_format == static_cast<std::uint32_t>(bbx::d3d12::DxgiFormat::kD32FloatS8X24Uint);
+        if (id.render_control_clear_stencil && has_stencil_plane) {
+            clear_flags = static_cast<D3D12_CLEAR_FLAGS>(clear_flags | D3D12_CLEAR_FLAG_STENCIL);
+        }
+        if (clear_flags != 0) {
+            list->ClearDepthStencilView(dsv_handle, clear_flags, id.depth_clear_value,
+                                        static_cast<UINT8>(id.stencil_clear_value & 0xffu), 0, nullptr);
+            ++impl.counts.target_clears;
+        }
+    }
+
+    // Pre-draw copies from space-3 slabs into SRV snapshot ring, IB staging, VB staging,
+    // and indirect staging using stack arrays (zero heap allocations per draw).
     ID3D12Resource* copy_slabs[d3d12::kGuestSlabCount + 2];
     std::uint32_t copy_slab_count = 0;
     const auto add_slab = [&copy_slabs, &copy_slab_count](ID3D12Resource* res) {
@@ -2123,13 +3759,26 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         if (copy_slab_count < d3d12::kGuestSlabCount + 2) copy_slabs[copy_slab_count++] = res;
     };
     const bool has_srv_copies =
-        (!vs_copies.empty() || !ps_copies.empty()) && impl.compute->SrvSnapshotRing() != nullptr;
+        (!vs_copies.empty() || (!depth_only_draw && !ps_copies.empty())) &&
+        impl.compute->SrvSnapshotRing() != nullptr;
     if (has_srv_copies) {
         for (const Impl::SrvCopy& copy : vs_copies) add_slab(impl.memory->SlabBuffer(copy.slab));
-        for (const Impl::SrvCopy& copy : ps_copies) add_slab(impl.memory->SlabBuffer(copy.slab));
+        if (!depth_only_draw) {
+            for (const Impl::SrvCopy& copy : ps_copies) add_slab(impl.memory->SlabBuffer(copy.slab));
+        }
     }
-    if (ib_from_slab) for (const auto& run : ib_runs) add_slab(impl.memory->SlabBuffer(run.slab));
-    if (indirect) for (const auto& run : indirect_runs) add_slab(impl.memory->SlabBuffer(run.slab));
+    if (ib_from_slab) {
+        for (const auto& run : ib_runs) add_slab(impl.memory->SlabBuffer(run.slab));
+    }
+    if (vb_from_slab) {
+        for (const StagedVbCopy& vb : staged_vbs) {
+            if (!vb.from_slab) continue;
+            for (const auto& run : vb.runs) add_slab(impl.memory->SlabBuffer(run.slab));
+        }
+    }
+    if (indirect) {
+        for (const auto& run : indirect_runs) add_slab(impl.memory->SlabBuffer(run.slab));
+    }
 
     bool srv_ring_transitioned = false;
     if (copy_slab_count != 0) {
@@ -2147,9 +3796,11 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
                     list->CopyBufferRegion(srv_ring, copy.dst_offset, slab, copy.src_offset, copy.bytes);
                 }
             }
-            for (const Impl::SrvCopy& copy : ps_copies) {
-                if (ID3D12Resource* slab = impl.memory->SlabBuffer(copy.slab)) {
-                    list->CopyBufferRegion(srv_ring, copy.dst_offset, slab, copy.src_offset, copy.bytes);
+            if (!depth_only_draw) {
+                for (const Impl::SrvCopy& copy : ps_copies) {
+                    if (ID3D12Resource* slab = impl.memory->SlabBuffer(copy.slab)) {
+                        list->CopyBufferRegion(srv_ring, copy.dst_offset, slab, copy.src_offset, copy.bytes);
+                    }
                 }
             }
         }
@@ -2160,6 +3811,16 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
                 at += run.bytes;
             }
         }
+        if (vb_from_slab) {
+            for (const StagedVbCopy& vb : staged_vbs) {
+                if (!vb.from_slab) continue;
+                std::uint64_t at = vb.ring_off;
+                for (const auto& run : vb.runs) {
+                    list->CopyBufferRegion(impl.vertex_staging.Get(), at, impl.memory->SlabBuffer(run.slab), run.offset, run.bytes);
+                    at += run.bytes;
+                }
+            }
+        }
         if (indirect) {
             std::uint64_t at = indirect_dst_off;
             for (const auto& run : indirect_runs) {
@@ -2168,7 +3829,7 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
             }
         }
 
-        D3D12_RESOURCE_BARRIER post[d3d12::kGuestSlabCount + 5];
+        D3D12_RESOURCE_BARRIER post[d3d12::kGuestSlabCount + 6];
         std::uint32_t post_count = 0;
         for (std::uint32_t i = 0; i < copy_slab_count; ++i) {
             post[post_count++] = TransitionBarrier(copy_slabs[i], D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -2182,6 +3843,10 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         if (ib_from_slab) {
             post[post_count++] = TransitionBarrier(impl.index_staging.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                                    D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        }
+        if (vb_from_slab) {
+            post[post_count++] = TransitionBarrier(impl.vertex_staging.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
         }
         if (indirect) {
             post[post_count++] = TransitionBarrier(impl.indirect_staging.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
@@ -2240,7 +3905,8 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         impl.batch_space3_bound = true;
     }
 
-    // Output-merger render targets and stencil ref (filtered for redundant sets).
+    // Output-merger render targets and stencil ref (set BEFORE transitioning any
+    // previously-bound RTV into ALL_SHADER_RESOURCE for post-FX / UI sampling).
     bool om_changed = !impl.batch_om_set || impl.batch_num_rtvs != num_rtvs || impl.batch_has_dsv != has_dsv ||
                       (has_dsv && impl.batch_dsv.ptr != dsv_handle.ptr);
     if (!om_changed) {
@@ -2252,12 +3918,35 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         }
     }
     if (om_changed) {
-        list->OMSetRenderTargets(num_rtvs, rtv_handles, FALSE, has_dsv ? &dsv_handle : nullptr);
+        list->OMSetRenderTargets(num_rtvs, num_rtvs > 0 ? rtv_handles : nullptr, FALSE, has_dsv ? &dsv_handle : nullptr);
         impl.batch_om_set = true;
         impl.batch_num_rtvs = num_rtvs;
         for (std::uint32_t i = 0; i < num_rtvs; ++i) impl.batch_rtvs[i] = rtv_handles[i];
         impl.batch_has_dsv = has_dsv;
         impl.batch_dsv = dsv_handle;
+    }
+
+    // Collect deduplicated rendered RTVs sampled as SRVs on this draw.
+    ID3D12Resource* rt_srvs[32];
+    std::uint32_t rt_srv_count = 0;
+    const auto add_rt_srv = [&rt_srvs, &rt_srv_count](ID3D12Resource* res) {
+        if (res == nullptr) return;
+        for (std::uint32_t i = 0; i < rt_srv_count; ++i) {
+            if (rt_srvs[i] == res) return;
+        }
+        if (rt_srv_count < 32) rt_srvs[rt_srv_count++] = res;
+    };
+    for (ID3D12Resource* res : impl.stage_state[0].rt_srv_resources) add_rt_srv(res);
+    if (!depth_only_draw) {
+        for (ID3D12Resource* res : impl.stage_state[1].rt_srv_resources) add_rt_srv(res);
+    }
+    if (rt_srv_count != 0) {
+        D3D12_RESOURCE_BARRIER rt_pre[32];
+        for (std::uint32_t i = 0; i < rt_srv_count; ++i) {
+            rt_pre[i] = TransitionBarrier(rt_srvs[i], D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                          D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        }
+        list->ResourceBarrier(rt_srv_count, rt_pre);
     }
 
     if (!impl.batch_stencil_ref_set || impl.batch_stencil_ref != id.depth_stencil.stencil_ref) {
@@ -2304,6 +3993,9 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         list->IASetPrimitiveTopology(d3d_topo);
         impl.batch_topology = d3d_topo;
     }
+    if (vs_elements > 0) {
+        list->IASetVertexBuffers(0, vs_elements, vb_views.data());
+    }
     if (indexed) list->IASetIndexBuffer(&ibv);
 
     // Issue the draw call.
@@ -2319,8 +4011,8 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         list->DrawInstanced(d.index_count, instances, start_vertex, 0);
     }
 
-    // Restore transient staging buffers back to COPY_DEST (stack array, zero alloc).
-    D3D12_RESOURCE_BARRIER epilogue[3];
+    // Restore transient staging buffers and sampled RTVs back to their resting states.
+    D3D12_RESOURCE_BARRIER epilogue[36];
     std::uint32_t epilogue_count = 0;
     if (srv_ring_transitioned) {
         epilogue[epilogue_count++] = TransitionBarrier(impl.compute->SrvSnapshotRing(),
@@ -2331,16 +4023,35 @@ bool GuestGraphics::Draw(const GpuDraw& d, const DrawIdentity& id) {
         epilogue[epilogue_count++] = TransitionBarrier(impl.index_staging.Get(), D3D12_RESOURCE_STATE_INDEX_BUFFER,
                                                        D3D12_RESOURCE_STATE_COPY_DEST);
     }
+    if (vb_from_slab) {
+        epilogue[epilogue_count++] = TransitionBarrier(impl.vertex_staging.Get(),
+                                                       D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                       D3D12_RESOURCE_STATE_COPY_DEST);
+    }
     if (indirect) {
         epilogue[epilogue_count++] = TransitionBarrier(impl.indirect_staging.Get(),
                                                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                                                        D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    for (std::uint32_t i = 0; i < rt_srv_count; ++i) {
+        epilogue[epilogue_count++] = TransitionBarrier(rt_srvs[i], D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                                                       D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
     if (epilogue_count != 0) {
         list->ResourceBarrier(epilogue_count, epilogue);
     }
 
     ++impl.counts.drawn;
+    if (impl.milestone_draws < 20) {
+        ++impl.milestone_draws;
+        LogMilestone(Level::kInfo, "guest graphics draw #%u: %s count=%u inst=%u vs=%016llx(%u elems) ps=%016llx "
+                     "rt0=0x%llx(%ux%u) dsv=%d gx=%d",
+                     impl.milestone_draws, d.gx_token_kind != nullptr ? d.gx_token_kind : (d.gx_token ? "gx" : "pm4"),
+                     d.index_count, instances, static_cast<unsigned long long>(vs_key), vs_elements,
+                     static_cast<unsigned long long>(ps_key),
+                     static_cast<unsigned long long>(id.target_count > 0 ? id.targets[0].base : 0ull),
+                     primary_w, primary_h, has_dsv ? 1 : 0, d.gx_objects != nullptr ? 1 : 0);
+    }
     ++impl.batch_ops;
     if (impl.batch_ops >= Impl::kMaxBatchOps) {
         impl.FlushBatch();
@@ -2357,8 +4068,9 @@ bool GuestGraphics::ClearView(const bbx::d3d12::DecodedClearView& view, bool app
     }
 
     if (!view.depth) {
-        const TargetKey key{view.base, view.format, view.width, view.height};
-        const bool existed = impl.rtv_pool.find(key) != impl.rtv_pool.end();
+        const bool existed =
+            Impl::FindCompatibleTarget(impl.rtv_pool, view.base, view.format, view.width, view.height) !=
+            impl.rtv_pool.end();
         DrawTarget t{};
         t.index = 0;
         t.base = view.base;
@@ -2385,8 +4097,9 @@ bool GuestGraphics::ClearView(const bbx::d3d12::DecodedClearView& view, bool app
         return true;
     }
 
-    const TargetKey key{view.base, view.format, view.width, view.height};
-    const bool existed = impl.dsv_pool.find(key) != impl.dsv_pool.end();
+    const bool existed =
+        Impl::FindCompatibleTarget(impl.dsv_pool, view.base, view.format, view.width, view.height) !=
+        impl.dsv_pool.end();
     D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle{};
     if (!impl.EnsureDepthTarget(view.base, view.format, view.width, view.height, &dsv_handle)) {
         ++impl.counts.bad_target;
@@ -2506,11 +4219,11 @@ bool GuestGraphics::CopyTarget(std::uint64_t dst_va, std::uint64_t src_va, std::
         D3D12_CPU_DESCRIPTOR_HANDLE dst_handle{};
         if (!impl.EnsureRenderTarget(dst_t, src_rendered, &dst_handle)) return false;
 
-        const TargetKey dst_key{dst_va, src_key.format, src_key.width, src_key.height};
-        const auto src_it = impl.rtv_pool.find(src_key);
-        const auto dst_it = impl.rtv_pool.find(dst_key);
+        const auto src_it = Impl::FindCompatibleTarget(impl.rtv_pool, src_key.va, src_key.format, src_key.width, src_key.height);
+        const auto dst_it = Impl::FindCompatibleTarget(impl.rtv_pool, dst_va, src_key.format, src_key.width, src_key.height);
         if (src_it == impl.rtv_pool.end() || dst_it == impl.rtv_pool.end() ||
-            src_it->second.resource == nullptr || dst_it->second.resource == nullptr) {
+            src_it->second.resource == nullptr || dst_it->second.resource == nullptr ||
+            src_it->second.resource.Get() == dst_it->second.resource.Get()) {
             return false;
         }
         if (src_rendered) dst_it->second.gpu_rendered = true;
@@ -2527,7 +4240,19 @@ bool GuestGraphics::CopyTarget(std::uint64_t dst_va, std::uint64_t src_va, std::
                               D3D12_RESOURCE_STATE_COPY_DEST),
         };
         list->ResourceBarrier(2, pre);
-        list->CopyResource(dst_it->second.resource.Get(), src_it->second.resource.Get());
+        if (src_it->first.height == dst_it->first.height) {
+            list->CopyResource(dst_it->second.resource.Get(), src_it->second.resource.Get());
+        } else {
+            const UINT copy_h = std::min<UINT>(src_it->first.height, dst_it->first.height);
+            D3D12_TEXTURE_COPY_LOCATION dst_loc{};
+            dst_loc.pResource = dst_it->second.resource.Get();
+            dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_TEXTURE_COPY_LOCATION src_loc{};
+            src_loc.pResource = src_it->second.resource.Get();
+            src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_BOX box{0, 0, 0, src_key.width, copy_h, 1};
+            list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &box);
+        }
         D3D12_RESOURCE_BARRIER post[2] = {
             TransitionBarrier(src_it->second.resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                               D3D12_RESOURCE_STATE_RENDER_TARGET),
@@ -2556,11 +4281,11 @@ bool GuestGraphics::CopyTarget(std::uint64_t dst_va, std::uint64_t src_va, std::
         D3D12_CPU_DESCRIPTOR_HANDLE dst_handle{};
         if (!impl.EnsureDepthTarget(dst_va, src_key.format, src_key.width, src_key.height, &dst_handle)) return false;
 
-        const TargetKey dst_key{dst_va, src_key.format, src_key.width, src_key.height};
-        const auto src_it = impl.dsv_pool.find(src_key);
-        const auto dst_it = impl.dsv_pool.find(dst_key);
+        const auto src_it = Impl::FindCompatibleTarget(impl.dsv_pool, src_key.va, src_key.format, src_key.width, src_key.height);
+        const auto dst_it = Impl::FindCompatibleTarget(impl.dsv_pool, dst_va, src_key.format, src_key.width, src_key.height);
         if (src_it == impl.dsv_pool.end() || dst_it == impl.dsv_pool.end() ||
-            src_it->second.resource == nullptr || dst_it->second.resource == nullptr) {
+            src_it->second.resource == nullptr || dst_it->second.resource == nullptr ||
+            src_it->second.resource.Get() == dst_it->second.resource.Get()) {
             return false;
         }
 
@@ -2576,7 +4301,19 @@ bool GuestGraphics::CopyTarget(std::uint64_t dst_va, std::uint64_t src_va, std::
                               D3D12_RESOURCE_STATE_COPY_DEST),
         };
         list->ResourceBarrier(2, pre);
-        list->CopyResource(dst_it->second.resource.Get(), src_it->second.resource.Get());
+        if (src_it->first.height == dst_it->first.height) {
+            list->CopyResource(dst_it->second.resource.Get(), src_it->second.resource.Get());
+        } else {
+            const UINT copy_h = std::min<UINT>(src_it->first.height, dst_it->first.height);
+            D3D12_TEXTURE_COPY_LOCATION dst_loc{};
+            dst_loc.pResource = dst_it->second.resource.Get();
+            dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_TEXTURE_COPY_LOCATION src_loc{};
+            src_loc.pResource = src_it->second.resource.Get();
+            src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_BOX box{0, 0, 0, src_key.width, copy_h, 1};
+            list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &box);
+        }
         D3D12_RESOURCE_BARRIER post[2] = {
             TransitionBarrier(src_it->second.resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                               D3D12_RESOURCE_STATE_DEPTH_WRITE),
@@ -2631,6 +4368,18 @@ void GuestGraphics::ForgetRegion(std::uint64_t lo, std::uint64_t hi) {
             ++it;
         }
     }
+    for (auto it = impl.tex_pool.begin(); it != impl.tex_pool.end();) {
+        const std::uint64_t entry_lo = it->first.va;
+        const std::uint64_t entry_hi = entry_lo + (it->second.src_bytes != 0 ? it->second.src_bytes : 4ull);
+        if (entry_lo < hi && entry_hi > lo) {
+            ensure_flushed();
+            if (impl.tex_pool_bytes >= it->second.gpu_bytes) impl.tex_pool_bytes -= it->second.gpu_bytes;
+            impl.retired_targets.push_back({std::move(it->second.resource), it->second.gpu_bytes, retire_fence});
+            it = impl.tex_pool.erase(it);
+        } else {
+            ++it;
+        }
+    }
     InvalidatePrograms(lo, hi);
 }
 
@@ -2643,6 +4392,16 @@ void GuestGraphics::InvalidatePrograms(std::uint64_t lo, std::uint64_t hi) {
             prog_lo + static_cast<std::uint64_t>(it->second.words.size()) * sizeof(std::uint32_t);
         if (prog_lo < hi && prog_hi > lo) {
             it = impl.programs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = impl.fetch_programs.begin(); it != impl.fetch_programs.end();) {
+        const std::uint64_t prog_lo = it->first;
+        const std::uint64_t prog_hi =
+            prog_lo + static_cast<std::uint64_t>(it->second.words.size()) * sizeof(std::uint32_t);
+        if (prog_lo < hi && prog_hi > lo) {
+            it = impl.fetch_programs.erase(it);
         } else {
             ++it;
         }

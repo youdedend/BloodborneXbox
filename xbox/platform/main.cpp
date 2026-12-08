@@ -325,11 +325,13 @@ void EmergencyExitOnGpuHang(const char* reason, const char* detail) {
         }
     }
     (void)off;
-    // Write LocalState ONLY (skip USB E: mirror in emergency exit so a stalled
-    // removable drive can never block termination). Even if LocalState flush
-    // stalls under kernel pressure, the separate Core-0 TIME_CRITICAL
-    // ScopedDeadManThread terminates unconditionally after 350 ms.
+    // Always flush LocalState first; then mirror to USB (`loader.log`,
+    // `errors.log`, and `crash.log`) under `try_to_lock(g_mirror_mu)`. Even if a
+    // removable drive stalls inside `FlushFileBuffers`, the Core-0 TIME_CRITICAL
+    // `ScopedDeadManThread` above terminates unconditionally after 350 ms.
     bbx::platform::LogEmergencyWriteLocal(block);
+    bbx::platform::LogEmergencyWriteMirror(block);
+    bbx::platform::LogEmergencyWriteCrash(block);
     ::TerminateProcess(::GetCurrentProcess(), 1u);
     std::_Exit(1);
 }
@@ -1630,20 +1632,22 @@ void LaunchGuestAsync(bbx::bridge::GuestRequest req, bool clear_banner_on_ok) {
         const std::uint32_t tid = ::GetCurrentThreadId();
         Steps().RegisterThread(tid, "guest-launch");
         bbx::platform::BootGuardStage(bbx::platform::boot_stage::kGuest);
-        g_session.launch_ok = bbx::bridge::StartGuest(req);
-        if (g_session.launch_ok && g_session.gpu) {
-            // Safe mode refuses the warm start. Loading the bake file is the one
-            // thing in this path that can fail on a *stale* file the launcher had
-            // nothing to do with, so a console in a crash loop starts the guest
-            // cold instead: slower first minutes, nothing to corrupt.
+        if (g_session.gpu) {
+            // Index embedded eboot.bin Shdr containers (Scaleform, YEBIS, gamma,
+            // present) and warm bbx_shaders.cache BEFORE the guest thread starts
+            // so early frames never race shader-cache loading or miss embedded
+            // VS/PS keys. Safe mode skips loading bbx_shaders.cache from disk
+            // while still indexing eboot.bin's container metadata.
             if (bbx::platform::InSafeMode()) {
                 bbx::platform::LogMirroredMessage(
                     bbx::platform::Level::kWarn,
                     "boot guard: safe mode, skipping shader cache warm start");
+                g_session.gpu->IndexEbootShaders(req.eboot);
             } else {
-                g_session.gpu->PrewarmShaders();
+                g_session.gpu->PrewarmShaders(req.eboot);
             }
         }
+        g_session.launch_ok = bbx::bridge::StartGuest(req);
         Steps().UnregisterThread(tid);
         g_session.launch_finished.store(true, std::memory_order_release);
     });

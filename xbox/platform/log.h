@@ -39,6 +39,12 @@ void LogSetAsyncMode(bool enabled);
 void LogMessage(Level level, const char* format, ...);
 void LogVF(Level level, const char* format, std::va_list args);
 
+// Synchronous milestone logger for low-frequency frame/draw/PSO/boot transitions:
+// drains any queued async ring bytes first, then writes and flushes immediately
+// to `loader.log` (and opportunistically to USB `loader.log` under try_to_lock)
+// so a subsequent OS/TDR kill can never hide the last frame/draw/PSO transition.
+void LogMilestone(Level level, const char* format, ...);
+
 // Writes one line at `level` to both `loader.log` and `errors.log` (plus their
 // USB mirrors when active) and flushes immediately.
 void LogMirroredMessage(Level level, const char* format, ...);
@@ -59,6 +65,7 @@ void LogEmergencyHalt();
 [[nodiscard]] std::uint64_t LogEmergencyStartedMs();
 void LogEmergencyWriteLocal(const char* text);
 void LogEmergencyWriteMirror(const char* text);
+void LogEmergencyWriteCrash(const char* text);
 
 // Independent append handles for the 5s bake sampler: never acquires the
 // normal logger/recent-line/mirror mutexes. Called OFF the UI thread because

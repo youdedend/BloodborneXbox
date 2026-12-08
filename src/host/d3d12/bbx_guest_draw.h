@@ -23,6 +23,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 
 #include "src/host/d3d12/bbx_cache.h"
@@ -44,14 +45,15 @@ struct DrawProgram {
 
 // One render target, as CB_COLORn states it: where it is, what format it is
 // written in, and the extent its PITCH and SLICE give (the same two words
-// host/render.cpp reads: pitch = (PITCH[10:0] + 1) * 8 bytes, a slice is
-// (SLICE[21:0] + 1) * 64 pixels, and the height is the slice over the pitch).
+// host/render.cpp reads: pitch = (PITCH[10:0] + 1) * 8 pixels, a slice is
+// (SLICE[21:0] + 1) * 64 pixels, and the height is the slice over the pitch,
+// overridden by GpuDrawInputs::color_extent when GX provides exact dimensions).
 struct DrawTarget {
     std::uint32_t index = 0;     // 0..7
     std::uint64_t base = 0;      // guest VA of the target's slice
     std::uint32_t format = 0;    // DxgiFormat, as bbx_format spells it
     bool srgb = false;
-    std::uint32_t width = 0;     // pitch / the format's bytes per pixel-block
+    std::uint32_t width = 0;     // width in pixels
     std::uint32_t height = 0;
     std::uint32_t set_mask = 0;  // the nibble of CB_TARGET_MASK that named it
 };
@@ -224,34 +226,117 @@ struct DrawIdentity {
     DrawRasterizer raster;
     DrawViewport viewport;
     std::int32_t base_vertex = 0;     // VGT_INDX_OFFSET (ctx[0x102])
+    // DB_RENDER_CONTROL (ctx[0x00]) fast-clear flags + DB_DEPTH_CLEAR / DB_STENCIL_CLEAR:
+    // Scaleform and GX issue depth/stencil clears (and stencil-only mask writes)
+    // as draws with `render_control & 3` and/or `target_mask == 0, ps_va == 0`.
+    bool render_control_clear_depth = false;
+    bool render_control_clear_stencil = false;
+    bool clear_only_draw = false;     // DB_RENDER_CONTROL clear with no rasterized output
+    float depth_clear_value = 1.0f;
+    std::uint8_t stencil_clear_value = 0;
     // The rectangle the draw writes: the generic scissor intersected with the
     // screen scissor (zero bottom-right on one leaves the other), and the viewport
     // scissor when PA_SC_MODE_CNTL_0 enables it. `x1`/`y1` are exclusive.
     std::int32_t scissor[4] = {0, 0, 0, 0};
     std::uint32_t prim = 0;  // VGT_PRIMITIVE_TYPE
+
+    // True when this draw actively binds a valid depth/stencil target at a
+    // non-zero guest VA (matches render.cpp:23038's `((depth_control & 3) ||
+    // (render_control & 3)) && z_read_base`). Prevents stale DB_Z_INFO from
+    // failing 2D / Scaleform draws whose DB_DEPTH_CONTROL and DB_Z_READ_BASE are 0.
+    [[nodiscard]] bool has_active_depth_target() const {
+        return depth_format != 0 && depth_stencil.depth_base != 0 &&
+               (depth_stencil.depth_test || depth_stencil.depth_write_enable ||
+                depth_stencil.stencil_enable || render_control_clear_depth ||
+                render_control_clear_stencil);
+    }
 };
+
+// Portable, bbhost-header-independent mirror of `GpuDrawInputs` (`host/gpu.h`),
+// populated either from SH/CTX/UCONFIG registers (`InputsFromRegisters`), from
+// `d.gx` directly (`d.gx_render && !d.gx_partial`), or by merging a partial GX
+// draw (`MergeGxDrawInputs` for YEBIS `d.gx_partial` draws).
+struct GxDrawInputs {
+    std::uint32_t vs_pgm[4] = {};
+    std::uint32_t ps_pgm[4] = {};
+    std::uint32_t vs_user[16] = {};
+    std::uint32_t ps_user[16] = {};
+    bool gs = false;
+    bool tess = false;
+    std::uint32_t prim = 0;
+    std::uint32_t target_mask = 0;
+    std::uint32_t cb_shader_mask = 0;
+    std::uint32_t ps_col_format = 0;
+    std::uint32_t color[8][5] = {};
+    std::uint32_t blend[8] = {};
+    std::uint32_t color_extent[8] = {};
+    std::uint32_t depth_extent = 0;
+    float blend_const[4] = {};
+    std::uint32_t depth_control = 0;
+    std::uint32_t stencil_control = 0;
+    std::uint32_t stencil_ref = 0;
+    std::uint32_t stencil_ref_bf = 0;
+    std::uint32_t render_control = 0;
+    std::uint32_t depth_clear = 0;
+    std::uint32_t stencil_clear = 0;
+    std::uint32_t z_info = 0;
+    std::uint32_t stencil_info = 0;
+    std::uint32_t z_read_base = 0;
+    std::uint32_t depth_size = 0;
+    std::uint32_t su_sc_mode = 0;
+    std::uint32_t clip_cntl = 0;
+    std::uint32_t ps_input_ena = 0;
+    std::uint32_t ps_in_control = 0;
+    std::uint32_t vs_out_cntl = 0;
+    std::uint32_t ps_input_cntl[32] = {};
+    std::uint32_t ps_input_count = 0;
+    float vport[6] = {};
+    std::uint32_t screen_scissor[2] = {};
+    std::uint32_t generic_scissor[2] = {};
+    std::uint32_t vport_scissor[2] = {};
+    std::uint32_t sc_mode_cntl_0 = 0;
+    std::int32_t base_vertex = 0;
+};
+
+[[nodiscard]] GxDrawInputs InputsFromRegisters(const std::uint32_t* sh, const std::uint32_t* ctx,
+                                               const std::uint32_t* uconfig);
+[[nodiscard]] GxDrawInputs MergeGxDrawInputs(const GxDrawInputs& reg_inputs,
+                                             const GxDrawInputs& partial_gx);
+[[nodiscard]] DrawIdentity DecodeDrawInputs(const GxDrawInputs& in, std::uint32_t stages = 0);
 
 // `sh` is the draw's SH register file (0x2C00-based, 0x400 entries), `ctx` its
 // context file (0xA000-based, 0x1000 entries), `uconfig` the user-config file
 // (0xC000-based). Offsets are the ones `host/render.cpp`'s
 // `draw_inputs_from_registers` uses; nothing else is read.
-// `stages` is VGT_SHADER_STAGES_EN as the caller knows it (0 when it does not):
-// a draw that enables a stage other than the vertex and pixel programs this file
-// decodes - tessellation's LS/HS or a geometry shader - is refused by name rather
-// than drawn as if it were a VS/PS draw. `host/render.cpp` reads the same word's
-// low three bits for the same question ("a stage other than VS/PS"); the port does
-// not decode the stage list on its own, because which stages a draw has is the
-// session's answer and guessing it here would be a silent fallthrough.
 [[nodiscard]] DrawIdentity DecodeDraw(const std::uint32_t* sh, const std::uint32_t* ctx,
                                      const std::uint32_t* uconfig, std::uint32_t stages = 0);
 
 // Maps VGT_PRIMITIVE_TYPE into D3D12-compatible topology class and primitive topology.
 [[nodiscard]] DrawTopologyInfo DecodeTopology(std::uint32_t prim);
 
-// Builds the canonical 128-bit PSO LRU key for a VS/PS draw + fixed-function state.
+// Builds the canonical 128-bit PSO LRU key for a VS/PS draw + fixed-function state
+// + optional per-slot IA DXGI_FORMATs (`input_formats`).
 // Always uses pso_library = 0 (console has no ID3D12PipelineLibrary).
 [[nodiscard]] PsoKey GraphicsPsoKey(std::uint64_t vs_key, std::uint64_t ps_key,
-                                    const DrawIdentity& identity);
+                                    const DrawIdentity& identity,
+                                    std::span<const std::uint32_t> input_formats = {});
+
+// GCN vertex-buffer V# word-3 helpers matching `gcn/translate.h` + `render.cpp`:
+// - `VertexBufferDxgiFormat(dfmt)`: unsigned IA `DxgiFormat` wide enough to carry
+//   the raw components of `BUF_DATA_FORMAT` `dfmt` (`1..14`) into `uint4 INn`.
+// - `VertexFormatBytes(dfmt)`: byte width of one element for `dfmt` (`0` if invalid).
+// - `VertexFormatDescriptor(w3, packed)`: `StageParams::vertex_formats[k]` bitfield
+//   (`0` when `w3` uses a number format or swizzle outside the 4 baked fast kinds).
+// - `DecodeGcnVertexElement(src, w3, out_words)`: exact software decode of one
+//   GCN vertex element (`dfmt` 1..14, `nfmt` 0..7, arbitrary `DST_SEL_X/Y/Z/W`)
+//   into 4 `uint32_t` bit patterns ready for `DXGI_FORMAT_R32G32B32A32_UINT` +
+//   `FallbackDecodedVertexDescriptor(w3)` when `VertexFormatDescriptor(w3) == 0`.
+[[nodiscard]] DxgiFormat VertexBufferDxgiFormat(std::uint32_t dfmt);
+[[nodiscard]] std::uint32_t VertexFormatBytes(std::uint32_t dfmt);
+[[nodiscard]] std::uint32_t VertexFormatDescriptor(std::uint32_t w3, std::uint32_t packed = 0);
+[[nodiscard]] std::uint32_t FallbackDecodedVertexDescriptor(std::uint32_t w3);
+bool DecodeGcnVertexElement(const std::uint8_t* src, std::uint32_t w3,
+                            std::uint32_t out_words[4]);
 
 // A stable fingerprint of the identity, for "log this once": two draws that would
 // build the same pipeline share it, and a draw whose target moved does not.

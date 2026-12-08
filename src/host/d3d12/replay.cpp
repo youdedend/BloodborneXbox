@@ -726,6 +726,61 @@ Status Replay::DrawPresentDirect(ID3D12Resource* src_rt, DXGI_FORMAT format, std
                              D3D12_RESOURCE_STATE_RENDER_TARGET);
 }
 
+Status Replay::CopyFrameFromTarget(ID3D12Resource* src_rt, DXGI_FORMAT format,
+                                   std::uint32_t width, std::uint32_t height) {
+    if (!in_frame_ || src_rt == nullptr || format == DXGI_FORMAT_UNKNOWN || width == 0 ||
+        height == 0) {
+        return Status::kInvalidArgument;
+    }
+    const auto fmt = static_cast<DxgiFormat>(format);
+    if (!frame_image_ || frame_image_width_ != width || frame_image_height_ != height ||
+        frame_image_format_ != fmt) {
+        if (frame_image_ != nullptr) {
+            (void)device_->WaitIdle();
+        }
+        frame_image_.Reset();
+        const Status recreated = CreateFrameImage(width, height, fmt);
+        if (recreated != Status::kOk) { return recreated; }
+    }
+
+    const D3D12_RESOURCE_DESC src_desc = src_rt->GetDesc();
+    const std::uint32_t copy_w =
+        std::min<std::uint32_t>(width, static_cast<std::uint32_t>(src_desc.Width));
+    const std::uint32_t copy_h = std::min<std::uint32_t>(height, src_desc.Height);
+    if (copy_w == 0 || copy_h == 0) { return Status::kInvalidArgument; }
+
+    const Status src_to_copy = TransitionBarrier(src_rt, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                 D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (src_to_copy != Status::kOk) { return src_to_copy; }
+    const Status dst_to_copy = TransitionBarrier(frame_image_.Get(),
+                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST);
+    if (dst_to_copy != Status::kOk) {
+        (void)TransitionBarrier(src_rt, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET);
+        return dst_to_copy;
+    }
+
+    D3D12_TEXTURE_COPY_LOCATION src_loc{};
+    src_loc.pResource = src_rt;
+    src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src_loc.SubresourceIndex = 0;
+
+    D3D12_TEXTURE_COPY_LOCATION dst_loc{};
+    dst_loc.pResource = frame_image_.Get();
+    dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst_loc.SubresourceIndex = 0;
+
+    const D3D12_BOX box{0u, 0u, 0u, copy_w, copy_h, 1u};
+    command_list_->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &box);
+    ++stats_.copies;
+
+    (void)TransitionBarrier(frame_image_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    return TransitionBarrier(src_rt, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                             D3D12_RESOURCE_STATE_RENDER_TARGET);
+}
+
 Status Replay::UploadGlyphAtlas(const std::uint8_t* coverage, std::uint32_t width,
                                 std::uint32_t height) {
     if (device_ == nullptr || coverage == nullptr || width == 0 || height == 0) {

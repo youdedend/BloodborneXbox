@@ -80,9 +80,14 @@ public:
     // waiting to be consumed by Present().
     [[nodiscard]] bool HasPendingGuestFrame() const;
 
-    // Loads bbx_shaders.cache and kicks off multi-threaded compute PSO
-    // pre-warming immediately after the guest mounts its roots.
-    void PrewarmShaders();
+    // Indexes embedded Shdr containers inside eboot.bin (Scaleform, YEBIS,
+    // gamma, present) into GuestGraphics::noted_by_hash outside gpu_mutex.
+    void IndexEbootShaders(const std::string& eboot_path);
+
+    // Loads bbx_shaders.cache (plus embedded eboot.bin container metadata when
+    // eboot_path is non-empty) and kicks off multi-threaded compute PSO
+    // pre-warming outside gpu_mutex.
+    void PrewarmShaders(const std::string& eboot_path = {});
 
     // Frames the guest offered and the presenter took (and how many it dropped
     // because the guest outran it), for the HUD.

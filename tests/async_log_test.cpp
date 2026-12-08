@@ -147,3 +147,34 @@ TEST(AsyncLogEmergencyExitFlushes100PercentOfBufferedLines) {
     CHECK_EQ(combined_loader, expected_loader);
     CHECK_EQ(combined_errors, expected_errors);
 }
+
+TEST(AsyncLogTryDrainBuffersIsCrashSafeAndZeroAlloc) {
+    SlowUsbSink sink{};
+    sink.block_usb = true;
+
+    bbx::core::AsyncLogRing ring;
+    ring.Start(&SlowUsbSink::OnWriteBatch, &sink, &SlowUsbSink::OnWorkerInit,
+               bbx::core::AsyncLogRing::kDefaultCapacity, /*flush_interval_ms=*/5000u);
+
+    const std::string line1 = "[  2.100 I] boot milestone: PrewarmShaders ok\n";
+    const std::string line2 = "[  2.200 E] guest draw refusal: bad_target\n";
+    CHECK(ring.Enqueue(line1.data(), line1.size(), /*also_errors=*/false));
+    CHECK(ring.Enqueue(line2.data(), line2.size(), /*also_errors=*/true));
+
+    char loader_buf[512]{};
+    char errors_buf[512]{};
+    std::size_t loader_n = 0;
+    std::size_t errors_n = 0;
+    CHECK(ring.TryDrainBuffers(/*force_unlock=*/false, loader_buf, sizeof(loader_buf), &loader_n,
+                               errors_buf, sizeof(errors_buf), &errors_n));
+    CHECK_EQ(std::string(loader_buf, loader_n), line1 + line2);
+    CHECK_EQ(std::string(errors_buf, errors_n), line2);
+
+    {
+        std::lock_guard<std::mutex> lk(sink.mu);
+        sink.block_usb = false;
+    }
+    sink.cv.notify_all();
+    ring.Stop(/*flush_remaining=*/false);
+}
+

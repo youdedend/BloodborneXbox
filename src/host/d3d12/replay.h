@@ -91,6 +91,13 @@ public:
     Status DrawPresentDirect(ID3D12Resource* src_rt, DXGI_FORMAT format, std::uint32_t width,
                              std::uint32_t height, float red, float green, float blue,
                              float sharpness = 0.0f);
+    // GPU-to-GPU snapshot of a native GuestGraphics render target into `frame_image_`
+    // right after `FlushAllLocked()` closes all guest batches. Later 60 Hz UI
+    // refreshes between 30 Hz guest flips then sample `frame_image_` via
+    // `DrawPresent()` without ever racing an open GuestGraphics command list on
+    // `src_rt`'s `RENDER_TARGET` resource state.
+    Status CopyFrameFromTarget(ID3D12Resource* src_rt, DXGI_FORMAT format, std::uint32_t width,
+                               std::uint32_t height);
 
     // The guest's scanout buffer, uploaded into the image DrawPresent samples.
     // Called inside a frame, between BeginFrame and DrawPresent: the copy goes on

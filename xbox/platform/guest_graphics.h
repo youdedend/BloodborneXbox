@@ -81,6 +81,11 @@ public:
     // synchronized via `noted_mutex` so it runs completely outside `gpu_mutex`.
     void NoteShaderCreated(int stage, const std::uint8_t* container, std::size_t size);
 
+    // Pre-boot eboot.bin scanner: unwraps fSELF -> ELF and feeds every embedded
+    // VS/PS OrbShdr container into `NoteShaderCreated` outside `gpu_mutex` so
+    // statically linked intro/UI shaders never miss container metadata on Draw.
+    std::uint32_t IndexEbootContainers(const std::string& eboot_path);
+
     // host_gpu_draw hook: resolves cached vs_6_4 and ps_6_4 DXIL blobs, builds
     // or retrieves the Guard-G4-compliant graphics PSO, binds StageParams,
     // space-1/space-3 descriptor tables, native 2D RTV/DSV targets, viewport

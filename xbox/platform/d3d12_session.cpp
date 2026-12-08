@@ -292,6 +292,20 @@ struct D3d12Session::Impl {
         GuestGpuLock lk(impl, "MemHasPending");
         return impl.guest_memory.HasPending();
     }
+    static bool HasPending(void* user) {
+        Impl& impl = *static_cast<Impl*>(user);
+        GuestGpuLock lk(impl, "HasPending");
+        return impl.guest_memory.HasPending() || impl.guest_compute.HasPending() ||
+               impl.guest_graphics.HasPending();
+    }
+    static void LogLine(void* /*user*/, bool warn, const char* msg) {
+        if (msg == nullptr || msg[0] == '\0') return;
+        if (warn) {
+            LogMessage(Level::kWarn, "%s", msg);
+        } else {
+            LogMilestone(Level::kInfo, "%s", msg);
+        }
+    }
     static bool MemFill(void* user, std::uint64_t va, std::uint32_t value, std::size_t bytes) {
         if (va == 0 || va == ~0ull || bytes == 0 || bytes % 4 != 0) return false;
         Impl& impl = *static_cast<Impl*>(user);
@@ -447,6 +461,8 @@ struct D3d12Session::Impl {
         guest_binding.mem_write = &Impl::MemWrite;
         guest_binding.mem_write_serial = &Impl::MemWriteSerial;
         guest_binding.mem_has_pending = &Impl::MemHasPending;
+        guest_binding.has_pending = &Impl::HasPending;
+        guest_binding.log_line = &Impl::LogLine;
         guest_binding.mem_fill = &Impl::MemFill;
         guest_binding.mem_copy = &Impl::MemCopy;
         guest_binding.read_guest = &Impl::ReadGuest;
@@ -1242,11 +1258,17 @@ bool D3d12Session::WaitForGuestFrame(std::uint32_t timeout_ms) {
     return ::WaitForSingleObjectEx(impl_->frame_event, timeout_ms, FALSE) == WAIT_OBJECT_0;
 }
 
-void D3d12Session::PrewarmShaders() {
-    if (impl_ == nullptr || !impl_->ready) { return; }
-    // Load bbx_shaders.cache + bbx_shaders.paths and launch background compute
-    // PSO workers completely OUTSIDE gpu_mutex so reading the ~226 MiB cache
-    // from USB E:\ never blocks Present() or trips the 3,500 ms watchdog.
+void D3d12Session::IndexEbootShaders(const std::string& eboot_path) {
+    if (impl_ == nullptr || !impl_->ready || eboot_path.empty()) return;
+    impl_->guest_graphics.IndexEbootContainers(eboot_path);
+}
+
+void D3d12Session::PrewarmShaders(const std::string& eboot_path) {
+    if (impl_ == nullptr || !impl_->ready) return;
+    // Index embedded eboot.bin Shdr containers and load bbx_shaders.cache +
+    // bbx_shaders.paths completely OUTSIDE gpu_mutex so reading the ~226 MiB
+    // cache from USB E:\ never blocks Present() or trips the 3,500 ms watchdog.
+    IndexEbootShaders(eboot_path);
     impl_->guest_compute.EnsureCacheLoaded();
 }
 

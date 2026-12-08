@@ -164,34 +164,47 @@ public:
         });
     }
 
-    // Emergency halt for watchdog / crash exit: immediately stops the background
-    // worker from starting new I/O and drains 100% of remaining RAM ring bytes
-    // into `out_loader` / `out_errors` WITHOUT waiting on `worker_.join()` (so a
-    // wedged USB drive can never block LocalState crash-log flushing).
-    void EmergencyHaltAndDrain(std::string* out_loader, std::string* out_errors = nullptr) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
+    // Non-blocking, zero-heap-allocation drain into caller-supplied scratch
+    // buffers. Safe to call from a crash handler / VEH (`halt = false` so a
+    // caught SEH exception leaves async logging alive) or from
+    // `EmergencyExitOnGpuHang` / `FatalFlushAndTerminate` (`halt = true`).
+    // Never blocks on `mu_` (`try_to_lock`) or `worker_.join()`.
+    bool TryDrainBuffers(bool halt, char* loader_out, std::size_t loader_cap,
+                         std::size_t* loader_len, char* errors_out = nullptr,
+                         std::size_t errors_cap = 0, std::size_t* errors_len = nullptr) noexcept {
+        if (loader_len != nullptr) *loader_len = 0;
+        if (errors_len != nullptr) *errors_len = 0;
+        if (halt) {
             halted_.store(true, std::memory_order_release);
-            if (out_loader != nullptr) {
-                out_loader->clear();
+        }
+        {
+            std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+            if (!lk.owns_lock()) {
+                return false;
+            }
+            if (loader_out != nullptr && loader_cap > 0 && loader_len != nullptr) {
+                std::size_t written = 0;
                 if (in_flight_pending_ && !in_flight_loader_.empty()) {
-                    *out_loader += in_flight_loader_;
+                    written += CopyClipped(loader_out + written, loader_cap - written,
+                                           in_flight_loader_.data(), in_flight_loader_.size());
                 }
-                std::string tail;
-                DrainRingToString(loader_buf_, capacity_, loader_head_, loader_used_, tail);
-                *out_loader += tail;
+                written += DrainRingToBuffer(loader_buf_, capacity_, loader_head_, loader_used_,
+                                             loader_out + written, loader_cap - written);
+                *loader_len = written;
             } else {
                 loader_head_ = 0;
                 loader_used_ = 0;
             }
-            if (out_errors != nullptr) {
-                out_errors->clear();
+            if (errors_out != nullptr && errors_cap > 0 && errors_len != nullptr) {
+                std::size_t written = 0;
                 if (in_flight_pending_ && !in_flight_errors_.empty()) {
-                    *out_errors += in_flight_errors_;
+                    written += CopyClipped(errors_out + written, errors_cap - written,
+                                           in_flight_errors_.data(), in_flight_errors_.size());
                 }
-                std::string tail;
-                DrainRingToString(errors_buf_, errors_capacity_, errors_head_, errors_used_, tail);
-                *out_errors += tail;
+                written += DrainRingToBuffer(errors_buf_, errors_capacity_, errors_head_,
+                                             errors_used_, errors_out + written,
+                                             errors_cap - written);
+                *errors_len = written;
             } else {
                 errors_head_ = 0;
                 errors_used_ = 0;
@@ -199,6 +212,52 @@ public:
             in_flight_pending_ = false;
             in_flight_loader_.clear();
             in_flight_errors_.clear();
+        }
+        if (halt) {
+            cv_.notify_all();
+            done_cv_.notify_all();
+        }
+        return true;
+    }
+
+    // Emergency halt for watchdog / crash exit: immediately stops the background
+    // worker from starting new I/O and drains 100% of remaining RAM ring bytes
+    // into `out_loader` / `out_errors` WITHOUT waiting on `worker_.join()` (so a
+    // wedged USB drive can never block LocalState crash-log flushing).
+    void EmergencyHaltAndDrain(std::string* out_loader, std::string* out_errors = nullptr) {
+        halted_.store(true, std::memory_order_release);
+        {
+            std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+            if (lk.owns_lock()) {
+                if (out_loader != nullptr) {
+                    out_loader->clear();
+                    if (in_flight_pending_ && !in_flight_loader_.empty()) {
+                        *out_loader += in_flight_loader_;
+                    }
+                    std::string tail;
+                    DrainRingToString(loader_buf_, capacity_, loader_head_, loader_used_, tail);
+                    *out_loader += tail;
+                } else {
+                    loader_head_ = 0;
+                    loader_used_ = 0;
+                }
+                if (out_errors != nullptr) {
+                    out_errors->clear();
+                    if (in_flight_pending_ && !in_flight_errors_.empty()) {
+                        *out_errors += in_flight_errors_;
+                    }
+                    std::string tail;
+                    DrainRingToString(errors_buf_, errors_capacity_, errors_head_, errors_used_,
+                                      tail);
+                    *out_errors += tail;
+                } else {
+                    errors_head_ = 0;
+                    errors_used_ = 0;
+                }
+                in_flight_pending_ = false;
+                in_flight_loader_.clear();
+                in_flight_errors_.clear();
+            }
         }
         cv_.notify_all();
         done_cv_.notify_all();
@@ -233,6 +292,36 @@ private:
             std::memcpy(buf.data(), src + first, len - first);
         }
         used += len;
+    }
+
+    static std::size_t CopyClipped(char* dst, std::size_t dst_cap, const char* src,
+                                   std::size_t len) noexcept {
+        if (dst == nullptr || dst_cap == 0 || src == nullptr || len == 0) return 0;
+        const std::size_t n = std::min(len, dst_cap);
+        std::memcpy(dst, src, n);
+        return n;
+    }
+
+    static std::size_t DrainRingToBuffer(const std::vector<char>& buf, std::size_t cap,
+                                         std::size_t& head, std::size_t& used, char* dst,
+                                         std::size_t dst_cap) noexcept {
+        if (used == 0 || cap == 0) return 0;
+        const std::size_t total = used;
+        const std::size_t old_head = head;
+        head = 0;
+        used = 0;
+        if (dst == nullptr || dst_cap == 0) return 0;
+        // Keep the newest tail if `dst_cap < total` so the last log lines right
+        // before a crash or hang are never truncated away.
+        const std::size_t skip = total > dst_cap ? (total - dst_cap) : 0;
+        const std::size_t copy_len = total - skip;
+        const std::size_t start = (old_head + skip) % cap;
+        const std::size_t first = std::min(copy_len, cap - start);
+        std::memcpy(dst, buf.data() + start, first);
+        if (copy_len > first) {
+            std::memcpy(dst + first, buf.data(), copy_len - first);
+        }
+        return copy_len;
     }
 
     static void DrainRingToString(const std::vector<char>& buf, std::size_t cap,
@@ -385,5 +474,38 @@ private:
     std::atomic<bool> halted_{false};
     std::thread worker_;
 };
+
+// Drains any queued RAM log lines from `ring` into caller-provided static
+// scratch buffers (zero heap allocation, `try_to_lock` on `ring`), writes them
+// unconditionally to `local_sink`, and opportunistically mirrors them to
+// `mirror_sink` under `try_to_lock(mirror_mu)` so a wedged USB stick can never
+// block `LocalState` crash/hang persistence while healthy USB drives receive
+// 100% of the final pre-crash / pre-hang log tail.
+inline bool EmergencyDrainAndMirror(AsyncLogRing& ring, bool halt, char* loader_scratch,
+                                    std::size_t loader_cap, char* errors_scratch,
+                                    std::size_t errors_cap, AsyncLogRing::WriteBatchFn local_sink,
+                                    void* local_user, std::mutex& mirror_mu,
+                                    AsyncLogRing::WriteBatchFn mirror_sink,
+                                    void* mirror_user) noexcept {
+    std::size_t loader_len = 0;
+    std::size_t errors_len = 0;
+    const bool drained = ring.TryDrainBuffers(halt, loader_scratch, loader_cap, &loader_len,
+                                              errors_scratch, errors_cap, &errors_len);
+    if (!drained || (loader_len == 0 && errors_len == 0)) {
+        return drained;
+    }
+    const char* lptr = loader_len > 0 ? loader_scratch : nullptr;
+    const char* eptr = errors_len > 0 ? errors_scratch : nullptr;
+    if (local_sink != nullptr) {
+        local_sink(local_user, lptr, loader_len, eptr, errors_len, true);
+    }
+    if (mirror_sink != nullptr) {
+        std::unique_lock<std::mutex> mlk(mirror_mu, std::try_to_lock);
+        if (mlk.owns_lock()) {
+            mirror_sink(mirror_user, lptr, loader_len, eptr, errors_len, true);
+        }
+    }
+    return true;
+}
 
 }  // namespace bbx::core

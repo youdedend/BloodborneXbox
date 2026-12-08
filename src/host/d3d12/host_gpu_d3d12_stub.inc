@@ -33,8 +33,6 @@ std::string host_gpu_busy_report() { return {}; }
 
 void host_gpu_queue_lock_only() {}
 
-bool host_gpu_submit_for_flip(std::uint64_t) { return false; }
-
 void host_gpu_frame_recorded() {}
 
 namespace gpu {

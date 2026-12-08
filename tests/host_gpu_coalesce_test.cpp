@@ -21,13 +21,15 @@ struct MockSession {
     std::uint64_t submitted = 10;
     std::uint64_t completed = 10;
     bool batch_open = false;
+    bool gfx_open = false;
     std::uint32_t batch_ops = 0;
     std::size_t batch_bytes = 0;
     std::uint64_t execute_command_lists_calls = 0;
 
     void FlushAllLocked() {
-        if (!batch_open) return;
+        if (!batch_open && !gfx_open) return;
         batch_open = false;
+        gfx_open = false;
         batch_ops = 0;
         batch_bytes = 0;
         ++execute_command_lists_calls;
@@ -76,6 +78,10 @@ struct MockSession {
     static bool MemHasPending(void* user) {
         return static_cast<MockSession*>(user)->batch_open;
     }
+    static bool HasPending(void* user) {
+        const auto& s = *static_cast<MockSession*>(user);
+        return s.batch_open || s.gfx_open;
+    }
 
     bbx::d3d12::GuestGpuBinding MakeBinding() {
         bbx::d3d12::GuestGpuBinding b{};
@@ -88,6 +94,7 @@ struct MockSession {
         b.mem_write = &MemWrite;
         b.mem_write_serial = &MemWriteSerial;
         b.mem_has_pending = &MemHasPending;
+        b.has_pending = &HasPending;
         return b;
     }
 };
@@ -170,3 +177,26 @@ TEST(HostGpuOrderedWrites32CoalesceIntoPresentFlushAndRespectMaxBatchOps) {
     CHECK_EQ(mock.execute_command_lists_calls, std::uint64_t{2});
     CHECK_EQ(mock.completed, std::uint64_t{12});
 }
+
+TEST(HostGpuWorkNeedsAndSubmitForFlipFlushOpenGraphicsBatch) {
+    MockSession mock{};
+    const auto binding = mock.MakeBinding();
+    ScopedBinding guard(&binding);
+
+    // No open work -> need equals already-submitted fence 10; submit_for_flip is a no-op.
+    CHECK_EQ(host_gpu_work_needs(), std::uint64_t{10});
+    host_gpu_submit_for_flip(10);
+    CHECK_EQ(mock.execute_command_lists_calls, std::uint64_t{0});
+
+    // Open GuestGraphics draw list (`gfx_open = true`, `batch_open = false`):
+    // `host_gpu_work_needs()` must return `submitted + 1` (11), and
+    // `host_gpu_submit_for_flip(11)` must flush the graphics batch before flip!
+    mock.gfx_open = true;
+    const std::uint64_t need = host_gpu_work_needs();
+    CHECK_EQ(need, std::uint64_t{11});
+    host_gpu_submit_for_flip(need);
+    CHECK_EQ(mock.execute_command_lists_calls, std::uint64_t{1});
+    CHECK(!mock.gfx_open);
+    CHECK_EQ(mock.submitted, std::uint64_t{11});
+}
+
