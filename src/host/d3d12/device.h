@@ -146,6 +146,12 @@ public:
                watch_hung_.load(std::memory_order_acquire);
     }
     [[nodiscard]] GpuHealth Health() const { return watch_.Health(); }
+    // Lock-free reads of the watch's atomic shadow (safe from the watchdog
+    // thread without touching watch_.mutex_).
+    [[nodiscard]] GpuHealth HealthLockFree() const { return watch_.HealthLockFree(); }
+    [[nodiscard]] std::uint64_t LastOutstandingLockFree() const {
+        return watch_.LastOutstandingLockFree();
+    }
     // The last sample, for a caller that wants the silence and the outstanding
     // count as well as the verdict (the frame diagnostic does).
     [[nodiscard]] GpuHealthSample LastHealth() const { return watch_.Last(); }

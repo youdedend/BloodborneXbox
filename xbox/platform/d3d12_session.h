@@ -14,6 +14,7 @@
 #include <string>
 
 #include "src/host/d3d12/bbx_d3d12.h"
+#include "src/host/d3d12/bbx_gpu_watch.h"
 #include "xbox/platform/display.h"
 #include "xbox/platform/guest_frames.h"
 #include "xbox/platform/hud.h"
@@ -120,6 +121,10 @@ public:
     // Format the gpu_watch health line into a stack buffer (no heap).
     std::size_t FormatHealthTo(char* out, std::size_t cap, bool non_blocking = false) const;
     [[nodiscard]] std::string DescribeHealth() const;
+    // Lock-free GPU watch state for the watchdog thread: safe to call from
+    // the HIGHEST-priority watchdog without touching any mutex.
+    [[nodiscard]] bbx::d3d12::GpuHealth HealthLockFree() const;
+    [[nodiscard]] std::uint64_t LastOutstandingLockFree() const;
     [[nodiscard]] const char* PresentPhase() const;
     [[nodiscard]] const char* GpuMutexOwner() const;
     // A television mode change: re-plan, resize the swapchain, resize the HUD.

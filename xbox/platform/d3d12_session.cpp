@@ -1203,6 +1203,16 @@ std::string D3d12Session::DescribeHealth() const {
     return impl_->device.DescribeHealth();
 }
 
+bbx::d3d12::GpuHealth D3d12Session::HealthLockFree() const {
+    if (impl_ == nullptr) { return bbx::d3d12::GpuHealth::kIdle; }
+    return impl_->device.HealthLockFree();
+}
+
+std::uint64_t D3d12Session::LastOutstandingLockFree() const {
+    if (impl_ == nullptr) { return 0ull; }
+    return impl_->device.LastOutstandingLockFree();
+}
+
 const char* D3d12Session::PresentPhase() const {
     if (impl_ == nullptr) { return "no-impl"; }
     return impl_->present_phase.load(std::memory_order_relaxed);
