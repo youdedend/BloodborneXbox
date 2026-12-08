@@ -558,7 +558,7 @@ bbx::d3d12::Status D3d12Session::Create(IUnknown* core_window, std::uint32_t win
         return impl.report.status;
     }
 
-    // Upload the smooth 512x512 anti-aliased R8_UNORM UI font atlas once at boot
+    // Upload the 1024x1024 anti-aliased R8_UNORM UI font atlas once at boot
     // (top-left 8x8 texels are solid white for rounded panels and UI chrome).
     {
         const std::vector<std::uint8_t> atlas = DecodeUiFontAtlas();
@@ -704,36 +704,46 @@ Hud D3d12Session::BuildReportHud() const {
     }
     const float width = hud.Width();
     const float height = hud.Height();
-    const float ui_scale = width >= 3000.0f ? 4.0f : (height >= 950.0f ? 2.25f : 1.75f);
+    const float ui_scale = HardwareBadgeScaleFor(width, height);
 
-    // When the 4K launcher background artwork is loaded, apply only a subtle
-    // translucent scrim so the artwork shines behind the frosted Apple glass card.
+    // When the 4K launcher artwork is loaded, use a restrained dark scrim so it
+    // remains visible without compromising the obsidian-and-brass UI contrast.
     if (impl.launcher_bg_uploaded || !impl.launcher_bg_rgba.empty()) {
-        hud.Panel(0.0f, 0.0f, width, height, HudColor{0.02f, 0.03f, 0.04f, 0.28f});
+        hud.Panel(0.0f, 0.0f, width, height, ThemeTokens::shadow);
     } else {
-        hud.Panel(0.0f, 0.0f, width, height, HudColor::AppleBg());
+        hud.Panel(0.0f, 0.0f, width, height, ThemeTokens::bg);
         hud.RoundedPanel(width * 0.14f, -height * 0.22f, width * 0.72f, height * 0.44f, height * 0.22f,
-                         HudColor{0.05f, 0.14f, 0.28f, 0.14f});
+                         ThemeTokens::ambient_crimson);
         hud.RoundedPanel(width * 0.24f, -height * 0.16f, width * 0.52f, height * 0.30f, height * 0.15f,
-                         HudColor{0.10f, 0.24f, 0.46f, 0.08f});
+                         ThemeTokens::ambient_gold);
     }
 
-    // Ultra-clean single-line hardware status bar anchored cleanly at the bottom edge.
-    const float bar_h = Hud::UiTextHeight(ui_scale) + ui_scale * 10.0f;
-    const float bar_y = height - bar_h - ui_scale * 7.0f;
+    // The compact hardware bar sits at the top safe edge, clear of the launcher
+    // footer and controller hint bar at the bottom.
+    const float bar_h = HardwareBadgeHeightForScale(ui_scale);
+    const float bar_y = height * kSafeFraction + HardwareBadgeTopOffsetForScale(ui_scale);
     std::string status = impl.report.console + "  |  D3D12 SM 6.4  |  " + impl.report.swapchain;
     if (!impl.report.selftest_ok) {
         status += "  |  GPU Self-Test Failed";
     }
-    const float text_w = Hud::UiTextWidth(status, ui_scale);
+    const float safe_width = width * (1.0f - 2.0f * kSafeFraction);
     const float text_h = Hud::UiTextHeight(ui_scale);
     const float pill_pad = ui_scale * 10.0f;
-    const float pill_w = std::min(width * 0.88f, text_w + pill_pad * 2.0f);
+    const float max_text_w = std::max(0.0f, safe_width - pill_pad * 2.0f);
+    while (!status.empty() && Hud::UiTextWidth(status, ui_scale) > max_text_w) {
+        if (status.size() > 3u) {
+            status = status.substr(0, status.size() - 4u) + "...";
+        } else {
+            status.pop_back();
+        }
+    }
+    const float text_w = Hud::UiTextWidth(status, ui_scale);
+    const float pill_w = text_w + pill_pad * 2.0f;
     const float pill_x = (width - pill_w) * 0.5f;
-    hud.RoundedPanel(pill_x, bar_y, pill_w, bar_h, bar_h * 0.5f,
-                     HudColor{0.10f, 0.10f, 0.11f, 0.72f});
+    hud.RoundedPanel(pill_x, bar_y, pill_w, bar_h, bar_h * 0.5f, ThemeTokens::surface);
+    hud.Hairline(pill_x + bar_h * 0.5f, bar_y, pill_w - bar_h, ThemeTokens::border);
     hud.UiText(pill_x + (pill_w - text_w) * 0.5f, bar_y + (bar_h - text_h) * 0.5f, ui_scale, status,
-               impl.report.selftest_ok ? HudColor::AppleSecondary() : HudColor::AppleOrange());
+               impl.report.selftest_ok ? ThemeTokens::text_muted : ThemeTokens::warning);
     return hud;
 }
 
@@ -868,8 +878,8 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         }
     }
     // Before the first guest flip, upload the 4K launcher background once and
-    // draw it gently dimmed behind the frosted Apple glass UI. Once Bloodborne
-    // presents frames, draw at full 1.0 brightness with optional RCAS sharpening.
+    // draw it dimmed behind the obsidian Yharnam UI. Once Bloodborne presents
+    // frames, draw at full 1.0 brightness with optional RCAS sharpening.
     if (!has_guest_frame && !impl.launcher_bg_uploaded && !impl.launcher_bg_rgba.empty()) {
         d3d12::Status bg_status = d3d12::Status::kUnavailable;
         {
@@ -898,7 +908,7 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     } else if (has_guest_frame) {
         status = impl.replay.DrawPresent(1.0f, 1.0f, 1.0f, sharp_upscale ? 0.75f : 0.0f);
     } else if (impl.launcher_bg_uploaded) {
-        status = impl.replay.DrawPresent(0.76f, 0.78f, 0.82f, 0.20f);
+        status = impl.replay.DrawPresent(0.78f, 0.73f, 0.66f, 0.20f);
     } else {
         status = impl.replay.DrawPresent(0.02f, 0.02f, 0.03f, 0.0f);
     }

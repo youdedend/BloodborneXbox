@@ -189,4 +189,18 @@ void ApplyRadialStickDeadzone(double x, double y, float inner, float outer,
     if (out_y != nullptr) *out_y = StickAxisToU8(sy);
 }
 
+void ApplyStickCameraOptions(std::uint8_t* x, std::uint8_t* y, float sensitivity,
+                             bool invert_x, bool invert_y) {
+    const double scale = static_cast<double>(std::clamp(sensitivity, 0.5f, 1.5f));
+    const auto apply = [scale](std::uint8_t* axis, bool invert) {
+        if (axis == nullptr) return;
+        double delta = static_cast<double>(*axis) - 127.5;
+        if (invert) delta = -delta;
+        const double value = 127.5 + delta * scale;
+        *axis = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(value)), 0, 255));
+    };
+    apply(x, invert_x);
+    apply(y, invert_y);
+}
+
 }  // namespace bbx::platform

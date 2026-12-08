@@ -37,6 +37,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -85,7 +86,8 @@ struct Session {
     bbx::platform::LauncherModel model;
     bbx::platform::Chords chords;
     bbx::platform::VirtualKeyboard keyboard;
-    int launcher_tab = 0;  // 0 = PLAY, 1 = SETTINGS, 2 = STORAGE
+    int launcher_tab = 0;  // Home, Display, Audio/Input, Gameplay, Stability, Storage, Debug
+    std::size_t debug_log_scroll = 0; // 0 follows newest; increasing scrolls back through the log tail
     bool keyboard_open = false;
     bool quit = false;
     bool start_requested = false;
@@ -115,6 +117,7 @@ struct Session {
 
     // In-game L3+R3 Quick Menu & guest IME text-entry overlay state.
     bool quick_menu_open = false;
+    bool debug_overlay_open = false;
     std::size_t quick_menu_selected = 0;
     bool ime_open = false;
     std::string ime_label;
@@ -132,6 +135,7 @@ struct Session {
     // Why the display is not up, in plain English. Mirrored into g_display_fault
     // (a static pointer) for the 1 Hz gate line.
     std::string display_fault;
+    float present_call_ms = 0.0f; // CPU time spent in the host Present call (Debug telemetry)
 };
 
 Session g_session;
@@ -227,6 +231,31 @@ void ApplyCpuPartition(std::uint32_t reserve_os_cores, std::uint32_t guest_max_c
             static_cast<unsigned>(part.guest_cores),
             static_cast<unsigned>(guest_max_cores),
             static_cast<unsigned>(reserve_os_cores));
+    }
+}
+
+void ApplyXboxResourceCaps(bool pin_caller_as_ui, bool log_result) {
+    auto& model = g_session.model;
+    model.reserve_os_cores = std::clamp(model.reserve_os_cores, 0, 4);
+    model.guest_max_cores = std::clamp(model.guest_max_cores, 1, 64);
+    model.max_cp_backlog = std::clamp(model.max_cp_backlog, 1, 16);
+    model.max_present_ms_abort = std::clamp(model.max_present_ms_abort, 600, 10000);
+    g_xbox_reserve_os_cores = static_cast<std::uint32_t>(model.reserve_os_cores);
+    g_xbox_guest_max_cores = static_cast<std::uint32_t>(model.guest_max_cores);
+    g_xbox_max_cp_backlog = static_cast<std::uint32_t>(model.max_cp_backlog);
+    g_xbox_max_present_ms_abort = static_cast<std::uint64_t>(model.max_present_ms_abort);
+
+    ApplyCpuPartition(g_xbox_reserve_os_cores, g_xbox_guest_max_cores,
+                      pin_caller_as_ui, log_result);
+    bbx::bridge::SetMaxCpBacklog(g_xbox_max_cp_backlog);
+    g_present_tripwire.Configure(g_xbox_max_present_ms_abort);
+    if (log_result) {
+        bbx::platform::LogMirroredMessage(
+            bbx::platform::Level::kInfo,
+            "xbox caps: max_cp_backlog=%u max_present_ms_abort=%llu ms "
+            "(warn=500 ms cooldown=50 ms, 2x>1000 ms abort)",
+            static_cast<unsigned>(g_xbox_max_cp_backlog),
+            static_cast<unsigned long long>(g_xbox_max_present_ms_abort));
     }
 }
 
@@ -1099,7 +1128,42 @@ void SyncBridgeSettings() {
     cfg.fov_scale = static_cast<float>(g_session.model.fov_percent) / 100.0f;
     cfg.camera_distance_scale = static_cast<float>(g_session.model.camera_distance_percent) / 100.0f;
     cfg.stick_deadzone = static_cast<float>(g_session.model.stick_deadzone_percent) / 100.0f;
+    cfg.camera_sensitivity_percent = g_session.model.camera_sensitivity_percent;
+    cfg.invert_camera_x = g_session.model.invert_camera_x;
+    cfg.invert_camera_y = g_session.model.invert_camera_y;
+    cfg.master_volume_percent = g_session.model.master_volume_percent;
     bbx::bridge::ApplyConsoleSettings(cfg);
+}
+
+void ApplySafeSeriesSDefaults() {
+    g_session.model.fps_cap = 30;
+    g_session.model.render_res_mode = 1;  // 900p internal render on Series S
+    g_session.model.vsync = true;
+    g_session.model.allow_tearing = false;
+    g_session.model.perf_hud = false;
+    g_session.model.sharp_upscale = true;
+    g_session.model.performance_mode = true;
+    g_session.model.ssao = false;
+    g_session.model.anti_alias = true;
+    g_session.model.dynamic_shadows = false;
+    g_session.model.shadow_resolution = 1;
+    g_session.model.lod_bias = 1;
+    g_session.model.chromatic_aberration = false;
+    g_session.model.motion_blur = false;
+    g_session.model.depth_of_field = false;
+    g_session.model.vignette = false;
+    g_session.model.fov_percent = 100;
+    g_session.model.camera_distance_percent = 100;
+    g_session.model.stick_deadzone_percent = 10;
+    g_session.model.camera_sensitivity_percent = 100;
+    g_session.model.invert_camera_x = false;
+    g_session.model.invert_camera_y = false;
+    g_session.model.master_volume_percent = 100;
+    g_session.model.reserve_os_cores = static_cast<int>(bbx::core::kDefaultReserveOsCores);
+    g_session.model.guest_max_cores = static_cast<int>(bbx::core::kDefaultGuestMaxCores);
+    g_session.model.max_cp_backlog = static_cast<int>(bbx::core::kDefaultMaxCpBacklog);
+    g_session.model.max_present_ms_abort =
+        static_cast<int>(bbx::core::kDefaultMaxPresentMsAbort);
 }
 
 void LoadHunterName() {
@@ -1177,6 +1241,28 @@ void SaveLayoutSettings() {
                                 std::to_string(g_session.model.camera_distance_percent));
     (void)bbx::platform::IniSet(g_session.ini_text, "controls", "stick_deadzone_percent",
                                 std::to_string(g_session.model.stick_deadzone_percent));
+    (void)bbx::platform::IniSet(g_session.ini_text, "controls", "camera_sensitivity_percent",
+                                std::to_string(g_session.model.camera_sensitivity_percent));
+    (void)bbx::platform::IniSet(g_session.ini_text, "controls", "invert_camera_x",
+                                g_session.model.invert_camera_x ? "1" : "0");
+    (void)bbx::platform::IniSet(g_session.ini_text, "controls", "invert_camera_y",
+                                g_session.model.invert_camera_y ? "1" : "0");
+    (void)bbx::platform::IniSet(g_session.ini_text, "audio", "master_volume_percent",
+                                std::to_string(g_session.model.master_volume_percent));
+    (void)bbx::platform::IniSet(g_session.ini_text, "xbox", "reserve_os_cores",
+                                std::to_string(g_session.model.reserve_os_cores));
+    (void)bbx::platform::IniSet(g_session.ini_text, "xbox", "guest_max_cores",
+                                std::to_string(g_session.model.guest_max_cores));
+    (void)bbx::platform::IniSet(g_session.ini_text, "xbox", "max_cp_backlog",
+                                std::to_string(g_session.model.max_cp_backlog));
+    (void)bbx::platform::IniSet(g_session.ini_text, "xbox", "max_present_ms_abort",
+                                std::to_string(g_session.model.max_present_ms_abort));
+    (void)bbx::platform::IniSet(g_session.ini_text, "debug", "telemetry_visible",
+                                g_session.model.telemetry_visible ? "1" : "0");
+    (void)bbx::platform::IniSet(g_session.ini_text, "debug", "verbose_logging",
+                                g_session.model.verbose_logging ? "1" : "0");
+    (void)bbx::platform::IniSet(g_session.ini_text, "debug", "safe_mode_next_boot",
+                                g_session.model.safe_mode_next_boot ? "1" : "0");
     g_session.ini = bbx::platform::ParseIni(g_session.ini_text);
     if (!bbx::platform::WriteText(path, g_session.ini_text)) {
         bbx::platform::LogMessage(bbx::platform::Level::kWarn, "could not write %s", path.c_str());
@@ -1340,6 +1426,7 @@ enum class UsbTaskKind {
     kSyncCacheFromUsb,
     kBackupSavesToUsb,
     kRestoreSavesFromUsb,
+    kExportDiagnostics,
 };
 
 void StartUsbTask(UsbTaskKind kind) {
@@ -1402,6 +1489,7 @@ void StartUsbTask(UsbTaskKind kind) {
     case UsbTaskKind::kSyncCacheFromUsb: label = "Importing shader cache from USB..."; break;
     case UsbTaskKind::kBackupSavesToUsb: label = "Backing up saves and logs to USB..."; break;
     case UsbTaskKind::kRestoreSavesFromUsb: label = "Restoring saves from USB backup..."; break;
+    case UsbTaskKind::kExportDiagnostics: label = "Exporting diagnostics to USB..."; break;
     }
 
     g_session.usb_sync_running = true;
@@ -1436,6 +1524,9 @@ void StartUsbTask(UsbTaskKind kind) {
                 break;
             case UsbTaskKind::kRestoreSavesFromUsb:
                 ok = bbx::platform::RestoreSavesFromUsb(usb_root, data_dir, &detail);
+                break;
+            case UsbTaskKind::kExportDiagnostics:
+                ok = bbx::platform::ExportDiagnosticsToUsb(local_state, usb_root, &detail);
                 break;
             }
             g_session.usb_sync_ok = ok;
@@ -1589,69 +1680,199 @@ void PollDumpPick() {
     }
 }
 
-int LauncherTabForAction(bbx::platform::Action action) {
-    using bbx::platform::Action;
-    switch (action) {
-    case Action::kStartGame:
-    case Action::kContinueUnpatched:
-    case Action::kPrecompile:
-    case Action::kPickDump:
-    case Action::kPickPatch:
-    case Action::kTogglePatch:
-    case Action::kQuit:
-        return 0;  // PLAY
-    case Action::kToggleFpsCap:
-    case Action::kCycleResolution:
-    case Action::kToggleVsync:
-    case Action::kToggleSharpUpscale:
-    case Action::kTogglePerformanceMode:
-    case Action::kCycleShadowRes:
-    case Action::kToggleSkipLogos:
-    case Action::kToggleEnhancements:
-    case Action::kCycleDeadzone:
-    case Action::kTogglePerfHud:
-        return 1;  // SETTINGS
-    default:
-        return 2;  // STORAGE
-    }
-}
-
 void MoveInTab(int delta) {
-    const std::size_t count = g_session.model.items.size();
-    if (count == 0) return;
-    std::vector<std::size_t> tab_indices;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (LauncherTabForAction(g_session.model.items[i].action) == g_session.launcher_tab &&
-            g_session.model.items[i].enabled) {
-            tab_indices.push_back(i);
-        }
-    }
-    if (tab_indices.empty()) {
-        g_session.model.Move(delta);
-        return;
-    }
-    std::size_t pos = 0;
-    for (std::size_t j = 0; j < tab_indices.size(); ++j) {
-        if (tab_indices[j] == g_session.model.selected) {
-            pos = j;
-            break;
-        }
-    }
-    const std::size_t n = tab_indices.size();
-    const std::size_t next = delta >= 0 ? (pos + 1) % n : (pos + n - 1) % n;
-    g_session.model.selected = tab_indices[next];
+    g_session.model.MoveInTab(static_cast<bbx::platform::LauncherTab>(g_session.launcher_tab), delta);
 }
 
 void SwitchTab(int delta) {
-    g_session.launcher_tab = (g_session.launcher_tab + delta + 3) % 3;
-    const std::size_t count = g_session.model.items.size();
-    for (std::size_t i = 0; i < count; ++i) {
-        if (LauncherTabForAction(g_session.model.items[i].action) == g_session.launcher_tab &&
-            g_session.model.items[i].enabled) {
-            g_session.model.selected = i;
-            return;
-        }
+    g_session.launcher_tab = (g_session.launcher_tab + delta + bbx::platform::kLauncherTabCount) %
+                             bbx::platform::kLauncherTabCount;
+    (void)g_session.model.SelectTab(static_cast<bbx::platform::LauncherTab>(g_session.launcher_tab));
+}
+
+void SaveHunterName() {
+    std::string name = g_session.keyboard.Text();
+    if (name.size() > 16u) name.resize(16u);
+    g_session.model.hunter_name = name;
+    bbx::platform::LogF("hunter name: \"%s\"", name.c_str());
+    if (!bbx::platform::WriteText(bbx::platform::Local("hunter-name.txt"), name)) {
+        bbx::platform::LogMessage(bbx::platform::Level::kWarn, "could not write hunter-name.txt");
     }
+    g_session.keyboard_open = false;
+    RefreshLauncher();
+}
+
+void OpenHunterNameKeyboard() {
+    g_session.keyboard_open = true;
+    g_session.keyboard.Reset(g_session.model.hunter_name);
+}
+
+void ScrollDebugLog(int direction) {
+    std::vector<std::string> lines = bbx::platform::LogRecentLines();
+    if (lines.size() > 50u) lines.erase(lines.begin(), lines.end() - 50);
+    constexpr std::size_t kVisibleLogLines = 7u;
+    const std::size_t max_scroll = lines.size() > kVisibleLogLines ? lines.size() - kVisibleLogLines : 0u;
+    if (direction < 0) {
+        if (g_session.debug_log_scroll > 0) --g_session.debug_log_scroll;
+    } else if (g_session.debug_log_scroll < max_scroll) {
+        ++g_session.debug_log_scroll;
+    }
+}
+
+bool ApplySettingAdjustment(bbx::platform::Action action, int direction) {
+    using bbx::platform::Action;
+    auto& model = g_session.model;
+    const int step = direction < 0 ? -1 : 1;
+    bool changed = false;
+    bool bridge_changed = false;
+    switch (action) {
+    case Action::kToggleFpsCap:
+        model.fps_cap = model.fps_cap >= 60 ? 30 : 60;
+        bridge_changed = changed = true;
+        break;
+    case Action::kCycleResolution:
+        model.render_res_mode = (model.render_res_mode + step + 4) % 4;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleVsync:
+        model.vsync = !model.vsync;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleSharpUpscale:
+        model.sharp_upscale = !model.sharp_upscale;
+        changed = true;
+        break;
+    case Action::kTogglePerformanceMode:
+        model.performance_mode = !model.performance_mode;
+        bridge_changed = changed = true;
+        break;
+    case Action::kCycleShadowRes:
+        model.shadow_resolution = (model.shadow_resolution + step + 4) % 4;
+        bridge_changed = changed = true;
+        break;
+    case Action::kTogglePerfHud:
+        model.perf_hud = !model.perf_hud;
+        changed = true;
+        break;
+    case Action::kToggleSkipLogos:
+        model.skip_logos = !model.skip_logos;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleEnhancements:
+        model.enhancements = !model.enhancements;
+        bridge_changed = changed = true;
+        break;
+    case Action::kCycleDeadzone: {
+        int next = model.stick_deadzone_percent + step * 5;
+        if (next < 0) next = 20;
+        if (next > 20) next = 0;
+        model.stick_deadzone_percent = next;
+        bridge_changed = changed = true;
+        break;
+    }
+    case Action::kToggleAutoBackup:
+        model.auto_backup_saves = !model.auto_backup_saves;
+        changed = true;
+        break;
+    case Action::kToggleMods:
+        model.mods_enabled = !model.mods_enabled;
+        changed = true;
+        break;
+    case Action::kCycleMasterVolume: {
+        const int next = std::clamp(model.master_volume_percent + step * 10, 0, 100);
+        changed = next != model.master_volume_percent;
+        model.master_volume_percent = next;
+        bridge_changed = changed;
+        break;
+    }
+    case Action::kCycleCameraSensitivity: {
+        const int next = std::clamp(model.camera_sensitivity_percent + step * 25, 50, 150);
+        changed = next != model.camera_sensitivity_percent;
+        model.camera_sensitivity_percent = next;
+        bridge_changed = changed;
+        break;
+    }
+    case Action::kCycleCameraFov: {
+        int next = model.fov_percent + step * 5;
+        if (next < 100) next = 125;
+        if (next > 125) next = 100;
+        changed = next != model.fov_percent;
+        model.fov_percent = next;
+        bridge_changed = changed;
+        break;
+    }
+    case Action::kCycleCameraDistance: {
+        int next = model.camera_distance_percent + step * 10;
+        if (next < 90) next = 130;
+        if (next > 130) next = 90;
+        changed = next != model.camera_distance_percent;
+        model.camera_distance_percent = next;
+        bridge_changed = changed;
+        break;
+    }
+    case Action::kToggleInvertCameraX:
+        model.invert_camera_x = !model.invert_camera_x;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleInvertCameraY:
+        model.invert_camera_y = !model.invert_camera_y;
+        bridge_changed = changed = true;
+        break;
+    case Action::kCycleLodBias:
+        if (step > 0) model.lod_bias = model.lod_bias >= 2 ? -2 : model.lod_bias + 1;
+        else model.lod_bias = model.lod_bias <= -2 ? 2 : model.lod_bias - 1;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleSsao:
+        model.ssao = !model.ssao;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleAntiAlias:
+        model.anti_alias = !model.anti_alias;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleDynamicShadows:
+        model.dynamic_shadows = !model.dynamic_shadows;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleChromaticAberration:
+        model.chromatic_aberration = !model.chromatic_aberration;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleMotionBlur:
+        model.motion_blur = !model.motion_blur;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleDepthOfField:
+        model.depth_of_field = !model.depth_of_field;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleVignette:
+        model.vignette = !model.vignette;
+        bridge_changed = changed = true;
+        break;
+    case Action::kToggleTelemetry:
+        model.telemetry_visible = !model.telemetry_visible;
+        changed = true;
+        break;
+    case Action::kToggleVerboseLogging:
+        model.verbose_logging = !model.verbose_logging;
+        bbx::platform::LogSetLevel(model.verbose_logging ? bbx::platform::Level::kDebug
+                                                       : bbx::platform::Level::kInfo);
+        changed = true;
+        break;
+    case Action::kToggleSafeModeNextBoot:
+        model.safe_mode_next_boot = !model.safe_mode_next_boot;
+        changed = true;
+        break;
+    default:
+        return false;
+    }
+    if (!changed) return true;  // a bounded setting at its end still consumes the D-pad input
+    if (bridge_changed) SyncBridgeSettings();
+    SaveLayoutSettings();
+    RefreshLauncher();
+    return true;
 }
 
 void OnAction(PadAction action) {
@@ -1662,30 +1883,11 @@ void OnAction(PadAction action) {
         case PadAction::kNavigateLeft: g_session.keyboard.Move(-1, 0); return;
         case PadAction::kNavigateRight: g_session.keyboard.Move(1, 0); return;
         case PadAction::kConfirm:
-            if (!g_session.keyboard.Accept()) {
-                std::string name = g_session.keyboard.Text();
-                if (name.size() > 16u) name.resize(16u);
-                g_session.model.hunter_name = name;
-                bbx::platform::LogF("hunter name: \"%s\"", name.c_str());
-                if (!bbx::platform::WriteText(bbx::platform::Local("hunter-name.txt"), name)) {
-                    bbx::platform::LogMessage(bbx::platform::Level::kWarn, "could not write hunter-name.txt");
-                }
-                g_session.keyboard_open = false;
-                RefreshLauncher();
-            }
+            if (!g_session.keyboard.Accept()) SaveHunterName();
             return;
-        case PadAction::kMenu: {
-            std::string name = g_session.keyboard.Text();
-            if (name.size() > 16u) name.resize(16u);
-            g_session.model.hunter_name = name;
-            bbx::platform::LogF("hunter name: \"%s\"", name.c_str());
-            if (!bbx::platform::WriteText(bbx::platform::Local("hunter-name.txt"), name)) {
-                bbx::platform::LogMessage(bbx::platform::Level::kWarn, "could not write hunter-name.txt");
-            }
-            g_session.keyboard_open = false;
-            RefreshLauncher();
+        case PadAction::kMenu:
+            SaveHunterName();
             return;
-        }
         case PadAction::kPersonalEffects:
             g_session.keyboard_open = false;
             RefreshLauncher();
@@ -1707,14 +1909,19 @@ void OnAction(PadAction action) {
         MoveInTab(1);
         return;
     case PadAction::kNavigateLeft:
-        SwitchTab(-1);
+    case PadAction::kNavigateRight: {
+        const int direction = action == PadAction::kNavigateLeft ? -1 : 1;
+        if (g_session.launcher_tab == static_cast<int>(bbx::platform::LauncherTab::kDebug)) {
+            ScrollDebugLog(direction);
+            return;
+        }
+        const auto* current = g_session.model.Current();
+        if (current && ApplySettingAdjustment(current->action, direction)) return;
+        SwitchTab(direction);
         return;
-    case PadAction::kNavigateRight:
-        SwitchTab(1);
-        return;
+    }
     case PadAction::kMenu:
-        g_session.keyboard_open = true;
-        g_session.keyboard.Reset(g_session.model.hunter_name);
+        OpenHunterNameKeyboard();
         return;
     case PadAction::kOpenPcSettings:
         bbx::platform::LogF("PC settings menu requested (L3+R3)");
@@ -1734,6 +1941,7 @@ void OnAction(PadAction action) {
             Steps().SelectionAccepted(bbx::platform::ActionName(selected));
         }
         bbx::platform::LogF("launcher: %s", bbx::platform::ActionName(selected));
+        if (ApplySettingAdjustment(selected, 1)) return;
         switch (selected) {
         case bbx::platform::Action::kPickDump: PickDump(false); return;
         case bbx::platform::Action::kPickPatch: PickDump(true); return;
@@ -1745,97 +1953,32 @@ void OnAction(PadAction action) {
             SaveLayoutSettings();
             RefreshLauncher(/*probe_storage=*/true);
             return;
-        case bbx::platform::Action::kToggleMods:
-            g_session.model.mods_enabled = !g_session.model.mods_enabled;
-            bbx::platform::LogF("mods overlay %s", g_session.model.mods_enabled ? "on" : "off");
-            SaveLayoutSettings();
-            RefreshLauncher();
+        case bbx::platform::Action::kEditHunterName:
+            OpenHunterNameKeyboard();
             return;
-        case bbx::platform::Action::kToggleFpsCap:
-            g_session.model.fps_cap = (g_session.model.fps_cap >= 60) ? 30 : 60;
+        case bbx::platform::Action::kResetSafeSeriesSDefaults:
+            ApplySafeSeriesSDefaults();
+            ApplyXboxResourceCaps(/*pin_caller_as_ui=*/true, /*log_result=*/true);
             SyncBridgeSettings();
-            bbx::platform::LogF("video: fps_cap=%d", g_session.model.fps_cap);
             SaveLayoutSettings();
+            g_session.model.status_banner =
+                "Safe Series S profile applied: CPU/queue/present caps, 30 FPS, 900p, VSync and conservative effects.";
             RefreshLauncher();
             return;
-        case bbx::platform::Action::kCycleResolution:
-            g_session.model.render_res_mode = (g_session.model.render_res_mode + 1) % 4;
-            SyncBridgeSettings();
-            bbx::platform::LogF("video: render_res=%dx%d",
-                                RenderWidthForMode(g_session.model.render_res_mode),
-                                RenderHeightForMode(g_session.model.render_res_mode));
-            SaveLayoutSettings();
+        case bbx::platform::Action::kOpenDebugMenu:
+            g_session.launcher_tab = static_cast<int>(bbx::platform::LauncherTab::kDebug);
+            SwitchTab(0);
+            return;
+        case bbx::platform::Action::kFlushLogs:
+            bbx::platform::LogFlush();
+            g_session.model.status_banner = "Logs flushed to LocalState and the active USB mirror.";
             RefreshLauncher();
             return;
-        case bbx::platform::Action::kToggleVsync:
-            g_session.model.vsync = !g_session.model.vsync;
-            SyncBridgeSettings();
-            bbx::platform::LogF("video: vsync=%s", g_session.model.vsync ? "on" : "off");
-            SaveLayoutSettings();
-            RefreshLauncher();
+        case bbx::platform::Action::kExportDiagnostics:
+            StartUsbTask(UsbTaskKind::kExportDiagnostics);
             return;
-        case bbx::platform::Action::kToggleSharpUpscale:
-            g_session.model.sharp_upscale = !g_session.model.sharp_upscale;
-            bbx::platform::LogF("video: sharp_upscale=%s", g_session.model.sharp_upscale ? "on" : "off");
-            SaveLayoutSettings();
-            RefreshLauncher();
-            return;
-        case bbx::platform::Action::kTogglePerformanceMode:
-            g_session.model.performance_mode = !g_session.model.performance_mode;
-            SyncBridgeSettings();
-            bbx::platform::LogF("graphics: performance_mode=%s",
-                                g_session.model.performance_mode ? "on" : "off");
-            SaveLayoutSettings();
-            RefreshLauncher();
-            return;
-        case bbx::platform::Action::kCycleShadowRes:
-            g_session.model.shadow_resolution = (g_session.model.shadow_resolution + 1) % 4;
-            SyncBridgeSettings();
-            bbx::platform::LogF("graphics: shadow_resolution=%s",
-                                ShadowResLabel(g_session.model.shadow_resolution));
-            SaveLayoutSettings();
-            RefreshLauncher();
-            return;
-        case bbx::platform::Action::kTogglePerfHud:
-            g_session.model.perf_hud = !g_session.model.perf_hud;
-            bbx::platform::LogF("video: perf_hud=%s", g_session.model.perf_hud ? "on" : "off");
-            SaveLayoutSettings();
-            RefreshLauncher();
-            return;
-        case bbx::platform::Action::kToggleSkipLogos:
-            g_session.model.skip_logos = !g_session.model.skip_logos;
-            SyncBridgeSettings();
-            bbx::platform::LogF("gameplay: skip_logos=%s", g_session.model.skip_logos ? "on" : "off");
-            SaveLayoutSettings();
-            RefreshLauncher();
-            return;
-        case bbx::platform::Action::kToggleEnhancements:
-            g_session.model.enhancements = !g_session.model.enhancements;
-            SyncBridgeSettings();
-            bbx::platform::LogF("gameplay: enhancements=%s",
-                                g_session.model.enhancements ? "on" : "off");
-            SaveLayoutSettings();
-            RefreshLauncher();
-            return;
-        case bbx::platform::Action::kCycleDeadzone: {
-            const int next = ((g_session.model.stick_deadzone_percent / 5) + 1) % 5;
-            g_session.model.stick_deadzone_percent = next * 5;
-            SyncBridgeSettings();
-            bbx::platform::LogF("controls: stick_deadzone_percent=%d",
-                                g_session.model.stick_deadzone_percent);
-            SaveLayoutSettings();
-            RefreshLauncher();
-            return;
-        }
-        case bbx::platform::Action::kToggleAutoBackup:
-            g_session.model.auto_backup_saves = !g_session.model.auto_backup_saves;
-            bbx::platform::LogF("gameplay: auto_backup_saves=%s",
-                                g_session.model.auto_backup_saves ? "on" : "off");
-            SaveLayoutSettings();
-            RefreshLauncher();
-            return;
-        case bbx::platform::Action::kPrecompile:
-            StartShaderBake(/*start_after=*/false, /*force_rebuild=*/g_session.model.cache_current);
+        case bbx::platform::Action::kBackupSavesToUsb:
+            StartUsbTask(UsbTaskKind::kBackupSavesToUsb);
             return;
         case bbx::platform::Action::kSyncCacheToUsb:
             StartUsbTask(UsbTaskKind::kSyncCacheToUsb);
@@ -1843,11 +1986,11 @@ void OnAction(PadAction action) {
         case bbx::platform::Action::kSyncCacheFromUsb:
             StartUsbTask(UsbTaskKind::kSyncCacheFromUsb);
             return;
-        case bbx::platform::Action::kBackupSavesToUsb:
-            StartUsbTask(UsbTaskKind::kBackupSavesToUsb);
-            return;
         case bbx::platform::Action::kRestoreSavesFromUsb:
             StartUsbTask(UsbTaskKind::kRestoreSavesFromUsb);
+            return;
+        case bbx::platform::Action::kPrecompile:
+            StartShaderBake(/*start_after=*/false, /*force_rebuild=*/g_session.model.cache_current);
             return;
         case bbx::platform::Action::kMemorySelfTest: {
             const bbx::platform::SelfTestResult result =
@@ -1866,13 +2009,16 @@ void OnAction(PadAction action) {
             g_session.start_force_unverified = true;
             g_session.start_requested = true;
             return;
-        case bbx::platform::Action::kQuit: g_session.quit = true; return;
-        default: return;
+        case bbx::platform::Action::kQuit:
+            g_session.quit = true;
+            return;
+        default:
+            return;
         }
     }
     case PadAction::kCancel:
-        if (g_session.launcher_tab != 0) {
-            g_session.launcher_tab = 0;
+        if (g_session.launcher_tab != static_cast<int>(bbx::platform::LauncherTab::kPlay)) {
+            g_session.launcher_tab = static_cast<int>(bbx::platform::LauncherTab::kPlay);
             SwitchTab(0);
         }
         return;
@@ -1924,6 +2070,19 @@ std::string TruncateLabel(const std::string& s, std::size_t max_chars) {
     return s.substr(0, max_chars - 3) + "...";
 }
 
+std::string FitTextToWidth(const std::string& text, float scale, float max_width) {
+    if (max_width <= 0.0f) return {};
+    std::string fitted = text;
+    while (!fitted.empty() && bbx::platform::Hud::UiTextWidth(fitted, scale) > max_width) {
+        if (fitted.size() > 3u) {
+            fitted = fitted.substr(0, fitted.size() - 4u) + "...";
+        } else {
+            fitted.pop_back();
+        }
+    }
+    return fitted;
+}
+
 bool IsOnValue(const std::string& v) {
     return v == "on" || v == "ON" || v == "On";
 }
@@ -1932,7 +2091,7 @@ bool IsOffValue(const std::string& v) {
     return v == "off" || v == "OFF" || v == "Off";
 }
 
-void DrawAppleKeyboard(bbx::platform::Hud& hud, float x, float y, float inner_w, float u,
+void DrawVirtualKeyboard(bbx::platform::Hud& hud, float x, float y, float inner_w, float u,
                        const bbx::platform::VirtualKeyboard& kb, const std::string& title,
                        const std::string& displayed_text, const std::string& footer_hint) {
     using bbx::platform::Hud;
@@ -1941,16 +2100,16 @@ void DrawAppleKeyboard(bbx::platform::Hud& hud, float x, float y, float inner_w,
     const float body_s = u * 2.5f;
     const float small_s = u * 2.0f;
 
-    hud.UiText(x, y, title_s, title, HudColor::AppleLabel());
+    hud.UiText(x, y, title_s, title, ThemeTokens::text_primary);
     y += Hud::UiTextHeight(title_s) + u * 10.0f;
 
     // Rounded text input well.
     const float field_h = Hud::UiTextHeight(body_s) + u * 16.0f;
-    hud.RoundedPanel(x, y, inner_w, field_h, u * 8.0f, HudColor::AppleSegmentTrack());
-    hud.Hairline(x + u * 8.0f, y, inner_w - u * 16.0f, HudColor::AppleHairline());
+    hud.RoundedPanel(x, y, inner_w, field_h, u * 8.0f, ThemeTokens::surface_track);
+    hud.Hairline(x + u * 8.0f, y, inner_w - u * 16.0f, ThemeTokens::border);
     const std::string field_str = displayed_text + "_";
     hud.UiText(x + u * 12.0f, y + (field_h - Hud::UiTextHeight(body_s)) * 0.5f, body_s, field_str,
-               HudColor::AppleLabel());
+               ThemeTokens::text_primary);
     y += field_h + u * 12.0f;
 
     const float key_gap = u * 4.0f;
@@ -1964,25 +2123,357 @@ void DrawAppleKeyboard(bbx::platform::Hud& hud, float x, float y, float inner_w,
                 const bool cur = (row == kb.CursorRow() && col == kb.CursorColumn());
                 const float kx = x + static_cast<float>(col) * (key_w + key_gap);
                 hud.RoundedPanel(kx, y, key_w, key_h, u * 5.0f,
-                                 cur ? HudColor::AppleBlue() : HudColor::AppleSurfaceElevated());
+                                 cur ? ThemeTokens::accent_deep : ThemeTokens::surface_elevated);
                 const std::string ch(1, raw[col]);
                 const float cw = Hud::UiTextWidth(ch, body_s);
                 hud.UiText(kx + (key_w - cw) * 0.5f,
                            y + (key_h - Hud::UiTextHeight(body_s)) * 0.5f, body_s, ch,
-                           HudColor::AppleLabel());
+                           ThemeTokens::text_primary);
             }
         } else {
             const bool cur = (row == kb.CursorRow());
             hud.RoundedPanel(x, y, inner_w, key_h, u * 6.0f,
-                             cur ? HudColor::AppleBlue() : HudColor::AppleSurfaceElevated());
+                             cur ? ThemeTokens::accent_deep : ThemeTokens::surface_elevated);
             const float tw = Hud::UiTextWidth(raw, body_s);
             hud.UiText(x + (inner_w - tw) * 0.5f, y + (key_h - Hud::UiTextHeight(body_s)) * 0.5f,
-                       body_s, raw, HudColor::AppleLabel());
+                       body_s, raw, ThemeTokens::text_primary);
         }
         y += key_h + key_gap;
     }
     y += u * 6.0f;
-    hud.UiText(x, y, small_s, footer_hint, HudColor::AppleSecondary());
+    hud.UiText(x, y, small_s, footer_hint, ThemeTokens::text_muted);
+}
+
+float DrawControllerHint(bbx::platform::Hud& hud, float x, float y, float u,
+                         const char* glyph, const char* label) {
+    const float size = u * 24.0f;
+    const std::string key = glyph != nullptr ? glyph : "";
+    hud.ButtonGlyph(x, y, size, key);
+    const float glyph_w = key.size() == 1u ? size : size * 1.52f;
+    const float text_scale = u * 1.8f;
+    const float text_y = y + (size - bbx::platform::Hud::UiTextHeight(text_scale)) * 0.5f;
+    x += glyph_w + u * 7.0f;
+    hud.UiText(x, text_y, text_scale, label != nullptr ? label : "",
+               bbx::platform::ThemeTokens::text_muted);
+    return x + bbx::platform::Hud::UiTextWidth(label != nullptr ? label : "", text_scale) + u * 18.0f;
+}
+
+void DrawLauncherTabs(bbx::platform::Hud& hud, float x, float y, float width, float height,
+                      float u, float text_scale, int active_tab) {
+    static constexpr const char* kTabs[bbx::platform::kLauncherTabCount] = {
+        "Home", "Display", "Audio", "QoL", "Stability", "Storage", "Debug"};
+    hud.RoundedPanel(x, y, width, height, u * 10.0f, bbx::platform::ThemeTokens::surface_track);
+    const float inset = u * 3.0f;
+    const float tab_w = (width - inset * 2.0f) / static_cast<float>(bbx::platform::kLauncherTabCount);
+    for (int i = 0; i < bbx::platform::kLauncherTabCount; ++i) {
+        const float tx = x + inset + tab_w * static_cast<float>(i);
+        const bool active = i == active_tab;
+        if (active) {
+            hud.RoundedPanel(tx, y + inset, tab_w, height - inset * 2.0f, u * 7.0f,
+                             bbx::platform::ThemeTokens::surface_selected);
+            hud.Rect(tx + u * 14.0f, y + height - inset - u * 2.0f,
+                     std::max(u * 18.0f, tab_w - u * 28.0f), u * 2.0f,
+                     bbx::platform::ThemeTokens::accent);
+        }
+        const float tw = bbx::platform::Hud::UiTextWidth(kTabs[i], text_scale);
+        const float th = bbx::platform::Hud::UiTextHeight(text_scale);
+        hud.UiText(tx + (tab_w - tw) * 0.5f, y + (height - th) * 0.5f,
+                   text_scale, kTabs[i], active ? bbx::platform::ThemeTokens::text_primary
+                                                : bbx::platform::ThemeTokens::text_muted);
+    }
+}
+
+const char* LauncherSectionTitle(bbx::platform::LauncherTab tab) {
+    using bbx::platform::LauncherTab;
+    switch (tab) {
+    case LauncherTab::kPlay: return "HOME / HUNTER'S DREAM";
+    case LauncherTab::kDisplay: return "DISPLAY & PERFORMANCE";
+    case LauncherTab::kInput: return "AUDIO & INPUT";
+    case LauncherTab::kGameplay: return "BLOODBORNE QUALITY OF LIFE";
+    case LauncherTab::kStability: return "XBOX STABILITY & RESOURCE CAPS";
+    case LauncherTab::kStorage: return "STORAGE & LOGS";
+    case LauncherTab::kDebug: return "XBOX DEBUG";
+    }
+    return "HOME";
+}
+
+std::string LatestLogLineContaining(const std::vector<std::string>& lines, const char* word) {
+    std::string needle = word != nullptr ? word : "";
+    std::transform(needle.begin(), needle.end(), needle.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+        std::string lower = *it;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower.find(needle) != std::string::npos) return TruncateLabel(*it, 74u);
+    }
+    return "not reported in recent log tail";
+}
+
+void DrawLauncherItemRow(bbx::platform::Hud& hud, const bbx::platform::Item& item,
+                         float x, float y, float width, float row_h, float u, float body_s,
+                         bool selected, bool primary, bool show_run_hint = false) {
+    using bbx::platform::Hud;
+    using bbx::platform::HudColor;
+    using bbx::platform::ThemeTokens;
+    if (selected) {
+        const HudColor fill = primary ? ThemeTokens::accent_deep
+                                      : (item.dangerous ? ThemeTokens::danger_soft
+                                                        : ThemeTokens::accent_soft);
+        hud.RoundedPanel(x + u * 5.0f, y + u * 2.0f, width - u * 10.0f,
+                         row_h - u * 4.0f, u * 9.0f, fill);
+    } else {
+        hud.Hairline(x + u * 18.0f, y, width - u * 36.0f, ThemeTokens::divider);
+    }
+
+    const float text_y = y + (row_h - Hud::UiTextHeight(body_s)) * 0.5f;
+    const float left = x + u * 20.0f;
+    const float right = x + width - u * 20.0f;
+    HudColor label_color = item.enabled ? ThemeTokens::text_primary : ThemeTokens::text_dim;
+    if (item.enabled && item.dangerous) label_color = ThemeTokens::warning;
+    if (primary && selected) label_color = ThemeTokens::text_primary;
+
+    const float available_w = std::max(0.0f, right - left - u * 8.0f);
+    const std::size_t colon = item.label.find(": ");
+    if (colon != std::string::npos) {
+        const std::string name = item.label.substr(0, colon);
+        const std::string value = item.label.substr(colon + 2u);
+        if ((IsOnValue(value) || IsOffValue(value)) && item.enabled) {
+            const float sw_h = u * 24.0f;
+            const float sw_w = sw_h * 1.75f;
+            hud.UiText(left, text_y, body_s,
+                       FitTextToWidth(name, body_s, available_w - sw_w - u * 12.0f), label_color);
+            hud.ToggleSwitch(right - sw_w, y + (row_h - sw_h) * 0.5f,
+                             sw_h, IsOnValue(value), selected);
+        } else {
+            const float chev = item.enabled ? u * 12.0f : 0.0f;
+            const float value_limit = available_w * 0.48f;
+            const std::string fitted_value = FitTextToWidth(value, body_s, value_limit);
+            const float value_w = Hud::UiTextWidth(fitted_value, body_s);
+            const float name_limit = std::max(0.0f, available_w - value_w - chev - u * 12.0f);
+            const std::string fitted_name = FitTextToWidth(name, body_s, name_limit);
+            hud.UiText(left, text_y, body_s, fitted_name, label_color);
+            hud.UiText(right - chev - (chev > 0.0f ? u * 9.0f : 0.0f) - value_w,
+                       text_y, body_s, fitted_value,
+                       item.enabled ? (selected ? ThemeTokens::text_primary : ThemeTokens::text_muted)
+                                    : ThemeTokens::text_dim);
+            if (chev > 0.0f) {
+                hud.ChevronRight(right - chev, y + (row_h - chev) * 0.5f, chev,
+                                 selected ? ThemeTokens::accent : ThemeTokens::text_dim);
+            }
+        }
+    } else {
+        if (show_run_hint && item.enabled && selected) {
+            const float glyph_size = u * 22.0f;
+            const float run_s = u * 1.8f;
+            const float run_w = Hud::UiTextWidth("Run", run_s);
+            const float gx = right - glyph_size - u * 8.0f - run_w;
+            const std::string fitted = FitTextToWidth(item.label, body_s,
+                                                       std::max(0.0f, gx - left - u * 12.0f));
+            hud.UiText(left, text_y, body_s, fitted, label_color);
+            hud.ButtonGlyph(gx, y + (row_h - glyph_size) * 0.5f, glyph_size, "A");
+            hud.UiText(gx + glyph_size + u * 8.0f, text_y, run_s, "Run",
+                       ThemeTokens::text_primary);
+        } else {
+            const float chev = item.enabled ? u * 12.0f : 0.0f;
+            const std::string fitted = FitTextToWidth(
+                item.label, body_s, std::max(0.0f, available_w - chev - u * 12.0f));
+            hud.UiText(left, text_y, body_s, fitted, label_color);
+            if (chev > 0.0f) {
+                hud.ChevronRight(right - chev, y + (row_h - chev) * 0.5f, chev,
+                                 selected ? ThemeTokens::accent : ThemeTokens::text_dim);
+            }
+        }
+    }
+}
+
+void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s,
+                   float sub_s, float tab_s) {
+    using bbx::platform::Hud;
+    using bbx::platform::HudColor;
+    using bbx::platform::ThemeTokens;
+    const float width = hud.Width();
+    const float height = hud.Height();
+    const bool reserve_hint_bar = bbx::bridge::Flips() == 0 && !bbx::bridge::Running();
+    const float hint_reservation = reserve_hint_bar
+                                       ? bbx::platform::HintBarHeightForScale(2.15f * u) + u * 8.0f
+                                       : 0.0f;
+    const float badge_reservation = bbx::bridge::Flips() == 0
+                                        ? bbx::platform::HardwareBadgeReservationForScale(
+                                              bbx::platform::HardwareBadgeScaleFor(width, height),
+                                              u * 12.0f)
+                                        : 0.0f;
+    const bbx::platform::SafeRect content = bbx::platform::SafeContentRectFor(
+        width, height, hint_reservation, badge_reservation);
+    const float pad_x = u * 34.0f;
+    const float pad_y = u * 24.0f;
+    const float card_w = std::min(content.Width() * 0.90f, u * 1500.0f);
+    const float inner_w = card_w - pad_x * 2.0f;
+    const float header_h = Hud::UiTextHeight(title_s) + u * 18.0f;
+    const float tab_h = Hud::UiTextHeight(tab_s) + u * 16.0f;
+    const float row_h = Hud::UiTextHeight(body_s) + u * 10.0f;
+    const float metric_h = Hud::UiTextHeight(sub_s) + u * 5.0f;
+    constexpr std::size_t kVisibleLogLines = 7u;
+    const float log_line_h = Hud::UiTextHeight(sub_s) + u * 2.0f;
+    const float card_h = std::min(
+        content.Height(),
+        pad_y * 2.0f + header_h + tab_h + u * 22.0f + metric_h * 6.0f +
+            row_h * 6.0f + log_line_h * static_cast<float>(kVisibleLogLines) + u * 92.0f);
+    const float cx = content.left + (content.Width() - card_w) * 0.5f;
+    const float cy = content.top + (content.Height() - card_h) * 0.5f;
+    hud.GlassCard(cx, cy, card_w, card_h, u * 20.0f);
+
+    const float x = cx + pad_x;
+    float y = cy + pad_y;
+    hud.UiText(x, y, title_s, "Xbox Debug", ThemeTokens::text_primary);
+    const float badge_text_s = u * 1.8f;
+    const std::string tier = g_session.gpu
+                                 ? g_session.gpu->Console().name
+                                 : bbx::platform::ConsoleCapsFor(bbx::platform::QueryConsoleModel()).name;
+    const float badge_h = Hud::UiTextHeight(badge_text_s) + u * 8.0f;
+    const std::string live_label = bbx::bridge::Running() ? "GUEST LIVE" : "LAUNCHER";
+    const float badge_w = Hud::UiTextWidth(live_label, badge_text_s) + u * 24.0f;
+    hud.PillBadge(x + inner_w - badge_w, y + u * 3.0f, badge_h, live_label, badge_text_s,
+                  ThemeTokens::surface_selected, ThemeTokens::accent);
+    y += header_h;
+    DrawLauncherTabs(hud, x, y, inner_w, tab_h, u, tab_s, g_session.launcher_tab);
+    y += tab_h + u * 12.0f;
+
+    const bbx::platform::TelemetrySample mem = QueryTelemetrySample();
+    const bbx::bridge::PerfSnapshot perf = bbx::bridge::SnapshotPerf();
+    static std::chrono::steady_clock::time_point last_snapshot{};
+    static std::vector<bbx::platform::ThreadDiagnostic> thread_snapshot;
+    static std::uint64_t cp_backlog = 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (last_snapshot.time_since_epoch().count() == 0 || now - last_snapshot >= std::chrono::milliseconds(500)) {
+        thread_snapshot = SnapshotProcessThreads();
+        cp_backlog = bbx::bridge::CommandProcessorBacklog();
+        last_snapshot = now;
+    }
+    std::size_t guest_threads = 0;
+    for (const auto& thread : thread_snapshot) {
+        if (thread.name.find("guest") != std::string::npos) ++guest_threads;
+    }
+
+    DWORD_PTR process_mask = 0, system_mask = 0;
+    const bool have_masks = ::GetProcessAffinityMask(::GetCurrentProcess(), &process_mask, &system_mask) != FALSE;
+    char mask_line[144];
+    if (have_masks) {
+        std::snprintf(mask_line, sizeof(mask_line), "CPU masks: process 0x%llx / system 0x%llx",
+                      static_cast<unsigned long long>(process_mask),
+                      static_cast<unsigned long long>(system_mask));
+    } else {
+        std::snprintf(mask_line, sizeof(mask_line), "CPU masks: Xbox runtime managed");
+    }
+    const std::uint64_t presents = g_present_count.load(std::memory_order_relaxed);
+    char ram_line[112];
+    std::snprintf(ram_line, sizeof(ram_line), "RAM: %llu / %llu MiB app limit",
+                  static_cast<unsigned long long>(mem.used_mib),
+                  static_cast<unsigned long long>(mem.limit_mib));
+    char queue_line[96];
+    std::snprintf(queue_line, sizeof(queue_line), "CP backlog: %llu / %u",
+                  static_cast<unsigned long long>(cp_backlog),
+                  static_cast<unsigned>(g_xbox_max_cp_backlog));
+    char thread_line[112];
+    std::snprintf(thread_line, sizeof(thread_line), "Guest threads: %llu named / %llu process total",
+                  static_cast<unsigned long long>(guest_threads),
+                  static_cast<unsigned long long>(thread_snapshot.size()));
+    char frame_line[128];
+    std::snprintf(frame_line, sizeof(frame_line), "FPS %.1f | frame %.1f ms | presents %llu",
+                  static_cast<double>(perf.fps), static_cast<double>(perf.frame_ms),
+                  static_cast<unsigned long long>(presents));
+    char present_line[128];
+    std::snprintf(present_line, sizeof(present_line), "Present call %.2f ms | abort cap %llu ms",
+                  static_cast<double>(g_session.present_call_ms),
+                  static_cast<unsigned long long>(g_xbox_max_present_ms_abort));
+
+    std::vector<std::string> recent = bbx::platform::LogRecentLines();
+    if (recent.size() > 50u) recent.erase(recent.begin(), recent.end() - 50);
+    const bbx::platform::GpuReport* report = g_session.gpu ? &g_session.gpu->Report() : nullptr;
+    const std::string adapter = report != nullptr && !report->adapter.empty()
+                                    ? report->adapter : "adapter not reported";
+    const std::string owner = g_session.gpu ? g_session.gpu->GpuMutexOwner() : "none";
+    const std::string submit_line = "Submit: " + LatestLogLineContaining(recent, "submit");
+    const std::string qmu_line = "QMU: " + LatestLogLineContaining(recent, "qmu");
+    const std::string adapter_line = "GPU: " + TruncateLabel(adapter, 62u);
+    const std::string driver_line = "Driver: SraKmd_arden";
+    const std::string phase_line = std::string("D3D12 phase: ") +
+                                   (g_session.gpu ? g_session.gpu->PresentPhase() : "unavailable") +
+                                   " | mutex " + owner;
+    std::vector<std::pair<std::string, std::string>> metrics = {
+        {"Hardware tier: " + tier, adapter_line},
+        {driver_line, mask_line},
+        {ram_line, queue_line},
+        {thread_line, frame_line},
+        {present_line, phase_line},
+        {submit_line, qmu_line},
+    };
+    if (!g_session.model.telemetry_visible) {
+        metrics.clear();
+        metrics.emplace_back("Live metrics hidden. Toggle Live Telemetry below.",
+                             "Safety watchdog and stall protection remain active");
+    }
+    const float half = inner_w * 0.5f;
+    const float metric_col_w = std::max(0.0f, half - u * 4.0f);
+    for (std::size_t i = 0; i < metrics.size(); ++i) {
+        hud.UiText(x + u * 4.0f, y, sub_s,
+                   FitTextToWidth(metrics[i].first, sub_s, metric_col_w), ThemeTokens::text_muted);
+        hud.UiText(x + half, y, sub_s,
+                   FitTextToWidth(metrics[i].second, sub_s, metric_col_w), ThemeTokens::text_muted);
+        y += metric_h;
+    }
+    y += u * 4.0f;
+
+    std::vector<std::size_t> actions;
+    for (std::size_t i = 0; i < g_session.model.items.size(); ++i) {
+        if (g_session.model.items[i].tab == bbx::platform::LauncherTab::kDebug) actions.push_back(i);
+    }
+    const float actions_h = row_h * static_cast<float>(actions.size()) + u * 4.0f;
+    hud.RoundedPanel(x, y, inner_w, actions_h, u * 12.0f, ThemeTokens::surface_elevated);
+    float ry = y + u * 2.0f;
+    for (const std::size_t idx : actions) {
+        const auto& item = g_session.model.items[idx];
+        DrawLauncherItemRow(hud, item, x, ry, inner_w, row_h, u, body_s,
+                            idx == g_session.model.selected, false,
+                            item.action == bbx::platform::Action::kFlushLogs ||
+                                item.action == bbx::platform::Action::kExportDiagnostics ||
+                                item.action == bbx::platform::Action::kMemorySelfTest);
+        ry += row_h;
+    }
+    y += actions_h + u * 8.0f;
+
+    const float log_title_s = u * 1.8f;
+    char log_title[96];
+    std::snprintf(log_title, sizeof(log_title), "RECENT LOGS  |  %zu / 50  |  D-pad Left/Right scroll",
+                  recent.size());
+    hud.UiText(x + u * 4.0f, y, log_title_s, log_title, ThemeTokens::antique_gold);
+    y += Hud::UiTextHeight(log_title_s) + u * 3.0f;
+    constexpr std::size_t kVisibleLogLines = 7u;
+    const std::size_t max_scroll = recent.size() > kVisibleLogLines ? recent.size() - kVisibleLogLines : 0u;
+    g_session.debug_log_scroll = std::min(g_session.debug_log_scroll, max_scroll);
+    const std::size_t first = recent.size() > kVisibleLogLines
+                                  ? recent.size() - kVisibleLogLines - g_session.debug_log_scroll
+                                  : 0u;
+    for (std::size_t i = 0; i < kVisibleLogLines; ++i) {
+        const std::size_t line_index = first + i;
+        const std::string text = line_index < recent.size()
+                                     ? FitTextToWidth(recent[line_index], sub_s, inner_w - u * 8.0f)
+                                     : std::string(" ");
+        hud.UiText(x + u * 4.0f, y, sub_s, text,
+                   line_index < recent.size() ? ThemeTokens::text_dim : ThemeTokens::text_muted);
+        y += log_line_h;
+    }
+    y += u * 4.0f;
+    hud.Hairline(x, y, inner_w, ThemeTokens::divider);
+    y += u * 8.0f;
+    float hint_x = x + u * 4.0f;
+    hint_x = DrawControllerHint(hud, hint_x, y, u, "A", "Run / Toggle");
+    hint_x = DrawControllerHint(hud, hint_x, y, u, "B",
+                               g_session.debug_overlay_open ? "Close" : "Back");
+    if (!g_session.debug_overlay_open) {
+        hint_x = DrawControllerHint(hud, hint_x, y, u, "LB", "Tabs");
+    }
+    (void)hint_x;
 }
 
 void AppendLauncherToHud(bbx::platform::Hud& hud) {
@@ -1992,27 +2483,35 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
 
     const float width = hud.Width();
     const float height = hud.Height();
-    // Resolution-independent Apple layout unit (1.0 at 1080p, 2.0 at 4K, 0.72 at 720p).
+    // Resolution-independent 10-foot layout unit (1.0 at 1080p, 2.0 at 4K, 0.72 at 720p).
     const float u = std::clamp(height / 1080.0f, 0.65f, 2.2f);
+    const bool reserve_hint_bar = !bbx::bridge::Running();
+    const float hint_reservation = reserve_hint_bar
+                                       ? bbx::platform::HintBarHeightForScale(2.15f * u) + u * 8.0f
+                                       : 0.0f;
+    const float badge_reservation = bbx::platform::HardwareBadgeReservationForScale(
+        bbx::platform::HardwareBadgeScaleFor(width, height), u * 12.0f);
+    const bbx::platform::SafeRect content = bbx::platform::SafeContentRectFor(
+        width, height, hint_reservation, badge_reservation);
     const float title_s = u * 4.2f;
     const float body_s = u * 2.75f;
     const float sub_s = u * 2.15f;
     const float pill_s = u * 2.0f;
 
-    // 1. Live "Launching Bloodborne" Apple glass sheet while guest initializes before first flip.
+    // 1. Live "Launching Bloodborne" status sheet while the guest initializes.
     if (g_session.launching || bbx::bridge::Running()) {
-        const float card_w = std::min(width * 0.52f, u * 680.0f);
+        const float card_w = std::min(content.Width() * 0.52f, u * 680.0f);
         const float pad = u * 34.0f;
         const float inner_w = card_w - pad * 2.0f;
-        const float card_h = u * 230.0f;
-        const float cx = (width - card_w) * 0.5f;
-        const float cy = (height - card_h) * 0.5f;
+        const float card_h = std::min(content.Height(), u * 230.0f);
+        const float cx = content.left + (content.Width() - card_w) * 0.5f;
+        const float cy = content.top + (content.Height() - card_h) * 0.5f;
 
         hud.GlassCard(cx, cy, card_w, card_h, u * 22.0f);
 
         float y = cy + pad;
         const float x = cx + pad;
-        hud.UiText(x, y, title_s, "Launching Bloodborne", HudColor::AppleLabel());
+        hud.UiText(x, y, title_s, "Launching Bloodborne", ThemeTokens::text_primary);
         y += Hud::UiTextHeight(title_s) + u * 10.0f;
 
         std::string phase = bbx::bridge::BootPhaseText();
@@ -2020,13 +2519,13 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
             phase = g_session.launching ? "Prewarming Direct3D 12 shaders..."
                                         : "Initializing guest runtime and Direct3D 12...";
         }
-        hud.UiText(x, y, sub_s, phase, HudColor::AppleSecondary());
+        hud.UiText(x, y, sub_s, FitTextToWidth(phase, sub_s, inner_w), ThemeTokens::text_muted);
         y += Hud::UiTextHeight(sub_s) + u * 22.0f;
 
         const float anim_phase =
             static_cast<float>(::GetTickCount64() % 2200ull) / 2200.0f;
-        hud.IndeterminateBar(x, y, inner_w, u * 10.0f, anim_phase, HudColor::AppleBlue(),
-                             HudColor::AppleSegmentTrack());
+        hud.IndeterminateBar(x, y, inner_w, u * 10.0f, anim_phase, ThemeTokens::accent,
+                             ThemeTokens::surface_track);
         y += u * 28.0f;
 
         const bbx::platform::TelemetrySample mem = QueryTelemetrySample();
@@ -2034,72 +2533,51 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         std::snprintf(mem_line, sizeof(mem_line), "Memory: %llu / %llu MiB   |   Hold View + Menu for 3s to exit",
                       static_cast<unsigned long long>(mem.used_mib),
                       static_cast<unsigned long long>(mem.limit_mib));
-        hud.UiText(x, y, pill_s, mem_line, HudColor::AppleTertiary());
+        hud.UiText(x, y, pill_s, FitTextToWidth(mem_line, pill_s, inner_w), ThemeTokens::text_dim);
         return;
-    }
-
-    // Collect items for the active tab (Play / Settings / Storage).
-    std::vector<std::size_t> tab_items;
-    if (!g_session.baking && !g_session.keyboard_open) {
-        if (const bbx::platform::Item* cur = g_session.model.Current()) {
-            const int cur_tab = LauncherTabForAction(cur->action);
-            if (cur_tab != g_session.launcher_tab) {
-                for (std::size_t i = 0; i < g_session.model.items.size(); ++i) {
-                    if (LauncherTabForAction(g_session.model.items[i].action) == g_session.launcher_tab &&
-                        g_session.model.items[i].enabled) {
-                        g_session.model.selected = i;
-                        break;
-                    }
-                }
-            }
-        }
-        for (std::size_t i = 0; i < g_session.model.items.size(); ++i) {
-            if (LauncherTabForAction(g_session.model.items[i].action) == g_session.launcher_tab) {
-                tab_items.push_back(i);
-            }
-        }
     }
 
     const float pad_x = u * 34.0f;
     const float pad_y = u * 28.0f;
-    const float card_w = std::min(width * 0.68f, u * 960.0f);
+    const float card_w = std::min(content.Width() * 0.90f, u * 1260.0f);
     const float inner_w = card_w - pad_x * 2.0f;
 
     // 2. Virtual keyboard modal sheet (Hunter Name).
     if (g_session.keyboard_open) {
         const float key_h = Hud::UiTextHeight(u * 2.5f) + u * 11.0f + u * 4.0f;
         const float card_h = std::min(
-            height - u * 110.0f,
+            content.Height(),
             pad_y * 2.0f + u * 100.0f + key_h * static_cast<float>(g_session.keyboard.RowCount()));
-        const float cx = (width - card_w) * 0.5f;
-        const float cy = (height - card_h) * 0.5f - u * 14.0f;
+        const float cx = content.left + (content.Width() - card_w) * 0.5f;
+        const float cy = content.top + (content.Height() - card_h) * 0.5f;
         hud.GlassCard(cx, cy, card_w, card_h, u * 22.0f);
-        DrawAppleKeyboard(hud, cx + pad_x, cy + pad_y, inner_w, u, g_session.keyboard,
+        DrawVirtualKeyboard(hud, cx + pad_x, cy + pad_y, inner_w, u, g_session.keyboard,
                           "Hunter Name", g_session.keyboard.Text(),
                           "A Select   |   B Delete   |   Menu Save   |   View Cancel");
         return;
     }
 
-    // 3. Shader Precompiler Apple glass sheet.
+    // 3. Shader precompiler progress sheet.
     if (g_session.baking) {
         const bbx::d3d12::BakeProgressSnapshot snap = g_session.bake_progress.Snapshot();
-        const float card_h = u * 320.0f;
-        const float cx = (width - card_w) * 0.5f;
-        const float cy = (height - card_h) * 0.5f - u * 14.0f;
+        const float card_h = std::min(content.Height(), u * 320.0f);
+        const float cx = content.left + (content.Width() - card_w) * 0.5f;
+        const float cy = content.top + (content.Height() - card_h) * 0.5f;
         hud.GlassCard(cx, cy, card_w, card_h, u * 22.0f);
 
         const float x = cx + pad_x;
         float y = cy + pad_y;
-        hud.UiText(x, y, title_s, "Compiling Shaders", HudColor::AppleLabel());
+        hud.UiText(x, y, title_s, "Compiling Shaders", ThemeTokens::text_primary);
 
         const float badge_h = Hud::UiTextHeight(pill_s) + u * 12.0f;
         const float badge_w = Hud::UiTextWidth("DXIL 6.4", pill_s) + u * 20.0f;
         hud.PillBadge(x + inner_w - badge_w, y + u * 2.0f, badge_h, "DXIL 6.4", pill_s,
-                      HudColor::AppleBlueFill(), HudColor::AppleBlue());
+                      ThemeTokens::accent_soft, ThemeTokens::accent);
         y += Hud::UiTextHeight(title_s) + u * 14.0f;
 
         const std::string headline = bbx::d3d12::FormatBakeHudLine(snap);
-        hud.UiText(x, y, body_s, headline, HudColor::AppleLabel());
+        hud.UiText(x, y, body_s, FitTextToWidth(headline, body_s, inner_w),
+                   ThemeTokens::text_primary);
         y += Hud::UiTextHeight(body_s) + u * 18.0f;
 
         float frac = 0.0f;
@@ -2108,8 +2586,8 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         } else if (snap.phase == bbx::d3d12::BakePhase::kDone) {
             frac = 1.0f;
         }
-        hud.ProgressBar(x, y, inner_w, u * 12.0f, frac, HudColor::AppleBlue(),
-                        HudColor::AppleSegmentTrack());
+        hud.ProgressBar(x, y, inner_w, u * 12.0f, frac, ThemeTokens::accent,
+                        ThemeTokens::surface_track);
         y += u * 30.0f;
 
         char stats[160];
@@ -2119,17 +2597,17 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
                       static_cast<unsigned>(snap.resumed_count),
                       static_cast<unsigned>(snap.refused_count),
                       static_cast<unsigned>(snap.quarantined_count));
-        hud.UiText(x, y, sub_s, stats, HudColor::AppleSecondary());
+        hud.UiText(x, y, sub_s, stats, ThemeTokens::text_muted);
         y += Hud::UiTextHeight(sub_s) + u * 12.0f;
 
         const std::string cur_shader =
             !snap.detail.empty() ? snap.detail :
             !snap.current_name.empty() ? ("Shader: " + TruncateLabel(snap.current_name, 56))
                                        : std::string("Translating PS4 GCN shaders to native Xbox DXIL...");
-        hud.UiText(x, y, sub_s, cur_shader, HudColor::AppleTertiary());
+        hud.UiText(x, y, sub_s, FitTextToWidth(cur_shader, sub_s, inner_w), ThemeTokens::text_dim);
         y += Hud::UiTextHeight(sub_s) + u * 22.0f;
 
-        hud.Hairline(x, y, inner_w, HudColor::AppleSeparator());
+        hud.Hairline(x, y, inner_w, ThemeTokens::divider);
         y += u * 14.0f;
         const bool cancelling = g_session.bake_progress.CancelRequested();
         hud.UiText(x, y, sub_s,
@@ -2139,16 +2617,37 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
                        : (snap.pause_checkpoint_saved ? "Work saved. Waiting for current stage to return..."
                                                       : "Pause requested; saving completed work..."))
                        : "Press B to pause (checkpoint is saved automatically)",
-                   cancelling ? HudColor::AppleOrange() : HudColor::AppleSecondary());
+                   cancelling ? ThemeTokens::warning : ThemeTokens::text_muted);
         return;
     }
 
-    // 4. Main Apple-style Launcher Card (Play | Settings | Storage).
+    // The dedicated Debug page includes live diagnostics and a scrollable log
+    // tail; the other six tabs share the same 10-foot launcher card.
+    const float tab_s = u * 1.5f;
+    if (g_session.launcher_tab == static_cast<int>(bbx::platform::LauncherTab::kDebug)) {
+        DrawDebugMenu(hud, u, title_s, body_s, sub_s, tab_s);
+        return;
+    }
+
+    const auto active_tab = static_cast<bbx::platform::LauncherTab>(g_session.launcher_tab);
+    std::vector<std::size_t> tab_items;
+    for (std::size_t i = 0; i < g_session.model.items.size(); ++i) {
+        if (g_session.model.items[i].tab == active_tab) tab_items.push_back(i);
+    }
+    if (tab_items.empty()) return;
+    const bool selected_in_tab = std::find(tab_items.begin(), tab_items.end(),
+                                           g_session.model.selected) != tab_items.end();
+    if (!selected_in_tab) {
+        const auto first_enabled = std::find_if(tab_items.begin(), tab_items.end(), [](std::size_t i) {
+            return g_session.model.items[i].enabled;
+        });
+        g_session.model.selected = first_enabled != tab_items.end() ? *first_enabled : tab_items.front();
+    }
+
     constexpr std::size_t kMaxVisibleRows = 8u;
     const std::size_t total_rows = tab_items.size();
     const bool scrolling = total_rows > kMaxVisibleRows;
-    const std::size_t visible_rows = std::max<std::size_t>(1u, scrolling ? kMaxVisibleRows : total_rows);
-
+    const std::size_t visible_rows = std::max<std::size_t>(1u, std::min(total_rows, kMaxVisibleRows));
     std::size_t selected_pos = 0;
     for (std::size_t i = 0; i < total_rows; ++i) {
         if (tab_items[i] == g_session.model.selected) {
@@ -2163,185 +2662,122 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         if (first_row + visible_rows > total_rows) first_row = total_rows - visible_rows;
     }
     const std::size_t end_row = std::min(total_rows, first_row + visible_rows);
-
-    const std::size_t max_chars =
-        std::max<std::size_t>(44u, static_cast<std::size_t>(inner_w / (u * 11.5f)));
+    const std::size_t max_chars = std::max<std::size_t>(42u,
+        static_cast<std::size_t>(inner_w / (u * 11.0f)));
     std::vector<std::string> status_lines;
     if (!g_session.model.status_banner.empty()) {
         status_lines = WrapLines(g_session.model.status_banner, max_chars);
         if (status_lines.size() > 2u) status_lines.resize(2u);
     }
     std::vector<std::string> hint_lines;
-    if (const bbx::platform::Item* cur = g_session.model.Current(); cur && !cur->hint.empty()) {
-        hint_lines = WrapLines(cur->hint, max_chars);
+    if (const bbx::platform::Item* current = g_session.model.Current();
+        current != nullptr && !current->hint.empty()) {
+        hint_lines = WrapLines(current->hint, max_chars);
         if (hint_lines.size() > 2u) hint_lines.resize(2u);
     }
 
-    const float header_h = Hud::UiTextHeight(title_s) + u * 22.0f;
-    const float seg_h = Hud::UiTextHeight(sub_s) + u * 20.0f;
-    const float row_h = Hud::UiTextHeight(body_s) + u * 26.0f;
+    const float header_h = Hud::UiTextHeight(title_s) + u * 20.0f;
+    const float tab_h = Hud::UiTextHeight(tab_s) + u * 15.0f;
+    const float section_s = u * 1.8f;
+    const float section_h = Hud::UiTextHeight(section_s) + u * 6.0f;
+    const float row_h = Hud::UiTextHeight(body_s) + u * 18.0f;
     const float list_h = row_h * static_cast<float>(visible_rows) + u * 8.0f;
-    const float small_line = Hud::UiTextHeight(sub_s) + u * 8.0f;
-    const float status_h = status_lines.empty() ? 0.0f : (small_line * static_cast<float>(status_lines.size()) + u * 16.0f);
+    const float small_line = Hud::UiTextHeight(sub_s) + u * 7.0f;
+    const float status_h = status_lines.empty() ? 0.0f
+        : small_line * static_cast<float>(status_lines.size()) + u * 14.0f;
     const float hint_h = small_line * static_cast<float>(hint_lines.size());
-    const float legend_h = Hud::UiTextHeight(pill_s) + u * 8.0f;
+    const float footer_h = Hud::UiTextHeight(pill_s) + u * 12.0f;
     const float card_h = std::min(
-        height - u * 110.0f,
-        pad_y * 2.0f + header_h + seg_h + u * 18.0f + list_h + u * 18.0f + status_h + hint_h + legend_h + u * 12.0f);
-
-    const float cx = (width - card_w) * 0.5f;
-    const float cy = (height - card_h) * 0.5f - u * 18.0f;
-
+        content.Height(),
+        pad_y * 2.0f + header_h + tab_h + u * 7.0f + section_h + list_h + u * 14.0f +
+            status_h + hint_h + footer_h + u * 12.0f);
+    const float cx = content.left + (content.Width() - card_w) * 0.5f;
+    const float cy = content.top + (content.Height() - card_h) * 0.5f;
     hud.GlassCard(cx, cy, card_w, card_h, u * 22.0f);
 
     const float x = cx + pad_x;
     float y = cy + pad_y;
-
-    // Header: Clean title on left, status capsule pills on right.
-    hud.UiText(x, y, title_s, "Bloodborne", HudColor::AppleLabel());
-
-    const float pill_h = Hud::UiTextHeight(pill_s) + u * 12.0f;
-    float pill_right = x + inner_w;
+    hud.UiText(x, y, title_s, "Bloodborne", bbx::platform::ThemeTokens::text_primary);
+    const float badge_s = u * 1.8f;
+    const float badge_h = Hud::UiTextHeight(badge_s) + u * 10.0f;
+    float badge_right = x + inner_w;
     if (g_session.model.stages > 0) {
-        const std::string sh_text = std::to_string(g_session.model.stages) + " Shaders";
-        const float sw = Hud::UiTextWidth(sh_text, pill_s) + std::max(8.0f, pill_h * 0.42f) * 2.0f;
-        pill_right -= sw;
-        hud.PillBadge(pill_right, y + u * 3.0f, pill_h, sh_text, pill_s,
-                      HudColor{0.188f, 0.820f, 0.345f, 0.18f}, HudColor::AppleGreen());
-        pill_right -= u * 10.0f;
+        const std::string stages = std::to_string(g_session.model.stages) + " SHADERS";
+        const float badge_w = Hud::UiTextWidth(stages, badge_s) + u * 20.0f;
+        badge_right -= badge_w;
+        hud.PillBadge(badge_right, y + u * 2.0f, badge_h, stages, badge_s,
+                      bbx::platform::ThemeTokens::success_soft,
+                      bbx::platform::ThemeTokens::success);
+        badge_right -= u * 8.0f;
     }
-    {
-        std::string ver_text = "No Game Folder";
-        HudColor ver_bg{1.0f, 0.624f, 0.039f, 0.18f};
-        HudColor ver_fg = HudColor::AppleOrange();
-        if (!g_session.layout.base_path.empty() && g_session.layout.layout_ok()) {
-            const std::string ver = g_session.layout.EffectiveVersion();
-            ver_text = ver.empty() ? "Ready" : ("v" + ver);
-            ver_bg = HudColor::AppleBlueFill();
-            ver_fg = HudColor::AppleBlue();
-        }
-        const float vw = Hud::UiTextWidth(ver_text, pill_s) + std::max(8.0f, pill_h * 0.42f) * 2.0f;
-        pill_right -= vw;
-        hud.PillBadge(pill_right, y + u * 3.0f, pill_h, ver_text, pill_s, ver_bg, ver_fg);
+    std::string version = "NO GAME FOLDER";
+    HudColor version_bg = bbx::platform::ThemeTokens::warning_soft;
+    HudColor version_fg = bbx::platform::ThemeTokens::warning;
+    if (!g_session.layout.base_path.empty() && g_session.layout.layout_ok()) {
+        const std::string value = g_session.layout.EffectiveVersion();
+        version = value.empty() ? "READY" : "v" + value;
+        version_bg = bbx::platform::ThemeTokens::accent_soft;
+        version_fg = bbx::platform::ThemeTokens::accent;
     }
+    const float version_w = Hud::UiTextWidth(version, badge_s) + u * 20.0f;
+    badge_right -= version_w;
+    hud.PillBadge(badge_right, y + u * 2.0f, badge_h, version, badge_s, version_bg, version_fg);
     y += header_h;
 
-    // Apple Segmented Control: Play | Settings | Storage
-    static constexpr const char* kTabs[3] = {"Play", "Settings", "Storage"};
-    hud.RoundedPanel(x, y, inner_w, seg_h, u * 10.0f, HudColor::AppleSegmentTrack());
-    const float seg_pad = u * 3.5f;
-    const float seg_w = (inner_w - seg_pad * 2.0f) / 3.0f;
-    for (int t = 0; t < 3; ++t) {
-        const float sx = x + seg_pad + seg_w * static_cast<float>(t);
-        const bool active = (t == g_session.launcher_tab);
-        if (active) {
-            hud.RoundedPanel(sx, y + seg_pad, seg_w, seg_h - seg_pad * 2.0f, u * 7.5f,
-                             HudColor::AppleSegmentActive());
-        }
-        const float tw = Hud::UiTextWidth(kTabs[t], sub_s);
-        const float ty = y + (seg_h - Hud::UiTextHeight(sub_s)) * 0.5f;
-        hud.UiText(sx + (seg_w - tw) * 0.5f, ty, sub_s, kTabs[t],
-                   active ? HudColor::AppleLabel() : HudColor::AppleSecondary());
-    }
-    y += seg_h + u * 18.0f;
+    DrawLauncherTabs(hud, x, y, inner_w, tab_h, u, tab_s, g_session.launcher_tab);
+    y += tab_h + u * 7.0f;
+    hud.UiText(x + u * 4.0f, y, section_s,
+               FitTextToWidth(LauncherSectionTitle(active_tab), section_s, inner_w - u * 8.0f),
+               bbx::platform::ThemeTokens::antique_gold);
+    y += section_h;
 
-    // Inset Apple Grouped List Container
-    hud.RoundedPanel(x, y, inner_w, list_h, u * 14.0f, HudColor::AppleSurfaceElevated());
-    float ry = y + u * 4.0f;
+    hud.RoundedPanel(x, y, inner_w, list_h, u * 14.0f,
+                     bbx::platform::ThemeTokens::surface_elevated);
+    float row_y = y + u * 4.0f;
     for (std::size_t row_idx = first_row; row_idx < end_row; ++row_idx) {
         const std::size_t idx = tab_items[row_idx];
         const bbx::platform::Item& item = g_session.model.items[idx];
-        const bool selected = (idx == g_session.model.selected);
-        const bool is_primary_play = (item.action == bbx::platform::Action::kStartGame);
-        const float text_y = ry + (row_h - Hud::UiTextHeight(body_s)) * 0.5f;
-
-        if (selected) {
-            const HudColor sel_bg = is_primary_play
-                                        ? HudColor::AppleBlue()
-                                        : (item.dangerous ? HudColor{1.0f, 0.271f, 0.227f, 0.24f}
-                                                          : HudColor::AppleBlueFill());
-            hud.RoundedPanel(x + u * 5.0f, ry + u * 2.0f, inner_w - u * 10.0f, row_h - u * 4.0f,
-                             u * 10.0f, sel_bg);
-        } else if (row_idx > first_row) {
-            hud.Hairline(x + u * 20.0f, ry, inner_w - u * 40.0f, HudColor::AppleSeparator());
-        }
-
-        HudColor label_col = HudColor::AppleTertiary();
-        if (item.enabled) {
-            if (is_primary_play && selected) {
-                label_col = HudColor::White();
-            } else if (item.dangerous) {
-                label_col = HudColor::AppleOrange();
-            } else if (item.action == bbx::platform::Action::kQuit && selected) {
-                label_col = HudColor::AppleRed();
-            } else {
-                label_col = HudColor::AppleLabel();
-            }
-        }
-
-        const float rx = x + u * 20.0f;
-        const float right_edge = x + inner_w - u * 20.0f;
-        const std::size_t colon = item.label.find(": ");
-        if (colon != std::string::npos) {
-            const std::string left = item.label.substr(0, colon);
-            const std::string right = item.label.substr(colon + 2);
-            hud.UiText(rx, text_y, body_s, left, label_col);
-            if (IsOnValue(right) || IsOffValue(right)) {
-                const float sw_h = u * 24.0f;
-                const float sw_w = sw_h * 1.75f;
-                hud.ToggleSwitch(right_edge - sw_w, ry + (row_h - sw_h) * 0.5f, sw_h,
-                                 IsOnValue(right), selected);
-            } else {
-                const float chev_s = u * 12.0f;
-                const float vw = Hud::UiTextWidth(right, body_s);
-                hud.UiText(right_edge - chev_s - u * 10.0f - vw, text_y, body_s, right,
-                           selected ? HudColor::AppleLabel() : HudColor::AppleSecondary());
-                hud.ChevronRight(right_edge - chev_s, ry + (row_h - chev_s) * 0.5f, chev_s,
-                                 selected ? HudColor::AppleLabel() : HudColor::AppleTertiary());
-            }
-        } else {
-            hud.UiText(rx, text_y, body_s, item.label, label_col);
-            const float chev_s = u * 12.0f;
-            hud.ChevronRight(right_edge - chev_s, ry + (row_h - chev_s) * 0.5f, chev_s,
-                             (is_primary_play && selected) ? HudColor::White()
-                                                           : (selected ? HudColor::AppleBlue()
-                                                                       : HudColor::AppleTertiary()));
-        }
-        ry += row_h;
+        DrawLauncherItemRow(hud, item, x, row_y, inner_w, row_h, u, body_s,
+                            idx == g_session.model.selected,
+                            item.action == bbx::platform::Action::kStartGame,
+                            item.action == bbx::platform::Action::kStartGame);
+        row_y += row_h;
     }
-    y += list_h + u * 14.0f;
+    y += list_h + u * 12.0f;
 
-    // Optional alert banner pill.
     if (!status_lines.empty()) {
         const float alert_h = small_line * static_cast<float>(status_lines.size()) + u * 10.0f;
         hud.RoundedPanel(x, y, inner_w, alert_h, u * 10.0f,
-                         HudColor{1.0f, 0.624f, 0.039f, 0.14f});
-        float sy = y + u * 6.0f;
-        for (const std::string& sl : status_lines) {
-            hud.UiText(x + u * 14.0f, sy, sub_s, sl, HudColor::AppleOrange());
+                         bbx::platform::ThemeTokens::warning_soft);
+        float sy = y + u * 5.0f;
+        for (const std::string& line : status_lines) {
+            hud.UiText(x + u * 14.0f, sy, sub_s,
+                       FitTextToWidth(line, sub_s, inner_w - u * 28.0f),
+                       bbx::platform::ThemeTokens::warning);
             sy += small_line;
         }
-        y += alert_h + u * 10.0f;
+        y += alert_h + u * 8.0f;
     }
-
-    // Selected option description.
-    for (const std::string& hl : hint_lines) {
-        hud.UiText(x + u * 4.0f, y, sub_s, hl, HudColor::AppleSecondary());
+    for (const std::string& line : hint_lines) {
+        hud.UiText(x + u * 4.0f, y, sub_s, FitTextToWidth(line, sub_s, inner_w - u * 8.0f),
+                   bbx::platform::ThemeTokens::text_muted);
         y += small_line;
     }
 
-    // Bottom legend + optional scroll position.
-    y += u * 4.0f;
-    hud.Hairline(x, y, inner_w, HudColor::AppleSeparator());
-    y += u * 10.0f;
-    hud.UiText(x + u * 4.0f, y, pill_s,
-               "A Select   |   LB / RB or Left / Right: Tabs   |   Menu: Hunter Name",
-               HudColor::AppleTertiary());
+    y += u * 3.0f;
+    hud.Hairline(x, y, inner_w, bbx::platform::ThemeTokens::divider);
+    y += u * 8.0f;
+    float hint_x = x + u * 4.0f;
+    hint_x = DrawControllerHint(hud, hint_x, y, u, "A", "Select");
+    hint_x = DrawControllerHint(hud, hint_x, y, u, "B", "Back");
+    hint_x = DrawControllerHint(hud, hint_x, y, u, "LB", "Previous tab");
+    (void)DrawControllerHint(hud, hint_x, y, u, "RB", "Next tab");
     if (scrolling) {
-        char sc[48];
-        std::snprintf(sc, sizeof(sc), "%zu-%zu of %zu", first_row + 1u, end_row, total_rows);
-        const float sw = Hud::UiTextWidth(sc, pill_s);
-        hud.UiText(x + inner_w - sw - u * 4.0f, y, pill_s, sc, HudColor::AppleSecondary());
+        char position[40];
+        std::snprintf(position, sizeof(position), "%zu-%zu / %zu", first_row + 1u, end_row, total_rows);
+        const float position_w = Hud::UiTextWidth(position, pill_s);
+        hud.UiText(x + inner_w - position_w - u * 4.0f, cy + card_h - pad_y - footer_h,
+                   pill_s, position, bbx::platform::ThemeTokens::text_dim);
     }
 }
 
@@ -2356,9 +2792,19 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
     const float title_s = u * 3.6f;
     const float body_s = u * 2.55f;
     const float sub_s = u * 2.0f;
-    const float margin = u * 24.0f;
+    const bbx::platform::SafeInsets safe = hud.SafeArea();
+    const float badge_reservation = bbx::bridge::Flips() == 0
+                                        ? bbx::platform::HardwareBadgeReservationForScale(
+                                              bbx::platform::HardwareBadgeScaleFor(width, height),
+                                              u * 12.0f)
+                                        : 0.0f;
+    const bbx::platform::SafeRect content =
+        bbx::platform::SafeContentRectFor(width, height, 0.0f, badge_reservation);
+    const float margin_x = safe.left + u * 24.0f;
+    const float margin_y = content.top + u * 24.0f;
+    float toast_y = margin_y;
 
-    // 1. Compact Apple-style floating Performance HUD pill (top-left).
+    // 1. Compact floating performance HUD pill (top-left, inside the safe area).
     if (g_session.model.perf_hud) {
         const bbx::bridge::PerfSnapshot perf = bbx::bridge::SnapshotPerf();
         const bbx::platform::TelemetrySample mem = QueryTelemetrySample();
@@ -2369,50 +2815,68 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
                       RenderResShortLabel(g_session.model.render_res_mode),
                       static_cast<unsigned long long>(mem.used_mib),
                       static_cast<unsigned long long>(mem.limit_mib));
+        const float max_text_w = std::max(0.0f, safe.Width(width) - u * 76.0f);
+        const std::size_t max_chars = std::max<std::size_t>(8u,
+            static_cast<std::size_t>(max_text_w / std::max(1.0f, sub_s * 5.8f)));
+        std::string stats_text = TruncateLabel(stats, max_chars);
+        while (stats_text.size() > 3u && Hud::UiTextWidth(stats_text, sub_s) > max_text_w) {
+            stats_text = TruncateLabel(stats_text, stats_text.size() - 1u);
+        }
         const float pill_h = Hud::UiTextHeight(sub_s) + u * 14.0f;
-        const float pill_w = Hud::UiTextWidth(stats, sub_s) + u * 28.0f;
-        hud.GlassCard(margin, margin, pill_w, pill_h, pill_h * 0.5f,
-                      HudColor{0.09f, 0.09f, 0.10f, 0.84f});
-        hud.UiText(margin + u * 14.0f, margin + (pill_h - Hud::UiTextHeight(sub_s)) * 0.5f,
-                   sub_s, stats, HudColor::AppleLabel());
+        const float pill_w = Hud::UiTextWidth(stats_text, sub_s) + u * 28.0f;
+        hud.GlassCard(margin_x, margin_y, pill_w, pill_h, pill_h * 0.5f, ThemeTokens::surface);
+        hud.UiText(margin_x + u * 14.0f,
+                   margin_y + (pill_h - Hud::UiTextHeight(sub_s)) * 0.5f,
+                   sub_s, stats_text, ThemeTokens::text_primary);
+        toast_y = margin_y + pill_h + u * 12.0f;
     }
 
-    // 2. Floating Apple notification toast pill (top-center).
+    // 2. Floating launcher notification pill (top-center).
     const std::string toast = bbx::bridge::ActiveToastMessage();
     if (!toast.empty()) {
-        const std::string clipped = TruncateLabel(toast, 64);
-        const float tw = Hud::UiTextWidth(clipped, body_s);
+        const float max_text_w = std::max(0.0f, safe.Width(width) - u * 36.0f);
+        std::string clipped = TruncateLabel(toast, 64);
+        while (clipped.size() > 3u && Hud::UiTextWidth(clipped, body_s) > max_text_w) {
+            clipped = TruncateLabel(clipped, clipped.size() - 1u);
+        }
+        const float tw = std::min(Hud::UiTextWidth(clipped, body_s), max_text_w);
         const float th = Hud::UiTextHeight(body_s);
         const float pill_h = th + u * 18.0f;
-        const float pill_w = tw + u * 36.0f;
-        const float bx = (width - pill_w) * 0.5f;
-        hud.GlassCard(bx, margin, pill_w, pill_h, pill_h * 0.5f,
-                      HudColor{0.11f, 0.11f, 0.12f, 0.92f});
-        hud.UiText(bx + u * 18.0f, margin + (pill_h - th) * 0.5f, body_s, clipped,
-                   HudColor::AppleLabel());
+        const float pill_w = std::min(tw + u * 36.0f, safe.Width(width));
+        const float bx = safe.left + (safe.Width(width) - pill_w) * 0.5f;
+        hud.GlassCard(bx, toast_y, pill_w, pill_h, pill_h * 0.5f, ThemeTokens::surface);
+        hud.UiText(bx + u * 18.0f, toast_y + (pill_h - th) * 0.5f, body_s, clipped,
+                   ThemeTokens::text_primary);
     }
 
-    // 3. In-game Apple Virtual Keyboard IME sheet.
+    // 3. In-game virtual keyboard IME sheet.
     if (g_session.ime_open) {
         const float card_w = std::min(width * 0.68f, u * 900.0f);
         const float pad = u * 30.0f;
         const float key_h = Hud::UiTextHeight(u * 2.5f) + u * 11.0f + u * 4.0f;
         const float card_h = std::min(
-            height - u * 90.0f,
+            content.Height(),
             pad * 2.0f + u * 100.0f + key_h * static_cast<float>(g_session.ime_keyboard.RowCount()));
-        const float px = (width - card_w) * 0.5f;
-        const float py = (height - card_h) * 0.5f;
+        const float px = content.left + (content.Width() - card_w) * 0.5f;
+        const float py = content.top + (content.Height() - card_h) * 0.5f;
         hud.GlassCard(px, py, card_w, card_h, u * 22.0f);
 
         std::string shown = g_session.ime_keyboard.Text();
         if (g_session.ime_hidden) shown.assign(shown.size(), '*');
-        DrawAppleKeyboard(hud, px + pad, py + pad, card_w - pad * 2.0f, u, g_session.ime_keyboard,
+        DrawVirtualKeyboard(hud, px + pad, py + pad, card_w - pad * 2.0f, u, g_session.ime_keyboard,
                           TruncateLabel(g_session.ime_label, 40), shown,
                           "A Select   |   B Delete   |   Menu Confirm   |   View Cancel");
         return;
     }
 
-    // 4. In-game L3+R3 Apple Control Center Quick Menu Sheet.
+    // The full Debug page can be opened from the in-game quick menu as well as
+    // the launcher, so live CPU/memory/queue/log diagnostics remain reachable.
+    if (g_session.debug_overlay_open) {
+        DrawDebugMenu(hud, u, title_s, body_s, sub_s, u * 1.5f);
+        return;
+    }
+
+    // 4. In-game L3+R3 Xbox quick-menu sheet.
     if (g_session.quick_menu_open) {
         struct QuickRow {
             std::string label;
@@ -2441,7 +2905,12 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
             {"Camera FOV", std::to_string(g_session.model.fov_percent) + "%", false, false, false, false},
             {"Camera Distance", std::to_string(g_session.model.camera_distance_percent) + "%", false, false, false, false},
             {"Stick Deadzone", std::to_string(g_session.model.stick_deadzone_percent) + "%", false, false, false, false},
+            {"Camera Sensitivity", std::to_string(g_session.model.camera_sensitivity_percent) + "%", false, false, false, false},
+            {"Invert Camera X", "", true, g_session.model.invert_camera_x, false, false},
+            {"Invert Camera Y", "", true, g_session.model.invert_camera_y, false, false},
+            {"Master Volume", std::to_string(g_session.model.master_volume_percent) + "%", false, false, false, false},
             {"Performance HUD", "", true, g_session.model.perf_hud, false, false},
+            {"Xbox Debug Diagnostics", "Open", false, false, false, false},
             {g_session.model.auto_backup_saves ? "Exit & Backup Saves" : "Exit Game", "", false, false, false, true},
         };
         const std::size_t total_rows = rows.size();
@@ -2467,15 +2936,15 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
         const float list_h = row_h * static_cast<float>(visible_rows) + u * 8.0f;
         const float header_h = Hud::UiTextHeight(title_s) + u * 20.0f;
         const float footer_h = Hud::UiTextHeight(sub_s) + u * 24.0f;
-        const float card_h = std::min(height - u * 80.0f, pad_y * 2.0f + header_h + list_h + footer_h);
-        const float px = (width - card_w) * 0.5f;
-        const float py = (height - card_h) * 0.5f;
+        const float card_h = std::min(content.Height(), pad_y * 2.0f + header_h + list_h + footer_h);
+        const float px = content.left + (content.Width() - card_w) * 0.5f;
+        const float py = content.top + (content.Height() - card_h) * 0.5f;
 
         hud.GlassCard(px, py, card_w, card_h, u * 22.0f, HudColor{0.10f, 0.10f, 0.11f, 0.94f});
 
         const float x = px + pad_x;
         float y = py + pad_y;
-        hud.UiText(x, y, title_s, "Quick Menu", HudColor::AppleLabel());
+        hud.UiText(x, y, title_s, "Quick Menu", ThemeTokens::text_primary);
 
         const bbx::bridge::PerfSnapshot perf = bbx::bridge::SnapshotPerf();
         char badge_buf[64];
@@ -2485,10 +2954,10 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
         const float pill_h = Hud::UiTextHeight(sub_s) + u * 10.0f;
         const float pill_w = Hud::UiTextWidth(badge_buf, sub_s) + std::max(8.0f, pill_h * 0.42f) * 2.0f;
         hud.PillBadge(x + inner_w - pill_w, y + u * 2.0f, pill_h, badge_buf, sub_s,
-                      HudColor::AppleBlueFill(), HudColor::AppleBlue());
+                      ThemeTokens::accent_soft, ThemeTokens::accent);
         y += header_h;
 
-        hud.RoundedPanel(x, y, inner_w, list_h, u * 14.0f, HudColor::AppleSurfaceElevated());
+        hud.RoundedPanel(x, y, inner_w, list_h, u * 14.0f, ThemeTokens::surface_elevated);
         float ry = y + u * 4.0f;
         for (std::size_t i = first_row; i < end_row; ++i) {
             const QuickRow& row = rows[i];
@@ -2497,45 +2966,54 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
 
             if (sel) {
                 const HudColor bg = row.is_primary
-                                        ? HudColor::AppleBlue()
-                                        : (row.is_destructive ? HudColor{1.0f, 0.271f, 0.227f, 0.24f}
-                                                              : HudColor::AppleBlueFill());
+                                        ? ThemeTokens::accent_deep
+                                        : (row.is_destructive ? ThemeTokens::danger_soft
+                                                              : ThemeTokens::accent_soft);
                 hud.RoundedPanel(x + u * 5.0f, ry + u * 2.0f, inner_w - u * 10.0f, row_h - u * 4.0f,
                                  u * 10.0f, bg);
             } else if (i > first_row) {
-                hud.Hairline(x + u * 18.0f, ry, inner_w - u * 36.0f, HudColor::AppleSeparator());
+                hud.Hairline(x + u * 18.0f, ry, inner_w - u * 36.0f, ThemeTokens::divider);
             }
 
-            const HudColor lcol = row.is_destructive
-                                      ? HudColor::AppleRed()
-                                      : (row.is_primary && sel ? HudColor::White() : HudColor::AppleLabel());
-            hud.UiText(x + u * 18.0f, text_y, body_s, row.label, lcol);
-
+            const HudColor lcol = row.is_destructive ? ThemeTokens::danger : ThemeTokens::text_primary;
+            const float left_edge = x + u * 18.0f;
             const float right_edge = x + inner_w - u * 18.0f;
             if (row.is_toggle) {
                 const float sw_h = u * 22.0f;
                 const float sw_w = sw_h * 1.75f;
+                hud.UiText(left_edge, text_y, body_s,
+                           FitTextToWidth(row.label, body_s,
+                                          right_edge - sw_w - left_edge - u * 12.0f), lcol);
                 hud.ToggleSwitch(right_edge - sw_w, ry + (row_h - sw_h) * 0.5f, sw_h, row.toggle_on, sel);
             } else if (!row.value.empty()) {
                 const std::string val_str = sel ? ("< " + row.value + " >") : row.value;
-                const float vw = Hud::UiTextWidth(val_str, body_s);
-                hud.UiText(right_edge - vw, text_y, body_s, val_str,
-                           sel ? HudColor::AppleBlue() : HudColor::AppleSecondary());
-            } else if (row.is_primary) {
-                const float chev_s = u * 11.0f;
-                hud.ChevronRight(right_edge - chev_s, ry + (row_h - chev_s) * 0.5f, chev_s,
-                                 sel ? HudColor::White() : HudColor::AppleTertiary());
+                const std::string fitted_value = FitTextToWidth(val_str, body_s, inner_w * 0.46f);
+                const float vw = Hud::UiTextWidth(fitted_value, body_s);
+                hud.UiText(left_edge, text_y, body_s,
+                           FitTextToWidth(row.label, body_s,
+                                          right_edge - vw - left_edge - u * 12.0f), lcol);
+                hud.UiText(right_edge - vw, text_y, body_s, fitted_value,
+                           sel ? ThemeTokens::accent : ThemeTokens::text_muted);
+            } else {
+                const float chev_s = row.is_primary ? u * 11.0f : 0.0f;
+                hud.UiText(left_edge, text_y, body_s,
+                           FitTextToWidth(row.label, body_s,
+                                          right_edge - chev_s - left_edge - u * 12.0f), lcol);
+                if (row.is_primary) {
+                    hud.ChevronRight(right_edge - chev_s, ry + (row_h - chev_s) * 0.5f, chev_s,
+                                     sel ? ThemeTokens::text_primary : ThemeTokens::text_dim);
+                }
             }
             ry += row_h;
         }
         y += list_h + u * 14.0f;
 
         hud.UiText(x + u * 4.0f, y, sub_s, "A / Left-Right: Adjust   |   B or L3+R3: Resume",
-                   HudColor::AppleTertiary());
+                   ThemeTokens::text_dim);
         char sc[48];
         std::snprintf(sc, sizeof(sc), "%zu-%zu of %zu", first_row + 1u, end_row, total_rows);
         const float sw = Hud::UiTextWidth(sc, sub_s);
-        hud.UiText(x + inner_w - sw - u * 4.0f, y, sub_s, sc, HudColor::AppleSecondary());
+        hud.UiText(x + inner_w - sw - u * 4.0f, y, sub_s, sc, ThemeTokens::text_muted);
     }
 }
 
@@ -2563,11 +3041,11 @@ void AppendControllerLostCard(bbx::platform::Hud& hud) {
                          Hud::UiTextHeight(body_s);
     const float cx = (hud.Width() - card_w) * 0.5f;
     const float cy = (hud.Height() - card_h) * 0.5f;
-    hud.RoundedPanel(cx, cy, card_w, card_h, u * 18.0f, HudColor::AppleSurfaceElevated());
-    hud.Hairline(cx + u * 18.0f, cy, card_w - u * 36.0f, HudColor::AppleHairline());
+    hud.RoundedPanel(cx, cy, card_w, card_h, u * 18.0f, ThemeTokens::surface_elevated);
+    hud.Hairline(cx + u * 18.0f, cy, card_w - u * 36.0f, ThemeTokens::border);
     float y = cy + pad;
     const float title_w = Hud::UiTextWidth(title, title_s);
-    hud.UiText(cx + (card_w - title_w) * 0.5f, y, title_s, title, HudColor::AppleOrange());
+    hud.UiText(cx + (card_w - title_w) * 0.5f, y, title_s, title, ThemeTokens::warning);
     y += Hud::UiTextHeight(title_s) + u * 10.0f;
     // The body is truncated to the card, not squeezed: at 720p the sentence is
     // longer than the card is wide.
@@ -2576,7 +3054,7 @@ void AppendControllerLostCard(bbx::platform::Hud& hud) {
         fitted.pop_back();
     }
     const float body_w = Hud::UiTextWidth(fitted, body_s);
-    hud.UiText(cx + (card_w - body_w) * 0.5f, y, body_s, fitted, HudColor::AppleSecondary());
+    hud.UiText(cx + (card_w - body_w) * 0.5f, y, body_s, fitted, ThemeTokens::text_muted);
 }
 
 void DrawFrame() {
@@ -2598,8 +3076,11 @@ void DrawFrame() {
         // keeping the launcher and shader baker synced to display refresh avoids
         // spinning at 110+ FPS in a static menu and frees CPU/GPU for DXC baking.
         const bool vsync = bbx::bridge::Running() ? bbx::bridge::VsyncEnabled() : true;
+        const auto present_begin = std::chrono::steady_clock::now();
         const bbx::d3d12::Status status =
             g_session.gpu->Present(hud, vsync, g_session.model.sharp_upscale);
+        g_session.present_call_ms =
+            std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - present_begin).count();
         if (status == bbx::d3d12::Status::kOk) {
             if (g_session.gpu->LastFramePresented()) {
                 g_present_count.fetch_add(1, std::memory_order_relaxed);
@@ -3000,27 +3481,31 @@ void LoadSettings() {
     g_session.model.stick_deadzone_percent = ParseIntClamped(
         bbx::platform::IniGet(g_session.ini, "controls.stick_deadzone_percent", "10"),
         10, 0, 20);
+    g_session.model.camera_sensitivity_percent = ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "controls.camera_sensitivity_percent", "100"),
+        100, 50, 150);
+    g_session.model.invert_camera_x = bbx::platform::IniFlag(g_session.ini, "controls.invert_camera_x", false);
+    g_session.model.invert_camera_y = bbx::platform::IniFlag(g_session.ini, "controls.invert_camera_y", false);
+    g_session.model.master_volume_percent = ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "audio.master_volume_percent", "100"), 100, 0, 100);
+    g_session.model.telemetry_visible =
+        bbx::platform::IniFlag(g_session.ini, "debug.telemetry_visible", true);
+    g_session.model.verbose_logging =
+        bbx::platform::IniFlag(g_session.ini, "debug.verbose_logging", false);
+    g_session.model.safe_mode_next_boot =
+        bbx::platform::IniFlag(g_session.ini, "debug.safe_mode_next_boot", false);
 
-    // Hard Xbox Series X|S resource caps protecting OS, DWM, UI, and watchdog cores.
-    g_xbox_reserve_os_cores = static_cast<std::uint32_t>(ParseIntClamped(
-        bbx::platform::IniGet(g_session.ini, "xbox.reserve_os_cores", "2"), 2, 0, 4));
-    g_xbox_guest_max_cores = static_cast<std::uint32_t>(ParseIntClamped(
-        bbx::platform::IniGet(g_session.ini, "xbox.guest_max_cores", "4"), 4, 1, 64));
-    g_xbox_max_cp_backlog = static_cast<std::uint32_t>(ParseIntClamped(
-        bbx::platform::IniGet(g_session.ini, "xbox.max_cp_backlog", "2"), 2, 1, 16));
-    g_xbox_max_present_ms_abort = static_cast<std::uint64_t>(ParseIntClamped(
+    // Active Xbox Series X|S resource caps protecting OS, UI and watchdog cores.
+    g_session.model.reserve_os_cores = ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.reserve_os_cores", "2"), 2, 0, 4);
+    g_session.model.guest_max_cores = ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.guest_max_cores", "4"), 4, 1, 64);
+    g_session.model.max_cp_backlog = ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.max_cp_backlog", "2"), 2, 1, 16);
+    g_session.model.max_present_ms_abort = ParseIntClamped(
         bbx::platform::IniGet(g_session.ini, "xbox.max_present_ms_abort", "1800"), 1800, 600,
-        10000));
-    ApplyCpuPartition(g_xbox_reserve_os_cores, g_xbox_guest_max_cores,
-                      /*pin_caller_as_ui=*/true, /*log_result=*/true);
-    bbx::bridge::SetMaxCpBacklog(g_xbox_max_cp_backlog);
-    g_present_tripwire.Configure(g_xbox_max_present_ms_abort);
-    bbx::platform::LogMirroredMessage(
-        bbx::platform::Level::kInfo,
-        "xbox caps: max_cp_backlog=%u max_present_ms_abort=%llu ms "
-        "(warn=500 ms cooldown=50 ms, 2x>1000 ms abort)",
-        static_cast<unsigned>(g_xbox_max_cp_backlog),
-        static_cast<unsigned long long>(g_xbox_max_present_ms_abort));
+        10000);
+    ApplyXboxResourceCaps(/*pin_caller_as_ui=*/true, /*log_result=*/true);
 
     // Honor per-launch protocol overrides (`bbxbox:?cmd=... --fps=60 --res=900p`).
     {
@@ -3033,8 +3518,19 @@ void LoadSettings() {
         }
     }
 
+    const bool safe_mode_requested = g_session.model.safe_mode_next_boot;
+    if (safe_mode_requested) {
+        ApplySafeSeriesSDefaults();
+        g_session.model.safe_mode_next_boot = false;  // one-shot recovery profile
+        g_session.model.status_banner =
+            "Safe Series S settings applied for this launch; review Display settings when ready.";
+    }
     LoadHunterName();
+    bbx::platform::LogSetLevel(g_session.model.verbose_logging
+                                   ? bbx::platform::Level::kDebug
+                                   : bbx::platform::Level::kInfo);
     SyncBridgeSettings();
+    if (safe_mode_requested) SaveLayoutSettings();
     g_settings_loaded.store(true, std::memory_order_release);
 }
 
@@ -3674,7 +4170,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
             bbx::platform::Bit(Pad::kView) | bbx::platform::Bit(Pad::kMenu);
         const bbx::platform::ButtonMask kQuickMenuMask =
             bbx::platform::Bit(Pad::kLeftStick) | bbx::platform::Bit(Pad::kRightStick);
-        constexpr std::size_t kQuickMenuCount = 20;
+        constexpr std::size_t kQuickMenuCount = 25;
 
         std::uint64_t last_bake_ui_telemetry = 0;
         bbx::d3d12::HostPresentPacer present_pacer(
@@ -3806,6 +4302,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                     g_session.ime_max_chars = prompt.max_chars == 0 ? 16u : prompt.max_chars;
                     g_session.ime_keyboard.Reset(prompt.initial);
                     g_session.quick_menu_open = false;
+                    g_session.debug_overlay_open = false;
                     bbx::bridge::SetGuestInputSuppressed(true);
                 } else if (!prompt.active && g_session.ime_open) {
                     g_session.ime_open = false;
@@ -3847,6 +4344,26 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                             g_session.ime_open = false;
                             bbx::bridge::SetGuestInputSuppressed(false);
                         }
+                    }
+                } else if (g_session.debug_overlay_open) {
+                    const bool close_debug =
+                        ((held & kQuickMenuMask) == kQuickMenuMask && (pressed & kQuickMenuMask) != 0) ||
+                        key_quick_menu || key_esc ||
+                        (pressed & bbx::platform::Bit(Pad::kEast)) != 0 ||
+                        (pressed & bbx::platform::Bit(Pad::kMenu)) != 0;
+                    if (close_debug) {
+                        g_session.debug_overlay_open = false;
+                        bbx::bridge::SetGuestInputSuppressed(false);
+                    } else if ((pressed & bbx::platform::Bit(Pad::kDpadUp)) != 0) {
+                        OnAction(PadAction::kNavigateUp);
+                    } else if ((pressed & bbx::platform::Bit(Pad::kDpadDown)) != 0) {
+                        OnAction(PadAction::kNavigateDown);
+                    } else if ((pressed & bbx::platform::Bit(Pad::kDpadLeft)) != 0) {
+                        OnAction(PadAction::kNavigateLeft);
+                    } else if ((pressed & bbx::platform::Bit(Pad::kDpadRight)) != 0) {
+                        OnAction(PadAction::kNavigateRight);
+                    } else if ((pressed & bbx::platform::Bit(Pad::kSouth)) != 0 || key_enter) {
+                        OnAction(PadAction::kConfirm);
                     }
                 } else {
                     // Toggle the in-game L3+R3 Quick Menu (or F1 on USB keyboard).
@@ -4008,10 +4525,58 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                                 settings_changed = true;
                                 break;
                             case 18:
+                                if (confirm) {
+                                    g_session.model.camera_sensitivity_percent =
+                                        (g_session.model.camera_sensitivity_percent >= 150)
+                                            ? 50
+                                            : (g_session.model.camera_sensitivity_percent + 25);
+                                } else if (step_left) {
+                                    g_session.model.camera_sensitivity_percent = std::max(
+                                        50, g_session.model.camera_sensitivity_percent - 25);
+                                } else if (step_right) {
+                                    g_session.model.camera_sensitivity_percent = std::min(
+                                        150, g_session.model.camera_sensitivity_percent + 25);
+                                }
+                                settings_changed = true;
+                                break;
+                            case 19:
+                                g_session.model.invert_camera_x = !g_session.model.invert_camera_x;
+                                settings_changed = true;
+                                break;
+                            case 20:
+                                g_session.model.invert_camera_y = !g_session.model.invert_camera_y;
+                                settings_changed = true;
+                                break;
+                            case 21:
+                                if (confirm) {
+                                    g_session.model.master_volume_percent =
+                                        (g_session.model.master_volume_percent >= 100)
+                                            ? 0
+                                            : std::min(100, g_session.model.master_volume_percent + 10);
+                                } else if (step_left) {
+                                    g_session.model.master_volume_percent = std::max(
+                                        0, g_session.model.master_volume_percent - 10);
+                                } else if (step_right) {
+                                    g_session.model.master_volume_percent = std::min(
+                                        100, g_session.model.master_volume_percent + 10);
+                                }
+                                settings_changed = true;
+                                break;
+                            case 22:
                                 g_session.model.perf_hud = !g_session.model.perf_hud;
                                 SaveLayoutSettings();
                                 break;
-                            case 19:
+                            case 23:
+                                if (confirm) {
+                                    g_session.quick_menu_open = false;
+                                    g_session.debug_overlay_open = true;
+                                    g_session.launcher_tab =
+                                        static_cast<int>(bbx::platform::LauncherTab::kDebug);
+                                    (void)g_session.model.SelectTab(bbx::platform::LauncherTab::kDebug);
+                                    bbx::bridge::SetGuestInputSuppressed(true);
+                                }
+                                break;
+                            case 24:
                                 if (confirm) {
                                     g_session.quick_menu_open = false;
                                     bbx::bridge::SetGuestInputSuppressed(false);
@@ -4067,6 +4632,11 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                 PollGuestLaunch(guest_ever_started);
             } else {
                 emergency_holding = false;
+                if (g_session.debug_overlay_open || g_session.quick_menu_open) {
+                    g_session.debug_overlay_open = false;
+                    g_session.quick_menu_open = false;
+                    bbx::bridge::SetGuestInputSuppressed(false);
+                }
                 if (guest_ever_started && bbx::bridge::GuestExitedEarly() &&
                     g_session.model.status_banner.empty()) {
                     g_session.model.status_banner =

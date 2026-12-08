@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Unit tests for the Apple HIG HUD primitives, Inter 4.0 glyph atlas, and PNG decoder.
+// Unit tests for the Bloodborne 10-foot HUD primitives, Inter 4.0 glyph atlas, and PNG decoder.
 #include "harness.h"
 
 #include "xbox/platform/hud.h"
@@ -21,7 +21,7 @@ TEST(HudUiFontAtlasDecodesWithSolidWhiteBlock) {
 
 TEST(HudUiTextEmitsSingleTexturedQuadPerVisibleGlyph) {
     Hud hud(1920.0f, 1080.0f);
-    hud.UiText(100.0f, 200.0f, 3.0f, "Blood borne", HudColor::AppleLabel());
+    hud.UiText(100.0f, 200.0f, 3.0f, "Blood borne", ThemeTokens::text_primary);
     // "Blood borne" has 10 non-space characters -> 10 textured glyph quads.
     CHECK_EQ(hud.Quads().size(), 10u);
     for (const HudQuad& q : hud.Quads()) {
@@ -37,7 +37,7 @@ TEST(HudUiTextEmitsSingleTexturedQuadPerVisibleGlyph) {
 TEST(HudPanelAndResizeClearResetGeometry) {
     Hud hud(1920.0f, 1080.0f);
     CHECK(hud.Empty());
-    hud.Panel(0.0f, 0.0f, 400.0f, 200.0f, HudColor::AppleSurface());
+    hud.Panel(0.0f, 0.0f, 400.0f, 200.0f, ThemeTokens::surface);
     CHECK_EQ(hud.Quads().size(), 1u);
     CHECK_EQ(hud.Quads()[0].u0, 0.0f);
     CHECK_EQ(hud.Quads()[0].u1, 1.0f);
@@ -50,11 +50,11 @@ TEST(HudPanelAndResizeClearResetGeometry) {
     CHECK(hud.Empty());
 }
 
-TEST(HudAppleUiPrimitivesAndProportionalFont) {
+TEST(HudYharnamUiPrimitivesAndProportionalFont) {
     Hud hud(1920.0f, 1080.0f);
     CHECK(Hud::UiTextWidth("Bloodborne", 3.0f) > 0.0f);
     CHECK(Hud::UiTextWidth("iii", 3.0f) < Hud::UiTextWidth("MMM", 3.0f));
-    CHECK(Hud::UiTextHeight(3.0f) == 21.0f);
+    CHECK(Hud::UiTextHeight(3.0f) == 30.0f);
 
     hud.GlassCard(100.0f, 100.0f, 800.0f, 500.0f, 20.0f);
     const std::size_t after_card = hud.Quads().size();
@@ -62,18 +62,20 @@ TEST(HudAppleUiPrimitivesAndProportionalFont) {
 
     hud.ToggleSwitch(700.0f, 200.0f, 24.0f, true, true);
     hud.ToggleSwitch(700.0f, 250.0f, 24.0f, false, false);
+    hud.ButtonGlyph(740.0f, 200.0f, 24.0f, "A");
+    hud.ButtonGlyph(780.0f, 200.0f, 24.0f, "LB");
     const std::size_t after_toggles = hud.Quads().size();
     CHECK(after_toggles > after_card + 10u);
 
     const float pw = hud.PillBadge(200.0f, 140.0f, 28.0f, "v1.09", 2.0f,
-                                   HudColor::AppleBlueFill(), HudColor::AppleBlue());
+                                   ThemeTokens::accent_soft, ThemeTokens::accent);
     CHECK(pw > Hud::UiTextWidth("v1.09", 2.0f));
 
     hud.ProgressBar(200.0f, 300.0f, 400.0f, 10.0f, 0.5f);
     hud.IndeterminateBar(200.0f, 330.0f, 400.0f, 10.0f, 0.25f);
     hud.Hairline(200.0f, 350.0f, 400.0f);
-    hud.ChevronRight(840.0f, 200.0f, 12.0f, HudColor::AppleSecondary());
-    hud.UiText(200.0f, 360.0f, 2.5f, "Play Bloodborne", HudColor::AppleLabel());
+    hud.ChevronRight(840.0f, 200.0f, 12.0f, ThemeTokens::text_muted);
+    hud.UiText(200.0f, 360.0f, 2.5f, "Play Bloodborne", ThemeTokens::text_primary);
     CHECK(hud.Quads().size() > after_toggles + 30u);
 }
 

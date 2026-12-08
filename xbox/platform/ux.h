@@ -122,4 +122,9 @@ private:
 void ApplyRadialStickDeadzone(double x, double y, float inner, float outer,
                               std::uint8_t* out_x, std::uint8_t* out_y);
 
+// Applies right-stick camera sensitivity and invert preferences to the
+// normalized 0..255 ScePadData axes. The rest value stays centered at 127/128.
+void ApplyStickCameraOptions(std::uint8_t* x, std::uint8_t* y, float sensitivity,
+                             bool invert_x, bool invert_y);
+
 }  // namespace bbx::platform

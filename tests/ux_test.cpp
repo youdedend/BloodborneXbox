@@ -145,3 +145,28 @@ TEST(RadialDeadzoneReachesFullDeflectionAndPreservesDiagonals) {
     CHECK(x > 127);
     CHECK_EQ(static_cast<int>(x), static_cast<int>(y));
 }
+
+TEST(StickCameraOptionsKeepCenterAndApplySensitivityAndInversion) {
+    std::uint8_t x = 127;
+    std::uint8_t y = 128;
+    ApplyStickCameraOptions(&x, &y, 1.0f, false, false);
+    CHECK_EQ(static_cast<int>(x), 127);
+    CHECK_EQ(static_cast<int>(y), 128);
+
+    x = 255;
+    y = 0;
+    ApplyStickCameraOptions(&x, &y, 0.5f, false, false);
+    CHECK_EQ(static_cast<int>(x), 191);
+    CHECK_EQ(static_cast<int>(y), 64);
+
+    x = 255;
+    y = 0;
+    ApplyStickCameraOptions(&x, &y, 1.0f, true, true);
+    CHECK_EQ(static_cast<int>(x), 0);
+    CHECK_EQ(static_cast<int>(y), 255);
+
+    // Values outside the documented sensitivity range are safely clamped.
+    x = 255;
+    ApplyStickCameraOptions(&x, nullptr, 8.0f, false, false);
+    CHECK_EQ(static_cast<int>(x), 255);
+}

@@ -68,6 +68,13 @@ TEST(DefaultIniIncludesGameplayGraphicsAndControlKeys) {
     CHECK(IniGet(ini, "graphics.fov_percent") == "100");
     CHECK(IniGet(ini, "graphics.camera_distance_percent") == "100");
     CHECK(IniGet(ini, "controls.stick_deadzone_percent") == "10");
+    CHECK(IniGet(ini, "controls.camera_sensitivity_percent") == "100");
+    CHECK(!IniFlag(ini, "controls.invert_camera_x", true));
+    CHECK(!IniFlag(ini, "controls.invert_camera_y", true));
+    CHECK(IniGet(ini, "audio.master_volume_percent") == "100");
+    CHECK(IniFlag(ini, "debug.telemetry_visible", false));
+    CHECK(!IniFlag(ini, "debug.verbose_logging", true));
+    CHECK(!IniFlag(ini, "debug.safe_mode_next_boot", true));
 }
 
 TEST(DefaultIniIncludesXboxResourceCapKeys) {

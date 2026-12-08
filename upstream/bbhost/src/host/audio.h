@@ -10,6 +10,8 @@ int host_audio_open(unsigned freq, unsigned channels, bool is_float, unsigned fr
 // buffers are queued so the guest mixer runs at real-time rate.
 void host_audio_write(int handle, const void* data, unsigned frames);
 void host_audio_set_gain(int handle, float gain);
+// App-level gain applied on top of each guest output's own per-port gain.
+void host_audio_set_master_gain(float gain);
 // Waits for writes in progress on the handle, then destroys its stream.
 void host_audio_close(int handle);
 // Before SDL_Quit: stops every output (writes in progress finish first, later

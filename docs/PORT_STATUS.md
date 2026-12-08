@@ -608,7 +608,7 @@ run has to show before "boots" may be written down.
 
 ## Verified here (build machine)
 
-* **479 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
+* **484 host tests** — `./tools/build_host.sh`: format, budget, cache, quarantine, descriptors, present,
   stream, untile, precompile, barriers, dump layout, ini, launcher, chords/keyboard, overlay, spill,
   guest-memory ledger (W^X), caps, PSO cache, tessellation policy, display plan, the shader manifest,
   the GPU-progress watch (`tests/gpu_watch_test.cpp`: stall, hang, idle-is-not-silence, the present
@@ -617,7 +617,7 @@ run has to show before "boots" may be written down.
   stripped, the routes that are served and the ones that are not, a tail that starts on a line
   boundary, and markup that cannot be injected by a log line), the 10-foot theme
   (`tests/theme_test.cpp`: every text/surface pair the UI draws is at least 4.5:1 over
-  composited alpha, the launcher's body scale is a 26.5 px em at 1080p, the safe area is
+  composited alpha, the launcher's body scale is a 27.5 px line box at 1080p, the safe area is
   5% per edge at 720p/1080p/4K, and the hint bar stays inside it and truncates),
   and the guest core's own invariants (SHA-256 against the NIST vectors, the NID table, the TEB slot
   arithmetic, the `fs:[0]` → `gs:[disp]` rewrite over a synthetic segment including the stack-cookie
@@ -628,6 +628,12 @@ run has to show before "boots" may be written down.
   map (`tests/guest_mem_test.cpp`: every window's pages walk to the slab and offset the shaders compute,
   the guard page catches the unmapped ones, the plan stays inside the slab table, and the root signature
   is 4 DWORDs with the registers the emitted shaders declare).
+* **Current full precheck:** `./tools/local_precheck.sh` passes with 484 cases and zero failures,
+  all 12 deterministic base/scale-200 package images, all 21 Windows-only translation units,
+  Xbox readiness scorecard 14/14, and zero Xbox pre-flight audit issues.
+* **Launcher/controller coverage** adds the seven-tab category/action model, active resource-cap
+  persistence/reset and the existing Xbox FolderPicker flow, plus stick-camera sensitivity,
+  inversion, center preservation, and range clamping on top of the 479-test sync base.
 * **A stopped GPU is diagnosed, not frozen.** `src/host/d3d12/bbx_gpu_watch.{h,cpp}` decides the
   present from the fence timeline: ≤ 250 ms of silence is a normal frame, ≥ 250 ms is a stall that is
   logged and still presented, ≥ 1500 ms is a hang that latches the device lost once and refuses new

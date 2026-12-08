@@ -49,6 +49,7 @@ struct Out {
     unsigned write_bytes = 0;
     unsigned freq = 0, channels = 0;
     bool is_float = false;
+    float guest_gain = 1.0f;  // multiplied by the user's master volume
     int writers = 0;  // guarded by g_mu
     std::atomic<bool> closing{false};
     // What reaches the device, per window of a few seconds (written by the
@@ -101,6 +102,7 @@ int g_next = 1;
 bool g_audio_init = false;
 bool g_audio_failed = false;
 bool g_audio_shutdown = false;  // host_audio_shutdown ran: no new outputs
+float g_master_gain = 1.0f;     // guarded by g_mu
 
 bool ensure_audio() {
     if (g_audio_init) {
@@ -218,6 +220,8 @@ int host_audio_open(unsigned freq, unsigned channels, bool is_float, unsigned fr
     o.freq = freq;
     o.channels = channels;
     o.is_float = is_float;
+    o.guest_gain = 1.0f;
+    SDL_SetAudioStreamGain(st, g_master_gain);
     // BBHOST_AUDIO_DUMP=<dir>: every output's samples, exactly as the device
     // gets them (the game's, after audio_crush), to
     // <dir>/audio-<handle>-<Hz>-<ch>ch-<f32|s16>.raw.
@@ -356,10 +360,26 @@ void host_audio_set_gain(int handle, float gain) {
     std::lock_guard<std::mutex> lock(g_mu);
     auto it = g_outs.find(handle);
     if (it != g_outs.end() && !it->second.closing.load()) {
-        SDL_SetAudioStreamGain(it->second.stream, gain);
+        it->second.guest_gain = std::isfinite(gain) ? std::max(0.0f, gain) : 0.0f;
+        SDL_SetAudioStreamGain(it->second.stream, it->second.guest_gain * g_master_gain);
     }
 #else
     (void)handle;
+    (void)gain;
+#endif
+}
+
+void host_audio_set_master_gain(float gain) {
+#if defined(BBHOST_HAVE_SDL3)
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_master_gain = std::clamp(std::isfinite(gain) ? gain : 1.0f, 0.0f, 1.0f);
+    for (auto& [handle, output] : g_outs) {
+        (void)handle;
+        if (output.stream && !output.closing.load()) {
+            SDL_SetAudioStreamGain(output.stream, output.guest_gain * g_master_gain);
+        }
+    }
+#else
     (void)gain;
 #endif
 }

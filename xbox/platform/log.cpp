@@ -32,10 +32,10 @@ std::atomic<int> g_errors{-1};
 std::atomic<int> g_bake_telemetry{-1}, g_bake_mirror{-1};
 std::atomic<bool> g_emergency_halted{false};
 std::atomic<std::uint64_t> g_emergency_started_ms{0};
-Level g_level = Level::kInfo;
+std::atomic<Level> g_level{Level::kInfo};
 std::uint64_t g_start = 0;
 char g_last_line[512] = {};
-constexpr std::size_t kRecentLineCap = 16;
+constexpr std::size_t kRecentLineCap = 64;
 char g_recent_lines[kRecentLineCap][512] = {};
 std::size_t g_recent_next = 0;
 std::size_t g_recent_count = 0;
@@ -442,7 +442,7 @@ void OnTerminate() {
 
 void FormatAndWrite(Level level, bool mirror_to_errors, const char* format, std::va_list args) {
     if (g_emergency_halted.load(std::memory_order_acquire)) return;
-    if (level < g_level) return;
+    if (level < g_level.load(std::memory_order_relaxed)) return;
     thread_local bool in_log = false;
     if (in_log) return;
     struct LogGuard {
@@ -557,7 +557,7 @@ void LogIndependentTelemetry(const char* text) {
     WriteAndFlush(g_bake_mirror.load(), line);
 }
 
-void LogSetLevel(Level level) { g_level = level; }
+void LogSetLevel(Level level) { g_level.store(level, std::memory_order_relaxed); }
 
 void LogVF(Level level, const char* format, std::va_list args) {
     FormatAndWrite(level, /*mirror_to_errors=*/false, format, args);

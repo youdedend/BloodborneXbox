@@ -89,6 +89,7 @@
 #include "engine/option_rows.h"
 #include "hle/modules.h"
 #include "pthread.h"
+#include "host/audio.h"
 #include "host/frame_stats.h"
 #include "host/gxvk_lists.h"
 #include "host/perf_meter.h"
@@ -137,6 +138,9 @@ HostSettings BuildHostSettings(const bbx::bridge::ConsoleSettings& cfg) {
     hs.stick_inner[1] = dz;
     hs.stick_outer[0] = 1.0f;
     hs.stick_outer[1] = 1.0f;
+    hs.camera_sensitivity = static_cast<float>(std::clamp(cfg.camera_sensitivity_percent, 50, 150)) / 100.0f;
+    hs.invert_camera_x = cfg.invert_camera_x;
+    hs.invert_camera_y = cfg.invert_camera_y;
     hs.performance_mode = cfg.performance_mode;
     hs.ssao = cfg.ssao;
     hs.anti_alias = cfg.anti_alias;
@@ -216,6 +220,10 @@ namespace bbx::bridge {
 
 std::uint64_t Flips() { return g_flips.load(std::memory_order_relaxed); }
 
+std::uint64_t CommandProcessorBacklog() {
+    return Running() ? hle_gnm_cp_backlog() : 0u;
+}
+
 void SetGuestInputSuppressed(bool suppressed) {
     g_input_suppressed.store(suppressed, std::memory_order_relaxed);
     if (suppressed) ApplyWinrtRumble(0, 0);
@@ -252,6 +260,8 @@ void ApplyConsoleSettings(const ConsoleSettings& settings) {
     clean.fov_scale = std::clamp(clean.fov_scale, 1.0f, 1.25f);
     clean.camera_distance_scale = std::clamp(clean.camera_distance_scale, 0.9f, 1.3f);
     clean.stick_deadzone = std::clamp(clean.stick_deadzone, 0.0f, 0.25f);
+    clean.camera_sensitivity_percent = std::clamp(clean.camera_sensitivity_percent, 50, 150);
+    clean.master_volume_percent = std::clamp(clean.master_volume_percent, 0, 100);
     ConsoleSettings prev{};
     {
         std::lock_guard<std::mutex> lock(g_console_settings_mu);
@@ -263,6 +273,7 @@ void ApplyConsoleSettings(const ConsoleSettings& settings) {
     g_render_w.store(clean.render_width, std::memory_order_relaxed);
     g_render_h.store(clean.render_height, std::memory_order_relaxed);
     g_settings_store.publish(BuildHostSettings(clean));
+    host_audio_set_master_gain(static_cast<float>(clean.master_volume_percent) / 100.0f);
 #if defined(BBX_GUEST_BOOT)
     hle_video_set_fps_cap(clean.fps_cap);
     if (Running()) {
@@ -438,6 +449,8 @@ PadState host_pad_state() {
                 bbx::platform::ApplyRadialStickDeadzone(
                     reading.RightThumbstickX, -reading.RightThumbstickY,
                     hs.stick_inner[1], hs.stick_outer[1], &s.rx, &s.ry);
+                bbx::platform::ApplyStickCameraOptions(&s.rx, &s.ry, hs.camera_sensitivity,
+                                                       hs.invert_camera_x, hs.invert_camera_y);
                 s.l2 = TriggerFromFloat(reading.LeftTrigger);
                 s.r2 = TriggerFromFloat(reading.RightTrigger);
                 if (s.l2 > 62) s.buttons |= kL2;  // 8000 / 128, as the desktop build reads it
@@ -510,6 +523,8 @@ PadState host_pad_state() {
                     bbx::platform::ApplyRadialStickDeadzone(
                         axs[2] * 2.0 - 1.0, axs[3] * 2.0 - 1.0,
                         hs.stick_inner[1], hs.stick_outer[1], &s.rx, &s.ry);
+                    bbx::platform::ApplyStickCameraOptions(&s.rx, &s.ry, hs.camera_sensitivity,
+                                                           hs.invert_camera_x, hs.invert_camera_y);
                 }
                 if (ax_count >= 6) {
                     s.l2 = TriggerFromFloat(axs[4]);

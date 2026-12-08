@@ -50,6 +50,8 @@ bool Running();
 
 // Frames the guest has asked to present (host_present), for the launcher's HUD.
 std::uint64_t Flips();
+// Current command-processor queue depth for the read-only Debug menu.
+std::uint64_t CommandProcessorBacklog();
 
 // Suppresses guest pad reads while an overlay (L3+R3 Quick Menu or Virtual
 // Keyboard) owns the controller, so menu presses never leak into Bloodborne.
@@ -92,6 +94,10 @@ struct ConsoleSettings {
     float fov_scale = 1.0f;
     float camera_distance_scale = 1.0f;
     float stick_deadzone = 0.10f;
+    int camera_sensitivity_percent = 100;
+    bool invert_camera_x = false;
+    bool invert_camera_y = false;
+    int master_volume_percent = 100;
 };
 void ApplyConsoleSettings(const ConsoleSettings& settings);
 [[nodiscard]] ConsoleSettings GetConsoleSettings();

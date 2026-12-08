@@ -2028,6 +2028,39 @@ bool BackupSavesAndLogsToUsb(const std::string& local_state_dir, const std::stri
     return failed_files == 0;
 }
 
+bool ExportDiagnosticsToUsb(const std::string& local_state_dir, const std::string& usb_root,
+                            std::string* detail) {
+    if (local_state_dir.empty() || usb_root.empty()) {
+        if (detail) *detail = "missing LocalState or destination folder";
+        return false;
+    }
+    const std::string backup_root = bbx::hostfs::JoinPath(usb_root, "bbxbox_backups");
+    const std::string logs_root = bbx::hostfs::JoinPath(backup_root, "logs");
+    if (!bbx::hostfs::MkDir(logs_root, true)) {
+        if (detail) *detail = "could not create bbxbox_backups\\logs on the selected folder";
+        return false;
+    }
+
+    std::size_t copied = 0;
+    std::size_t failed = 0;
+    for (const char* name : {"loader.log", "errors.log", "crash.log", "memory-selftest.txt"}) {
+        const std::string src = bbx::hostfs::JoinPath(local_state_dir, name);
+        if (!bbx::hostfs::Exists(src)) continue;
+        const std::string dst = bbx::hostfs::JoinPath(logs_root, name);
+        if (CopyFileAtomic(src, dst)) ++copied;
+        else ++failed;
+    }
+    if (copied == 0 && failed == 0) {
+        if (detail) *detail = "no diagnostic logs found in LocalState";
+        return false;
+    }
+    char message[160] = {};
+    std::snprintf(message, sizeof(message), "exported %zu diagnostic file(s) to bbxbox_backups\\logs",
+                  copied);
+    if (detail) *detail = message;
+    return failed == 0;
+}
+
 bool RestoreSavesFromUsb(const std::string& usb_root, const std::string& data_dir,
                          std::string* detail) {
     if (usb_root.empty() || data_dir.empty()) {

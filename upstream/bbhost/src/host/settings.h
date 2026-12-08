@@ -65,6 +65,8 @@ struct HostSettings {
     // rest, from `outer` out it is pushed all the way.
     float stick_inner[2] = {0.0f, 0.0f};
     float stick_outer[2] = {1.0f, 1.0f};
+    float camera_sensitivity = 1.0f; // Xbox right-stick response, 0.5 to 1.5
+    bool invert_camera_x = false, invert_camera_y = false;
 
     // Graphics (the CSGraphicsConfig-shaped part; engine/graphics_patch.cpp,
     // host/shader_patch.cpp apply them)

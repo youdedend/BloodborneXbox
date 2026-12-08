@@ -17,6 +17,18 @@
 
 namespace bbx::platform {
 
+enum class LauncherTab : std::uint8_t {
+    kPlay = 0,
+    kDisplay,
+    kInput,
+    kGameplay,
+    kStability,
+    kStorage,
+    kDebug,
+};
+inline constexpr int kLauncherTabCount = 7;
+[[nodiscard]] const char* LauncherTabName(LauncherTab tab);
+
 enum class Action : std::uint8_t {
     kNone = 0,
     kStartGame,
@@ -43,9 +55,32 @@ enum class Action : std::uint8_t {
     kRestoreSavesFromUsb,
     kMemorySelfTest,
     kQuit,
+    kOpenDebugMenu,
+    kCycleMasterVolume,
+    kCycleCameraSensitivity,
+    kCycleCameraFov,
+    kCycleCameraDistance,
+    kToggleInvertCameraX,
+    kToggleInvertCameraY,
+    kEditHunterName,
+    kToggleTelemetry,
+    kToggleVerboseLogging,
+    kToggleSafeModeNextBoot,
+    kResetSafeSeriesSDefaults,
+    kFlushLogs,
+    kExportDiagnostics,
+    kCycleLodBias,
+    kToggleSsao,
+    kToggleAntiAlias,
+    kToggleDynamicShadows,
+    kToggleChromaticAberration,
+    kToggleMotionBlur,
+    kToggleDepthOfField,
+    kToggleVignette,
 };
 
 [[nodiscard]] const char* ActionName(Action action);
+[[nodiscard]] LauncherTab LauncherTabForAction(Action action);
 
 struct Item {
     Action action = Action::kNone;
@@ -53,6 +88,7 @@ struct Item {
     std::string hint;   // the second line, when the item is selected
     bool enabled = true;
     bool dangerous = false;  // the base-only "continue anyway"
+    LauncherTab tab = LauncherTab::kPlay;
 };
 
 struct LauncherModel {
@@ -67,9 +103,9 @@ struct LauncherModel {
     std::string status_banner;
     std::string hunter_name;
 
-    // Video, gameplay, post-processing, camera & control preferences
-    // (persisted in LocalState\bbxbox.ini and editable live in L3+R3 menu).
-    int fps_cap = 30;                  // 30 (default Xbox pacing) or 60 (60 FPS++)
+    // Video, gameplay, post-processing, camera, audio and controller preferences.
+    // Persisted in LocalState\\bbxbox.ini and editable in the launcher/quick menu.
+    int fps_cap = 30;                  // 30 by default for Xbox pacing; 60 (60 FPS++) is optional.
     int render_res_mode = 0;           // 0 = 1920x1080, 1 = 1600x900, 2 = 1280x720, 3 = 960x540
     bool vsync = true;                 // DXGI sync interval 1 vs 0 (Xbox default: on)
     bool allow_tearing = false;        // DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING (Xbox default: off)
@@ -90,9 +126,27 @@ struct LauncherModel {
     int fov_percent = 100;             // 100..125% in 5% steps (live LockCamParam)
     int camera_distance_percent = 100; // 90..130% in 10% steps (live LockCamParam)
     int stick_deadzone_percent = 10;   // 0..20% in 5% steps (radial stick deadzone)
+    int camera_sensitivity_percent = 100; // 50..150% right-stick camera response
+    bool invert_camera_x = false;
+    bool invert_camera_y = false;
+    int master_volume_percent = 100;   // 0..100% host audio output gain
     bool auto_backup_saves = true;     // auto-mirror savedata to USB on exit
 
-    // The `<dump>\mods` overlay: a directory the player drops loose files into
+    // Debug-page preferences. Telemetry here controls the live display; the
+    // safety watchdog and its stall protection remain enabled independently.
+    bool telemetry_visible = true;
+    bool verbose_logging = false;
+    bool safe_mode_next_boot = false;
+
+    // Live Xbox resource limits loaded from [xbox] in bbxbox.ini. The Stability
+    // page reports the active values; the one-button Series S reset reapplies
+    // the safe defaults to the runtime and persists them.
+    int reserve_os_cores = 2;
+    int guest_max_cores = 4;
+    int max_cp_backlog = 2;
+    int max_present_ms_abort = 1800;
+
+    // The `<dump>\\mods` overlay: a directory the player drops loose files into
     // (`msg/`, `font/`, `menu/` - the Arabic localisation patch for CUSA03173
     // v1.09 is exactly that) which resolves ahead of `dvdroot_ps4` without the
     // dump being touched. `mods_present` is whether the directory exists,
@@ -115,6 +169,8 @@ struct LauncherModel {
     // item (the same action if it still exists, else the first enabled one).
     void Rebuild();
     void Move(int delta);  // wraps; skips disabled items; -1 up, +1 down
+    void MoveInTab(LauncherTab tab, int delta);
+    [[nodiscard]] bool SelectTab(LauncherTab tab);
     [[nodiscard]] const Item* Current() const;
 
     // What activating the current item means. kNone for a disabled item.

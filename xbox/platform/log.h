@@ -74,8 +74,8 @@ void InstallLastChanceLogger();
 // The last line logged, for the crash handler (no allocation on that path).
 const char* LastLine();
 
-// Snapshot of the most recent formatted log lines (chronological, up to 16),
-// read by the stall detector when present count freezes while visible.
+// Snapshot of the most recent formatted log lines (chronological, up to 64),
+// used by the stall detector and the scrollable Xbox Debug menu.
 [[nodiscard]] std::vector<std::string> LogRecentLines();
 
 // --- the black box on the player's stick -----------------------------------

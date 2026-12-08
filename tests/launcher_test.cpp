@@ -4,6 +4,7 @@
 #include "xbox/platform/launcher.h"
 
 #include <algorithm>
+#include <array>
 #include <string>
 
 using namespace bbx::platform;
@@ -248,6 +249,111 @@ TEST(GameplayEnhancementsDeadzoneAutoBackupAndHunterName) {
 
     const std::string footer = model.Footer();
     CHECK(footer.find("Hunter: Gehrman") != std::string::npos);
+    CHECK(LauncherTabForAction(Action::kEditHunterName) == LauncherTab::kGameplay);
+}
+
+TEST(SevenLauncherTabsExposeSettingsAndDiagnosticsByCategory) {
+    LauncherModel model;
+    model.layout = ReadyLayout();
+    model.has_usb = true;
+    model.mods_present = true;
+    model.Rebuild();
+
+    CHECK_EQ(kLauncherTabCount, 7);
+    CHECK(std::string(LauncherTabName(LauncherTab::kPlay)) == "Play");
+    CHECK(std::string(LauncherTabName(LauncherTab::kDisplay)) == "Display & Performance");
+    CHECK(std::string(LauncherTabName(LauncherTab::kInput)) == "Audio & Input");
+    CHECK(std::string(LauncherTabName(LauncherTab::kGameplay)) == "Bloodborne QoL");
+    CHECK(std::string(LauncherTabName(LauncherTab::kStability)) == "Xbox Stability & Resource Caps");
+    CHECK(std::string(LauncherTabName(LauncherTab::kStorage)) == "Storage & Logs");
+    CHECK(std::string(LauncherTabName(LauncherTab::kDebug)) == "Debug");
+
+    std::array<bool, kLauncherTabCount> seen{};
+    for (const Item& item : model.items) {
+        const auto tab = static_cast<std::size_t>(item.tab);
+        CHECK(tab < seen.size());
+        if (tab < seen.size()) seen[tab] = true;
+    }
+    for (bool present : seen) CHECK(present);
+
+    CHECK(LauncherTabForAction(Action::kStartGame) == LauncherTab::kPlay);
+    CHECK(LauncherTabForAction(Action::kCycleResolution) == LauncherTab::kDisplay);
+    CHECK(LauncherTabForAction(Action::kCycleMasterVolume) == LauncherTab::kInput);
+    CHECK(LauncherTabForAction(Action::kCycleCameraFov) == LauncherTab::kInput);
+    CHECK(LauncherTabForAction(Action::kEditHunterName) == LauncherTab::kGameplay);
+    CHECK(LauncherTabForAction(Action::kToggleSkipLogos) == LauncherTab::kGameplay);
+    CHECK(LauncherTabForAction(Action::kResetSafeSeriesSDefaults) == LauncherTab::kStability);
+    CHECK(LauncherTabForAction(Action::kBackupSavesToUsb) == LauncherTab::kStorage);
+    CHECK(LauncherTabForAction(Action::kFlushLogs) == LauncherTab::kDebug);
+
+    CHECK(Has(model, Action::kCycleMasterVolume));
+    CHECK(Has(model, Action::kCycleCameraSensitivity));
+    CHECK(Has(model, Action::kCycleCameraFov));
+    CHECK(Has(model, Action::kCycleCameraDistance));
+    CHECK(Has(model, Action::kToggleInvertCameraX));
+    CHECK(Has(model, Action::kToggleInvertCameraY));
+    CHECK(Has(model, Action::kEditHunterName));
+    CHECK(Has(model, Action::kToggleTelemetry));
+    CHECK(Has(model, Action::kToggleVerboseLogging));
+    CHECK(Has(model, Action::kToggleSafeModeNextBoot));
+    CHECK(Has(model, Action::kFlushLogs));
+    CHECK(Has(model, Action::kExportDiagnostics));
+
+    CHECK(model.SelectTab(LauncherTab::kInput));
+    CHECK(model.Current() != nullptr);
+    CHECK(model.Current()->tab == LauncherTab::kInput);
+    model.MoveInTab(LauncherTab::kInput, 1);
+    CHECK(model.Current() != nullptr);
+    CHECK(model.Current()->tab == LauncherTab::kInput);
+    model.MoveInTab(LauncherTab::kInput, -1);
+    CHECK(model.Current() != nullptr);
+    CHECK(model.Current()->tab == LauncherTab::kInput);
+    CHECK(!model.SelectTab(static_cast<LauncherTab>(255)));
+}
+
+TEST(StabilityPageReportsActiveCapsAndSafeSeriesReset) {
+    LauncherModel model;
+    model.layout = ReadyLayout();
+    model.reserve_os_cores = 3;
+    model.guest_max_cores = 8;
+    model.max_cp_backlog = 4;
+    model.max_present_ms_abort = 2200;
+    model.Rebuild();
+
+    bool reserve = false;
+    bool guest = false;
+    bool backlog = false;
+    bool present = false;
+    bool reset = false;
+    for (const Item& item : model.items) {
+        if (item.tab != LauncherTab::kStability) continue;
+        reserve = reserve || item.label == "reserve_os_cores: 3";
+        guest = guest || item.label == "guest_max_cores: 8";
+        backlog = backlog || item.label == "max_cp_backlog: 4";
+        present = present || item.label == "max_present_ms_abort: 2200 ms";
+        if (item.action == Action::kResetSafeSeriesSDefaults) {
+            reset = item.enabled && item.hint.find("CPU/queue/present caps") != std::string::npos;
+        }
+    }
+    CHECK(reserve);
+    CHECK(guest);
+    CHECK(backlog);
+    CHECK(present);
+    CHECK(reset);
+}
+
+TEST(StorageTabKeepsTheBuiltInXboxFolderPicker) {
+    LauncherModel model;
+    model.layout = ReadyLayout();
+    model.Rebuild();
+    const auto picker = std::find_if(model.items.begin(), model.items.end(), [](const Item& item) {
+        return item.action == Action::kPickDump;
+    });
+    CHECK(picker != model.items.end());
+    if (picker != model.items.end()) {
+        CHECK(picker->tab == LauncherTab::kStorage);
+        CHECK(picker->hint.find("built-in Xbox system folder picker") != std::string::npos);
+    }
 }
 
 TEST(PerformanceResolutionAndShadowControls) {

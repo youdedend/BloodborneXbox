@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The HUD's geometry (see hud.h): Apple dark-glass primitives and smooth
-// anti-aliased Inter 4.0 Medium text quads (ui_font_atlas.h).
+// HUD geometry and the 1024px anti-aliased Inter glyph atlas. Text is laid out
+// at a 10px line-height unit so 1080p body copy clears the console's 22-26px floor.
 #include "xbox/platform/hud.h"
 #include "xbox/platform/ui_font_atlas.h"
 
@@ -57,7 +57,7 @@ const UiFontGlyph& LookupUiFontGlyph(char c) {
 float Hud::UiTextWidth(std::string_view text, float scale) {
     if (text.empty()) return 0.0f;
     if (scale <= 0.0f) scale = 1.0f;
-    const float cap_px = 7.0f * scale;
+    const float cap_px = kUiTextHeightPxPerScale * scale;
     float w = 0.0f;
     for (const char ch : text) {
         w += LookupUiFontGlyph(ch).advance * cap_px;
@@ -72,7 +72,7 @@ float Hud::HintBar(std::string_view hints, float scale) {
     if (safe_w <= 0.0f) return 0.0f;
     const float text_h = UiTextHeight(scale);
     const float pad = std::max(8.0f, text_h * 0.55f);
-    const float bar_h = text_h + pad * 2.0f;
+    const float bar_h = HintBarHeightForScale(scale);
     // Truncate rather than overflow: a hint cut off at the safe edge is a hint
     // that vanishes on a TV with overscan instead of one that says less.
     std::string fitted(hints);
@@ -80,24 +80,24 @@ float Hud::HintBar(std::string_view hints, float scale) {
         fitted.pop_back();
     }
     const float y = height_ - safe.bottom - bar_h;
-    RoundedPanel(safe.left, y, safe_w, bar_h, bar_h * 0.5f, HudColor::AppleSurface());
-    Hairline(safe.left + bar_h * 0.5f, y, safe_w - bar_h, HudColor::AppleHairline());
+    RoundedPanel(safe.left, y, safe_w, bar_h, bar_h * 0.5f, ThemeTokens::surface);
+    Hairline(safe.left + bar_h * 0.5f, y, safe_w - bar_h, ThemeTokens::border);
     if (!fitted.empty()) {
         const float text_w = UiTextWidth(fitted, scale);
         UiText(safe.left + (safe_w - text_w) * 0.5f, y + (bar_h - text_h) * 0.5f, scale, fitted,
-               HudColor::AppleSecondary());
+               ThemeTokens::text_muted);
     }
     return bar_h;
 }
 
 float Hud::UiTextHeight(float scale) {
     if (scale <= 0.0f) scale = 1.0f;
-    return 7.0f * scale;
+    return TextLinePxForScale(scale);
 }
 
 void Hud::UiText(float x, float y, float scale, std::string_view text, HudColor colour) {
     if (scale <= 0.0f) scale = 1.0f;
-    const float cap_px = 7.0f * scale;
+    const float cap_px = kUiTextHeightPxPerScale * scale;
     float pen = std::round(x);
     const float base_y = std::round(y);
     for (const char ch : text) {
@@ -155,21 +155,16 @@ void Hud::RoundedPanel(float x, float y, float width, float height, float radius
 void Hud::GlassCard(float x, float y, float width, float height, float radius, HudColor fill,
                     HudColor border) {
     if (width <= 0.0f || height <= 0.0f) return;
-    // Soft ambient elevation shadow (2 layered rounded silhouettes).
-    RoundedPanel(x - 6.0f, y + 10.0f, width + 12.0f, height + 10.0f, radius + 5.0f,
-                 HudColor{0.0f, 0.0f, 0.0f, 0.24f});
-    RoundedPanel(x - 2.0f, y + 4.0f, width + 4.0f, height + 4.0f, radius + 2.0f,
-                 HudColor{0.0f, 0.0f, 0.0f, 0.34f});
-    // Outer 1px hairline border.
-    const float b = std::max(1.25f, width * 0.0012f);
-    RoundedPanel(x - b, y - b, width + b * 2.0f, height + b * 2.0f, radius + b, border);
-    // Main frosted glass body.
-    RoundedPanel(x, y, width, height, radius, fill);
-    // Subtle Apple top specular rim sheen.
+    // A single dark surface with a quiet brass outline; no stacked glass cards
+    // or floating shadow layers compete with the key art.
+    const float b = std::max(1.5f, width * 0.0015f);
+    RoundedPanel(x, y, width, height, radius, border);
+    RoundedPanel(x + b, y + b, width - b * 2.0f, height - b * 2.0f,
+                 std::max(0.0f, radius - b), fill);
     const float sheen_inset = std::min(radius, width * 0.2f);
     if (width > sheen_inset * 2.0f) {
-        Rect(x + sheen_inset, y, width - sheen_inset * 2.0f, std::max(1.0f, b),
-             HudColor::AppleSpecHighlight());
+        Rect(x + sheen_inset, y + b, width - sheen_inset * 2.0f, b,
+             ThemeTokens::highlight);
     }
 }
 
@@ -177,18 +172,52 @@ void Hud::ToggleSwitch(float x, float y, float height, bool on, bool focused) {
     if (height <= 2.0f) return;
     const float w = height * 1.75f;
     const float r = height * 0.5f;
-    const HudColor track = on ? HudColor::AppleGreen()
-                              : (focused ? HudColor{0.34f, 0.34f, 0.37f, 1.0f}
-                                         : HudColor{0.23f, 0.23f, 0.25f, 1.0f});
+    const HudColor track = on ? ThemeTokens::accent_deep
+                              : (focused ? ThemeTokens::surface_selected
+                                         : ThemeTokens::surface_track);
     RoundedPanel(x, y, w, height, r, track);
     const float pad = std::max(2.0f, height * 0.12f);
     const float knob_d = height - pad * 2.0f;
     const float knob_x = on ? (x + w - pad - knob_d) : (x + pad);
     const float knob_y = y + pad;
-    // Subtle knob drop shadow
-    RoundedPanel(knob_x, knob_y + 1.0f, knob_d, knob_d, knob_d * 0.5f,
-                 HudColor{0.0f, 0.0f, 0.0f, 0.28f});
-    RoundedPanel(knob_x, knob_y, knob_d, knob_d, knob_d * 0.5f, HudColor::White());
+    if (focused) {
+        RoundedPanel(knob_x - 2.0f, knob_y - 2.0f, knob_d + 4.0f, knob_d + 4.0f,
+                     (knob_d + 4.0f) * 0.5f, ThemeTokens::focus_ring);
+    }
+    RoundedPanel(knob_x, knob_y, knob_d, knob_d, knob_d * 0.5f, ThemeTokens::text_primary);
+}
+
+void Hud::ButtonGlyph(float x, float y, float size, std::string_view label) {
+    if (size <= 4.0f || label.empty()) return;
+    HudColor tint = ThemeTokens::antique_gold;
+    const char key = label.front();
+    if (label.size() == 1u) {
+        if (key == 'A' || key == 'a') tint = ThemeTokens::xbox_a;
+        else if (key == 'B' || key == 'b') tint = ThemeTokens::xbox_b;
+        else if (key == 'X' || key == 'x') tint = ThemeTokens::xbox_x;
+        else if (key == 'Y' || key == 'y') tint = ThemeTokens::xbox_y;
+        const float inset = std::max(2.0f, size * 0.11f);
+        RoundedPanel(x, y, size, size, size * 0.5f, tint);
+        RoundedPanel(x + inset, y + inset, size - inset * 2.0f, size - inset * 2.0f,
+                     (size - inset * 2.0f) * 0.5f, ThemeTokens::surface_track);
+        const float scale = size * 0.06f;
+        const float tw = UiTextWidth(label, scale);
+        const float th = UiTextHeight(scale);
+        UiText(x + (size - tw) * 0.5f, y + (size - th) * 0.5f, scale, label, tint);
+        return;
+    }
+
+    const float h = size * 0.62f;
+    const float w = size * 1.52f;
+    const float y_offset = (size - h) * 0.5f;
+    RoundedPanel(x, y + y_offset, w, h, h * 0.25f, ThemeTokens::antique_gold);
+    RoundedPanel(x + 1.5f, y + y_offset + 1.5f, w - 3.0f, h - 3.0f,
+                 h * 0.22f, ThemeTokens::surface_track);
+    const float scale = h * 0.055f;
+    const float tw = UiTextWidth(label, scale);
+    const float th = UiTextHeight(scale);
+    UiText(x + (w - tw) * 0.5f, y + (size - th) * 0.5f, scale, label,
+           ThemeTokens::antique_gold);
 }
 
 float Hud::PillBadge(float x, float y, float height, std::string_view text, float scale,

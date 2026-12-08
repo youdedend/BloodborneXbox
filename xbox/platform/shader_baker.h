@@ -116,6 +116,12 @@ private:
                                            const std::string& usb_root,
                                            std::string* detail = nullptr);
 
+// Exports only diagnostic logs (no saves or settings) into
+// `<usb_root>\bbxbox_backups\logs` using atomic file writes.
+[[nodiscard]] bool ExportDiagnosticsToUsb(const std::string& local_state_dir,
+                                          const std::string& usb_root,
+                                          std::string* detail = nullptr);
+
 // Restores Bloodborne save data from `<usb_root>\bbxbox_backups\savedata` back
 // into `LocalState\data\savedata` using atomic file writes.
 [[nodiscard]] bool RestoreSavesFromUsb(const std::string& usb_root,

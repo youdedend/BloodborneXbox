@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Auto-generated high-DPI anti-aliased R8_UNORM Apple-style Sans-Serif glyph atlas
-// (baked from Inter 4.0 Medium, SIL OFL 1.1, 84 px, 1024x1024 with 16x16 solid white block).
+// Auto-generated high-DPI anti-aliased R8_UNORM glyph atlas for the Bloodborne Xbox UI
+// (Inter 4.0 Medium, SIL OFL 1.1, 84 px source, 1024x1024 with a 16x16 solid white block).
 #pragma once
 
 #include <cstddef>
