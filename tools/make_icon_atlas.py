@@ -60,6 +60,13 @@ def pack_atlas(icons: list[str]) -> tuple[bytearray, dict[str, tuple[float, floa
         w_slots = 2 if name in WIDE else 1
         h_slots = 1
 
+        # Check if the icon fits in the current row; if not, wrap to the next row.
+        if col * SLOT + SLOT * w_slots > ATLAS_W:
+            col = 0
+            row += 1
+        if row * SLOT + SLOT > ATLAS_H:
+            raise SystemExit("Icon atlas overflow")
+
         x0 = col * SLOT
         y0 = row * SLOT
         x1 = x0 + SLOT * w_slots
@@ -85,11 +92,6 @@ def pack_atlas(icons: list[str]) -> tuple[bytearray, dict[str, tuple[float, floa
         uv_map[name] = (u0, v0, u1, v1)
 
         col += w_slots
-        if col * SLOT > ATLAS_W:
-            col = 0
-            row += 1
-        if row * SLOT > ATLAS_H:
-            raise SystemExit("Icon atlas overflow")
 
     return atlas, uv_map
 
