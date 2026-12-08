@@ -37,6 +37,7 @@ OverlayOut OverlayVs(OverlayVertex input) {
                              0.0, 1.0);
     output.uv = input.uv;
     output.color = input.color;
+    output.texsel = input.texsel;
     return output;
 }
 

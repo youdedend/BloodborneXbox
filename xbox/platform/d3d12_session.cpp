@@ -952,9 +952,12 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     }
     status = impl.replay.DrawOverlay();
     if (status != d3d12::Status::kOk) {
-        (void)impl.replay.EndFrame(vsync);
-        impl.present_phase.store("idle", std::memory_order_relaxed);
-        return status;
+        // An unavailable overlay pass must NEVER abort Present() or stop the
+        // display loop. Log once and fall through to EndFrame normally: the
+        // frame still presents (just without overlay text/icons).
+        LogMessage(Level::kWarn,
+                   "d3d12: overlay pass returned %s; presenting without it",
+                   d3d12::StatusName(status));
     }
     impl.present_phase.store("EndFrame_Submit", std::memory_order_relaxed);
     // The span that used to freeze the console: close + submit + Present. It is
