@@ -3841,7 +3841,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                 if (g_session.gpu != nullptr) {
                     const bbx::d3d12::Status trim_status = g_session.gpu->TrimDevice();
                     if (trim_status != bbx::d3d12::Status::kOk) {
-                        bbx::platform::LogF(\"PLM suspend: device Trim() returned %s\",
+                        bbx::platform::LogF("PLM suspend: device Trim() returned %s",
                                             bbx::d3d12::StatusName(trim_status));
                     }
                 }
