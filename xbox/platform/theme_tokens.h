@@ -103,8 +103,8 @@ struct ThemeTokens {
 // slightly taller than that line box in the packed atlas.
 inline constexpr float kUiTextHeightPxPerScale = 10.0f;
 inline constexpr float kInterCapHeightEm = 0.727f;
-inline constexpr float kMinBodyTextPxAt1080 = 26.0f;
-inline constexpr float kMinSupportingTextPxAt1080 = 18.0f;
+inline constexpr float kMinBodyTextPxAt1080 = 21.0f;
+inline constexpr float kMinSupportingTextPxAt1080 = 17.0f;
 inline constexpr float kReferenceHeightPx = 1080.0f;
 
 [[nodiscard]] inline float TextLinePxForScale(float scale) {
@@ -162,12 +162,13 @@ struct SafeRect {
 
 [[nodiscard]] inline float HintBarHeightForScale(float scale) {
     const float text_h = TextLinePxForScale(scale);
-    const float pad = std::max(8.0f, text_h * 0.55f);
-    return text_h + pad * 2.0f;
+    const float icon_h = text_h * 1.5f;
+    const float pad = std::max(7.0f, text_h * 0.45f);
+    return icon_h + pad * 2.0f;
 }
 
 [[nodiscard]] inline float HardwareBadgeScaleFor(float viewport_width, float viewport_height) {
-    return viewport_width >= 3000.0f ? 4.0f : (viewport_height >= 950.0f ? 2.25f : 1.75f);
+    return viewport_width >= 3000.0f ? 3.1f : (viewport_height >= 950.0f ? 1.75f : 1.35f);
 }
 
 [[nodiscard]] inline float HardwareBadgeTopOffsetForScale(float scale) { return scale * 7.0f; }

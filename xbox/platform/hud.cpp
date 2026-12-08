@@ -68,58 +68,76 @@ float Hud::UiTextWidth(std::string_view text, float scale) {
 float Hud::HintBar(std::string_view hints, float scale) {
     // The single clean bottom Xbox hint bar with real Kenney button icons.
     // `hints` is checked for the empty-string contract (returns 0 when there is
-    // nothing to say); the bar always shows the standard controller mapping:
-    // A Select, B Back, Menu Tabs, View Detail, LS + RS Quick Menu.
+    // nothing to say); the bar shows the controller mapping with paired icons:
+    // A Select, B Back, LB + RB Tabs, Menu Hunter Name, LS + RS Quick Menu.
     if (hints.empty() || width_ <= 0.0f || height_ <= 0.0f) return 0.0f;
     const SafeInsets safe = SafeArea();
     const float safe_w = safe.Width(width_);
     if (safe_w <= 0.0f) return 0.0f;
     const float text_h = UiTextHeight(scale);
-    // ButtonIcon expects pixels (not scale units): 1.0 scale = 10 px.
-    const float icon_size = scale * 1.15f * kUiTextHeightPxPerScale;
+    // At 1080p (scale = 1.80 -> text_h = 18 px), icon_size = 27 px (26-28 px),
+    // with +8 px between paired icons and +10 px before label text.
+    const float u = text_h / 18.0f;
+    const float icon_size = text_h * 1.5f;
+    const float pair_gap = 8.0f * u;
+    const float label_gap = 10.0f * u;
+    const float group_gap = 28.0f * u;
     const float bar_h = HintBarHeightForScale(scale);
     const float y = height_ - safe.bottom - bar_h;
     RoundedPanel(safe.left, y, safe_w, bar_h, bar_h * 0.5f, ThemeTokens::surface);
     Hairline(safe.left + bar_h * 0.5f, y, safe_w - bar_h, ThemeTokens::border);
 
-    // Real Kenney icons + labels, centered in the bar.
-    struct HintItem {
-        const char* icon;
+    struct HintGroup {
+        const char* icon1;
+        const char* icon2;
         const char* label;
     };
-    static constexpr HintItem kHints[] = {
-        {"xbox_a", "Select"},
-        {"xbox_b", "Back"},
-        {"xbox_menu", "Tabs"},
-        {"xbox_view", "Detail"},
-        {"xbox_ls", "LS + RS"},
-        {"xbox_rs", "Quick Menu"},
+    static constexpr HintGroup kGroups[] = {
+        {"xbox_a", nullptr, "Select"},
+        {"xbox_b", nullptr, "Back"},
+        {"xbox_lb", "xbox_rb", "Tabs"},
+        {"xbox_menu", nullptr, "Hunter Name"},
+        {"xbox_ls", "xbox_rs", "Quick Menu"},
     };
-    constexpr float kSpacing = 28.0f;
-    // Compute total width to center the row (width-only, no quads pushed).
     auto icon_width = [icon_size](const char* name) -> float {
-        const bool wide = (std::string_view(name) == "xbox_menu" ||
-                           std::string_view(name) == "xbox_view" ||
-                           std::string_view(name) == "xbox_lb" ||
-                           std::string_view(name) == "xbox_rb" ||
-                           std::string_view(name) == "xbox_ls" ||
-                           std::string_view(name) == "xbox_rs");
-        return wide ? icon_size * 1.45f : icon_size;
+        if (name == nullptr) return 0.0f;
+        const std::string_view sv(name);
+        const bool shoulder = (sv == "xbox_lb" || sv == "xbox_rb");
+        return shoulder ? icon_size * 1.65f : icon_size;
     };
-    float total_w = 0.0f;
-    for (const HintItem& item : kHints) {
-        total_w += icon_width(item.icon) + 7.0f + UiTextWidth(item.label, scale) + kSpacing;
-    }
-    total_w -= kSpacing;
+    auto group_width = [&](const HintGroup& g) -> float {
+        float w = icon_width(g.icon1);
+        if (g.icon2 != nullptr) {
+            w += pair_gap + icon_width(g.icon2);
+        }
+        w += label_gap + UiTextWidth(g.label, scale);
+        return w;
+    };
 
-    float x = safe.left + (safe_w - total_w) * 0.5f;
+    std::size_t visible_groups = 0;
+    float total_w = 0.0f;
+    for (const HintGroup& g : kGroups) {
+        const float gw = group_width(g);
+        const float candidate = (visible_groups == 0) ? gw : (total_w + group_gap + gw);
+        if (candidate > safe_w) break;
+        total_w = candidate;
+        ++visible_groups;
+    }
+
+    float x = safe.left + std::max(0.0f, (safe_w - total_w) * 0.5f);
     const float icon_y = y + (bar_h - icon_size) * 0.5f;
     const float text_y = y + (bar_h - text_h) * 0.5f;
-    for (const HintItem& item : kHints) {
-        const float glyph_w = ButtonIcon(x, icon_y, icon_size, item.icon,
-                                         ThemeTokens::antique_gold);
-        UiText(x + glyph_w + 7.0f, text_y, scale, item.label, ThemeTokens::text_muted);
-        x += glyph_w + 7.0f + UiTextWidth(item.label, scale) + kSpacing;
+    for (std::size_t i = 0; i < visible_groups; ++i) {
+        const HintGroup& g = kGroups[i];
+        float cursor = x;
+        cursor += ButtonIcon(cursor, icon_y, icon_size, g.icon1, ThemeTokens::antique_gold);
+        if (g.icon2 != nullptr) {
+            cursor += pair_gap;
+            cursor += ButtonIcon(cursor, icon_y, icon_size, g.icon2, ThemeTokens::antique_gold);
+        }
+        cursor += label_gap;
+        UiText(cursor, text_y, scale, g.label, ThemeTokens::text_muted);
+        x = cursor + UiTextWidth(g.label, scale) + group_gap;
     }
     return bar_h;
 }
@@ -258,7 +276,7 @@ float Hud::ButtonIcon(float x, float y, float size, std::string_view icon_name,
                       HudColor tint) {
     if (size <= 4.0f || icon_name.empty()) return 0.0f;
 
-    // Look up the UV rect for this icon in the icon atlas.
+    // Look up the UV rect for this icon in the 1024x1024 icon atlas.
     const UiIconRect* rect = nullptr;
     if (icon_name == "xbox_a")      rect = &kUiIcon_xbox_a;
     else if (icon_name == "xbox_b") rect = &kUiIcon_xbox_b;
@@ -273,25 +291,30 @@ float Hud::ButtonIcon(float x, float y, float size, std::string_view icon_name,
     else if (icon_name == "xbox_rs") rect = &kUiIcon_xbox_rs;
     else return 0.0f;
 
-    // Wide glyphs (menu/view/lb/rb/ls/rs) get extra horizontal room so they
-    // are not squished into circles.
-    const bool wide = (icon_name == "xbox_menu" || icon_name == "xbox_view" ||
-                       icon_name == "xbox_lb" || icon_name == "xbox_rb" ||
-                       icon_name == "xbox_ls" || icon_name == "xbox_rs");
-    // Wide glyphs occupy a 2:1 UV cell (two 128px slots). Draw at 1.45x width
-    // with proportional height so the icon is not squished vertically.
-    const float w = wide ? size * 1.45f : size;
-    const float h = wide ? size * 0.725f : size;
+    // Wide shoulder bumpers (LB/RB) keep the exact same full height (`size`) as
+    // round button icons (never 0.725x shorter) and render at `size * 1.65f` wide.
+    const bool shoulder = (icon_name == "xbox_lb" || icon_name == "xbox_rb");
+    const float h = size;
+    const float w = shoulder ? size * 1.65f : size;
+
+    // Sample only the canonical first 128x128 sprite slot (never the duplicated
+    // second slot in [128..256)), trimming empty transparent padding down to a
+    // clean 2-texel AA border around the 96x96 (round) or 96x64 (LB/RB) artwork.
+    constexpr float kInvAtlas = 1.0f / static_cast<float>(kUiIconAtlasW);
+    const float u0 = rect->u0 + 14.0f * kInvAtlas;
+    const float u1 = rect->u0 + 114.0f * kInvAtlas;
+    const float v0 = rect->v0 + (shoulder ? 30.0f : 14.0f) * kInvAtlas;
+    const float v1 = rect->v0 + (shoulder ? 98.0f : 114.0f) * kInvAtlas;
 
     HudQuad quad{};
     quad.x = x;
     quad.y = y;
     quad.width = w;
     quad.height = h;
-    quad.u0 = rect->u0;
-    quad.v0 = rect->v0;
-    quad.u1 = rect->u1;
-    quad.v1 = rect->v1;
+    quad.u0 = u0;
+    quad.v0 = v0;
+    quad.u1 = u1;
+    quad.v1 = v1;
     quad.r = tint.r;
     quad.g = tint.g;
     quad.b = tint.b;

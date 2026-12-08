@@ -285,7 +285,7 @@ void LauncherModel::Rebuild() {
              "max_present_ms_abort: " + std::to_string(max_present_ms_abort) + " ms",
              "Present-stall tripwire threshold before the emergency exit");
     add(Action::kResetSafeSeriesSDefaults, "Reset to Safe Series S Defaults",
-        "Restore safe CPU/queue/present caps, 30 FPS, 900p, VSync and conservative effects now");
+        "Restore safe CPU/queue/present caps, 30 FPS, 720p (540p in Safe Mode), VSync and conservative effects now");
 
     // Storage & Logs. Folder selection remains the built-in Xbox system picker;
     // its FutureAccessList grant is persisted so the app never browses USB itself.

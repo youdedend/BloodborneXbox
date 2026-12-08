@@ -14,8 +14,10 @@ ConsoleCaps ConsoleCapsFor(ConsoleModel model) {
         return ConsoleCaps{model, "Xbox One S", 1920, 1080, 2};
     case ConsoleModel::kXboxSeriesS:
         // Xbox Series S can output a 4K HDMI mode, but creating a 3840x2160 UWP
-        // swapchain crashes on console hardware; cap safely at 1440p.
-        return ConsoleCaps{model, "Xbox Series S", 2560, 1440, 1};
+        // swapchain crashes on console hardware; cap safely at 1440p and default
+        // internal render resolution to 720p (1280x720) to stay comfortably
+        // inside Series S's ~5 GiB Dev Mode UWP memory ceiling.
+        return ConsoleCaps{model, "Xbox Series S", 2560, 1440, 2};
     case ConsoleModel::kXboxOneX:
         return ConsoleCaps{model, "Xbox One X", 3840, 2160, 1};
     case ConsoleModel::kXboxSeriesX:

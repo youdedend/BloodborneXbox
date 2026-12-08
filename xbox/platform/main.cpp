@@ -239,7 +239,7 @@ void ApplyXboxResourceCaps(bool pin_caller_as_ui, bool log_result) {
     model.reserve_os_cores = std::clamp(model.reserve_os_cores, 0, 4);
     model.guest_max_cores = std::clamp(model.guest_max_cores, 1, 64);
     model.max_cp_backlog = std::clamp(model.max_cp_backlog, 1, 16);
-    model.max_present_ms_abort = std::clamp(model.max_present_ms_abort, 600, 10000);
+    model.max_present_ms_abort = std::clamp(model.max_present_ms_abort, 600, 3500);
     g_xbox_reserve_os_cores = static_cast<std::uint32_t>(model.reserve_os_cores);
     g_xbox_guest_max_cores = static_cast<std::uint32_t>(model.guest_max_cores);
     g_xbox_max_cp_backlog = static_cast<std::uint32_t>(model.max_cp_backlog);
@@ -874,16 +874,16 @@ public:
                           g_last_ui_heartbeat_ms.load(std::memory_order_acquire);
                       const std::uint64_t last_pres =
                           g_last_present_tick_ms.load(std::memory_order_acquire);
-                      // When the GPU watch reports idle/0 outstanding, a UI
-                      // stall is almost certainly a guest-side PSO/shader
-                      // compile or memory stall — not a real hang. Raise the
-                      // kill threshold so cold shader compiles never kill
-                      // Bloodborne.
+                      // Hard 3,500 ms watchdog ceiling (never 10,000 ms): Present()
+                      // now returns immediately via try_lock_for(25ms) when a guest
+                      // thread holds gpu_mutex, so ui-main keeps ticking its heartbeat
+                      // during cold PSO compiles while any real hang terminates cleanly
+                      // with exit code 1 before freezing Xbox OS.
                       std::uint64_t threshold_ms = bbx::d3d12::kUiPresentWatchdogMs;
                       if (g_session.gpu != nullptr &&
                           g_session.gpu->HealthLockFree() == bbx::d3d12::GpuHealth::kIdle &&
                           g_session.gpu->LastOutstandingLockFree() == 0) {
-                          threshold_ms = 10000;
+                          threshold_ms = 3500;
                       }
                       const bbx::d3d12::UiPresentWatchdogVerdict v =
                           bbx::d3d12::EvaluateUiPresentWatchdog(now_ms, last_hb, last_pres,
@@ -1159,7 +1159,9 @@ void SyncBridgeSettings() {
 
 void ApplySafeSeriesSDefaults() {
     g_session.model.fps_cap = 30;
-    g_session.model.render_res_mode = 1;  // 900p internal render on Series S
+    // Series S safe default: 1280x720 (720p) to stay comfortably inside the
+    // ~5 GiB Dev Mode UWP memory ceiling, or 960x540 (540p) in Safe Mode.
+    g_session.model.render_res_mode = bbx::platform::InSafeMode() ? 3 : 2;
     g_session.model.vsync = true;
     g_session.model.allow_tearing = false;
     g_session.model.perf_hud = false;
@@ -1999,7 +2001,9 @@ void OnAction(PadAction action) {
             SyncBridgeSettings();
             SaveLayoutSettings();
             g_session.model.status_banner =
-                "Safe Series S profile applied: CPU/queue/present caps, 30 FPS, 900p, VSync and conservative effects.";
+                bbx::platform::InSafeMode()
+                    ? "Safe Mode Series S profile applied: CPU/queue/present caps, 30 FPS, 540p, VSync and conservative effects."
+                    : "Safe Series S profile applied: CPU/queue/present caps, 30 FPS, 720p, VSync and conservative effects.";
             RefreshLauncher();
             return;
         case bbx::platform::Action::kOpenDebugMenu:
@@ -2134,9 +2138,9 @@ void DrawVirtualKeyboard(bbx::platform::Hud& hud, float x, float y, float inner_
     using bbx::platform::Hud;
     using bbx::platform::HudColor;
     using bbx::platform::ThemeTokens;
-    const float title_s = u * 3.6f;
-    const float body_s = u * 2.7f;
-    const float small_s = u * 2.1f;
+    const float title_s = u * 2.85f;
+    const float body_s = u * 2.10f;
+    const float small_s = u * 1.75f;
 
     hud.UiText(x, y, title_s, title, ThemeTokens::text_primary);
     y += Hud::UiTextHeight(title_s) + u * 10.0f;
@@ -2183,30 +2187,36 @@ void DrawVirtualKeyboard(bbx::platform::Hud& hud, float x, float y, float inner_
 }
 
 float DrawControllerHint(bbx::platform::Hud& hud, float x, float y, float u,
-                         const char* glyph, const char* label) {
-    const float size = u * 24.0f;
-    // Map the short glyph name to the Kenney icon atlas name.
-    const std::string key = glyph != nullptr ? glyph : "";
-    std::string icon_name;
-    if (key == "A") icon_name = "xbox_a";
-    else if (key == "B") icon_name = "xbox_b";
-    else if (key == "X") icon_name = "xbox_x";
-    else if (key == "Y") icon_name = "xbox_y";
-    else if (key == "LB") icon_name = "xbox_lb";
-    else if (key == "RB") icon_name = "xbox_rb";
-    else if (key == "Menu") icon_name = "xbox_menu";
-    else if (key == "View") icon_name = "xbox_view";
-    else if (key == "LS") icon_name = "xbox_ls";
-    else if (key == "RS") icon_name = "xbox_rs";
-    else icon_name = "xbox_a";
-    const float glyph_w = hud.ButtonIcon(x, y, size, icon_name,
-                                         bbx::platform::ThemeTokens::antique_gold);
-    const float text_scale = u * 1.8f;
+                         const char* glyph, const char* label,
+                         const char* second_glyph = nullptr) {
+    const float size = u * 27.0f;
+    auto map_icon = [](const char* g) -> const char* {
+        const std::string_view key = g != nullptr ? g : "";
+        if (key == "A") return "xbox_a";
+        if (key == "B") return "xbox_b";
+        if (key == "X") return "xbox_x";
+        if (key == "Y") return "xbox_y";
+        if (key == "LB") return "xbox_lb";
+        if (key == "RB") return "xbox_rb";
+        if (key == "Menu") return "xbox_menu";
+        if (key == "View") return "xbox_view";
+        if (key == "LS") return "xbox_ls";
+        if (key == "RS") return "xbox_rs";
+        return "xbox_a";
+    };
+    x += hud.ButtonIcon(x, y, size, map_icon(glyph),
+                        bbx::platform::ThemeTokens::antique_gold);
+    if (second_glyph != nullptr && *second_glyph != '\0') {
+        x += u * 8.0f;
+        x += hud.ButtonIcon(x, y, size, map_icon(second_glyph),
+                            bbx::platform::ThemeTokens::antique_gold);
+    }
+    const float text_scale = u * 1.75f;
     const float text_y = y + (size - bbx::platform::Hud::UiTextHeight(text_scale)) * 0.5f;
-    x += glyph_w + u * 7.0f;
+    x += u * 10.0f;
     hud.UiText(x, text_y, text_scale, label != nullptr ? label : "",
                bbx::platform::ThemeTokens::text_muted);
-    return x + bbx::platform::Hud::UiTextWidth(label != nullptr ? label : "", text_scale) + u * 18.0f;
+    return x + bbx::platform::Hud::UiTextWidth(label != nullptr ? label : "", text_scale) + u * 24.0f;
 }
 
 void DrawLauncherTabs(bbx::platform::Hud& hud, float x, float y, float width, float height,
@@ -2290,14 +2300,14 @@ void DrawLauncherItemRow(bbx::platform::Hud& hud, const bbx::platform::Item& ite
         const std::string name = item.label.substr(0, colon);
         const std::string value = item.label.substr(colon + 2u);
         if ((IsOnValue(value) || IsOffValue(value)) && item.enabled) {
-            const float sw_h = u * 24.0f;
+            const float sw_h = u * 20.0f;
             const float sw_w = sw_h * 1.75f;
             hud.UiText(left, text_y, body_s,
                        FitTextToWidth(name, body_s, available_w - sw_w - u * 12.0f), label_color);
             hud.ToggleSwitch(right - sw_w, y + (row_h - sw_h) * 0.5f,
                              sw_h, IsOnValue(value), selected);
         } else {
-            const float chev = item.enabled ? u * 12.0f : 0.0f;
+            const float chev = item.enabled ? u * 10.0f : 0.0f;
             const float value_limit = available_w * 0.48f;
             const std::string fitted_value = FitTextToWidth(value, body_s, value_limit);
             const float value_w = Hud::UiTextWidth(fitted_value, body_s);
@@ -2315,19 +2325,20 @@ void DrawLauncherItemRow(bbx::platform::Hud& hud, const bbx::platform::Item& ite
         }
     } else {
         if (show_run_hint && item.enabled && selected) {
-            const float glyph_size = u * 22.0f;
-            const float run_s = u * 1.8f;
+            const float glyph_size = u * 26.0f;
+            const float run_s = u * 1.75f;
             const float run_w = Hud::UiTextWidth("Run", run_s);
-            const float gx = right - glyph_size - u * 8.0f - run_w;
+            const float gx = right - glyph_size - u * 10.0f - run_w;
             const std::string fitted = FitTextToWidth(item.label, body_s,
                                                        std::max(0.0f, gx - left - u * 12.0f));
             hud.UiText(left, text_y, body_s, fitted, label_color);
             hud.ButtonIcon(gx, y + (row_h - glyph_size) * 0.5f, glyph_size, "xbox_a",
                            ThemeTokens::antique_gold);
-            hud.UiText(gx + glyph_size + u * 8.0f, text_y, run_s, "Run",
+            hud.UiText(gx + glyph_size + u * 10.0f,
+                       y + (row_h - Hud::UiTextHeight(run_s)) * 0.5f, run_s, "Run",
                        ThemeTokens::text_primary);
         } else {
-            const float chev = item.enabled ? u * 12.0f : 0.0f;
+            const float chev = item.enabled ? u * 10.0f : 0.0f;
             const std::string fitted = FitTextToWidth(
                 item.label, body_s, std::max(0.0f, available_w - chev - u * 12.0f));
             hud.UiText(left, text_y, body_s, fitted, label_color);
@@ -2348,7 +2359,7 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
     const float height = hud.Height();
     const bool reserve_hint_bar = bbx::bridge::Flips() == 0 && !bbx::bridge::Running();
     const float hint_reservation = reserve_hint_bar
-                                       ? bbx::platform::HintBarHeightForScale(2.15f * u) + u * 8.0f
+                                       ? bbx::platform::HintBarHeightForScale(1.80f * u) + u * 8.0f
                                        : 0.0f;
     const float badge_reservation = bbx::bridge::Flips() == 0
                                         ? bbx::platform::HardwareBadgeReservationForScale(
@@ -2358,19 +2369,22 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
     const bbx::platform::SafeRect content = bbx::platform::SafeContentRectFor(
         width, height, hint_reservation, badge_reservation);
     const float pad_x = u * 34.0f;
-    const float pad_y = u * 24.0f;
+    const float pad_y = u * 22.0f;
     const float card_w = std::min(content.Width() * 0.90f, u * 1500.0f);
     const float inner_w = card_w - pad_x * 2.0f;
-    const float header_h = Hud::UiTextHeight(title_s) + u * 18.0f;
-    const float tab_h = Hud::UiTextHeight(tab_s) + u * 16.0f;
-    const float row_h = Hud::UiTextHeight(body_s) + u * 18.0f;
-    const float metric_h = Hud::UiTextHeight(sub_s) + u * 5.0f;
+    const float header_h = Hud::UiTextHeight(title_s) + u * 16.0f;
+    const float tab_h = Hud::UiTextHeight(tab_s) + u * 15.5f;
+    const float row_h = Hud::UiTextHeight(body_s) + u * 19.5f;
+    const float metric_h = Hud::UiTextHeight(sub_s) + u * 5.5f;
     constexpr std::size_t kVisibleLogLines = 7u;
-    const float log_line_h = Hud::UiTextHeight(sub_s) + u * 2.0f;
+    const float log_title_s = u * 1.45f;
+    const float log_line_h = Hud::UiTextHeight(sub_s) + u * 3.5f;
+    const float metric_rows = g_session.model.telemetry_visible ? 7.0f : 1.0f;
     const float card_h = std::min(
         content.Height(),
-        pad_y * 2.0f + header_h + tab_h + metric_h * 6.0f +
-            row_h * 6.0f + log_line_h * static_cast<float>(kVisibleLogLines) + u * 72.0f);
+        pad_y * 2.0f + header_h + tab_h + u * 12.0f + metric_h * metric_rows +
+            u * 4.0f + row_h * 6.0f + u * 12.0f + Hud::UiTextHeight(log_title_s) + u * 4.0f +
+            log_line_h * static_cast<float>(kVisibleLogLines) + u * 14.0f + u * 27.0f);
     const float cx = content.left + (content.Width() - card_w) * 0.5f;
     const float cy = content.top + (content.Height() - card_h) * 0.5f;
     hud.GlassCard(cx, cy, card_w, card_h, u * 20.0f);
@@ -2378,7 +2392,7 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
     const float x = cx + pad_x;
     float y = cy + pad_y;
     hud.UiText(x, y, title_s, "Xbox Debug", ThemeTokens::text_primary);
-    const float badge_text_s = u * 1.5f;
+    const float badge_text_s = u * 1.35f;
     const std::string tier = g_session.gpu
                                  ? g_session.gpu->Console().name
                                  : bbx::platform::ConsoleCapsFor(bbx::platform::QueryConsoleModel()).name;
@@ -2506,12 +2520,11 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
     }
     y += actions_h + u * 8.0f;
 
-    const float log_title_s = u * 1.8f;
     char log_title[96];
     std::snprintf(log_title, sizeof(log_title), "RECENT LOGS  |  %zu / 50  |  D-pad Left/Right scroll",
                   recent.size());
     hud.UiText(x + u * 4.0f, y, log_title_s, log_title, ThemeTokens::antique_gold);
-    y += Hud::UiTextHeight(log_title_s) + u * 3.0f;
+    y += Hud::UiTextHeight(log_title_s) + u * 4.0f;
     const std::size_t max_scroll = recent.size() > kVisibleLogLines ? recent.size() - kVisibleLogLines : 0u;
     g_session.debug_log_scroll = std::min(g_session.debug_log_scroll, max_scroll);
     const std::size_t first = recent.size() > kVisibleLogLines
@@ -2534,7 +2547,7 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
     hint_x = DrawControllerHint(hud, hint_x, y, u, "B",
                                g_session.debug_overlay_open ? "Close" : "Back");
     if (!g_session.debug_overlay_open) {
-        hint_x = DrawControllerHint(hud, hint_x, y, u, "LB", "Tabs");
+        hint_x = DrawControllerHint(hud, hint_x, y, u, "LB", "Tabs", "RB");
     }
     (void)hint_x;
 }
@@ -2551,16 +2564,16 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
     const float u = std::clamp(height / 1080.0f, 0.65f, 2.2f);
     const bool reserve_hint_bar = !bbx::bridge::Running();
     const float hint_reservation = reserve_hint_bar
-                                       ? bbx::platform::HintBarHeightForScale(2.15f * u) + u * 8.0f
+                                       ? bbx::platform::HintBarHeightForScale(1.80f * u) + u * 8.0f
                                        : 0.0f;
     const float badge_reservation = bbx::platform::HardwareBadgeReservationForScale(
         bbx::platform::HardwareBadgeScaleFor(width, height), u * 12.0f);
     const bbx::platform::SafeRect content = bbx::platform::SafeContentRectFor(
         width, height, hint_reservation, badge_reservation);
-    const float title_s = u * 3.6f;
-    const float body_s = u * 2.7f;
-    const float sub_s = u * 2.1f;
-    const float pill_s = u * 2.0f;
+    const float title_s = u * 2.85f;
+    const float body_s = u * 2.15f;
+    const float sub_s = u * 1.75f;
+    const float pill_s = u * 1.55f;
 
     // 1. Live "Launching Bloodborne" status sheet while the guest initializes.
     if (g_session.launching || bbx::bridge::Running()) {
@@ -2608,10 +2621,10 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
 
     // 2. Virtual keyboard modal sheet (Hunter Name).
     if (g_session.keyboard_open) {
-        const float key_h = Hud::UiTextHeight(u * 2.5f) + u * 11.0f + u * 4.0f;
+        const float key_h = Hud::UiTextHeight(u * 2.10f) + u * 11.0f + u * 4.0f;
         const float card_h = std::min(
             content.Height(),
-            pad_y * 2.0f + u * 100.0f + key_h * static_cast<float>(g_session.keyboard.RowCount()));
+            pad_y * 2.0f + u * 90.0f + key_h * static_cast<float>(g_session.keyboard.RowCount()));
         const float cx = content.left + (content.Width() - card_w) * 0.5f;
         const float cy = content.top + (content.Height() - card_h) * 0.5f;
         hud.GlassCard(cx, cy, card_w, card_h, u * 22.0f);
@@ -2687,7 +2700,7 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
 
     // The dedicated Debug page includes live diagnostics and a scrollable log
     // tail; the other six tabs share the same 10-foot launcher card.
-    const float tab_s = u * 2.3f;
+    const float tab_s = u * 1.85f;
     if (g_session.launcher_tab == static_cast<int>(bbx::platform::LauncherTab::kDebug)) {
         DrawDebugMenu(hud, u, title_s, body_s, sub_s, tab_s);
         return;
@@ -2726,8 +2739,8 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         if (first_row + visible_rows > total_rows) first_row = total_rows - visible_rows;
     }
     const std::size_t end_row = std::min(total_rows, first_row + visible_rows);
-    const std::size_t max_chars = std::max<std::size_t>(42u,
-        static_cast<std::size_t>(inner_w / (u * 11.0f)));
+    const std::size_t max_chars = std::max<std::size_t>(48u,
+        static_cast<std::size_t>(inner_w / (u * 9.0f)));
     std::vector<std::string> status_lines;
     if (!g_session.model.status_banner.empty()) {
         status_lines = WrapLines(g_session.model.status_banner, max_chars);
@@ -2740,11 +2753,11 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         if (hint_lines.size() > 2u) hint_lines.resize(2u);
     }
 
-    const float header_h = Hud::UiTextHeight(title_s) + u * 20.0f;
-    const float tab_h = Hud::UiTextHeight(tab_s) + u * 15.0f;
-    const float section_s = u * 1.8f;
-    const float section_h = Hud::UiTextHeight(section_s) + u * 6.0f;
-    const float row_h = Hud::UiTextHeight(body_s) + u * 18.0f;
+    const float header_h = Hud::UiTextHeight(title_s) + u * 18.0f;
+    const float tab_h = Hud::UiTextHeight(tab_s) + u * 15.5f;
+    const float section_s = u * 1.45f;
+    const float section_h = Hud::UiTextHeight(section_s) + u * 8.0f;
+    const float row_h = Hud::UiTextHeight(body_s) + u * 19.5f;
     const float list_h = row_h * static_cast<float>(visible_rows) + u * 8.0f;
     const float small_line = Hud::UiTextHeight(sub_s) + u * 7.0f;
     const float status_h = status_lines.empty() ? 0.0f
@@ -2753,8 +2766,8 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
     const float footer_h = Hud::UiTextHeight(pill_s) + u * 12.0f;
     const float card_h = std::min(
         content.Height(),
-        pad_y * 2.0f + header_h + tab_h + u * 7.0f + section_h + list_h + u * 14.0f +
-            status_h + hint_h + footer_h + u * 12.0f);
+        pad_y * 2.0f + header_h + tab_h + u * 8.0f + section_h + list_h + u * 14.0f +
+            status_h + hint_h + footer_h + u * 10.0f);
     const float cx = content.left + (content.Width() - card_w) * 0.5f;
     const float cy = content.top + (content.Height() - card_h) * 0.5f;
     hud.GlassCard(cx, cy, card_w, card_h, u * 22.0f);
@@ -2762,7 +2775,7 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
     const float x = cx + pad_x;
     float y = cy + pad_y;
     hud.UiText(x, y, title_s, "Bloodborne", bbx::platform::ThemeTokens::text_primary);
-    const float badge_s = u * 1.8f;
+    const float badge_s = u * 1.45f;
     const float badge_h = Hud::UiTextHeight(badge_s) + u * 10.0f;
     float badge_right = x + inner_w;
     if (g_session.model.stages > 0) {
@@ -2850,9 +2863,9 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
     const float width = hud.Width();
     const float height = hud.Height();
     const float u = std::clamp(height / 1080.0f, 0.65f, 2.2f);
-    const float title_s = u * 3.6f;
-    const float body_s = u * 2.7f;
-    const float sub_s = u * 2.1f;
+    const float title_s = u * 2.85f;
+    const float body_s = u * 2.15f;
+    const float sub_s = u * 1.75f;
     const bbx::platform::SafeInsets safe = hud.SafeArea();
     const float badge_reservation = bbx::bridge::Flips() == 0
                                         ? bbx::platform::HardwareBadgeReservationForScale(
@@ -2914,10 +2927,10 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
     if (g_session.ime_open) {
         const float card_w = std::min(width * 0.68f, u * 900.0f);
         const float pad = u * 30.0f;
-        const float key_h = Hud::UiTextHeight(u * 2.5f) + u * 11.0f + u * 4.0f;
+        const float key_h = Hud::UiTextHeight(u * 2.10f) + u * 11.0f + u * 4.0f;
         const float card_h = std::min(
             content.Height(),
-            pad * 2.0f + u * 100.0f + key_h * static_cast<float>(g_session.ime_keyboard.RowCount()));
+            pad * 2.0f + u * 90.0f + key_h * static_cast<float>(g_session.ime_keyboard.RowCount()));
         const float px = content.left + (content.Width() - card_w) * 0.5f;
         const float py = content.top + (content.Height() - card_h) * 0.5f;
         hud.GlassCard(px, py, card_w, card_h, u * 22.0f);
@@ -2933,7 +2946,7 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
     // The full Debug page can be opened from the in-game quick menu as well as
     // the launcher, so live CPU/memory/queue/log diagnostics remain reachable.
     if (g_session.debug_overlay_open) {
-        DrawDebugMenu(hud, u, title_s, body_s, sub_s, u * 2.3f);
+        DrawDebugMenu(hud, u, title_s, body_s, sub_s, u * 1.85f);
         return;
     }
 
@@ -2993,10 +3006,10 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
         const float pad_y = u * 24.0f;
         const float card_w = std::min(width * 0.60f, u * 820.0f);
         const float inner_w = card_w - pad_x * 2.0f;
-        const float row_h = Hud::UiTextHeight(body_s) + u * 24.0f;
+        const float row_h = Hud::UiTextHeight(body_s) + u * 19.5f;
         const float list_h = row_h * static_cast<float>(visible_rows) + u * 8.0f;
-        const float header_h = Hud::UiTextHeight(title_s) + u * 20.0f;
-        const float footer_h = Hud::UiTextHeight(sub_s) + u * 24.0f;
+        const float header_h = Hud::UiTextHeight(title_s) + u * 18.0f;
+        const float footer_h = Hud::UiTextHeight(sub_s) + u * 22.0f;
         const float card_h = std::min(content.Height(), pad_y * 2.0f + header_h + list_h + footer_h);
         const float px = content.left + (content.Width() - card_w) * 0.5f;
         const float py = content.top + (content.Height() - card_h) * 0.5f;
@@ -3040,7 +3053,7 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
             const float left_edge = x + u * 18.0f;
             const float right_edge = x + inner_w - u * 18.0f;
             if (row.is_toggle) {
-                const float sw_h = u * 22.0f;
+                const float sw_h = u * 20.0f;
                 const float sw_w = sw_h * 1.75f;
                 hud.UiText(left_edge, text_y, body_s,
                            FitTextToWidth(row.label, body_s,
@@ -3092,8 +3105,8 @@ void AppendControllerLostCard(bbx::platform::Hud& hud) {
     using bbx::platform::ThemeTokens;
     const float u = std::clamp(hud.Height() / bbx::platform::kReferenceHeightPx, 0.65f, 2.2f);
     const bbx::platform::SafeInsets safe = hud.SafeArea();
-    const float title_s = 3.0f * u;
-    const float body_s = 2.3f * u;
+    const float title_s = 2.4f * u;
+    const float body_s = 1.8f * u;
     const std::string title = "Controller disconnected";
     const std::string body =
         "Press the Xbox button to reconnect. Input is paused so nothing runs blind.";
@@ -3130,8 +3143,8 @@ void DrawFrame() {
         // over Bloodborne's HUD is furniture, not help.
         if (bbx::bridge::Flips() == 0 && !bbx::bridge::Running()) {
             const float u = std::clamp(hud.Height() / bbx::platform::kReferenceHeightPx, 0.65f, 2.2f);
-            hud.HintBar("A  Select     B  Back     Menu  Tabs     View  Detail     LS + RS  Quick Menu",
-                        2.15f * u);
+            hud.HintBar("A  Select     B  Back     LB / RB  Tabs     Menu  Hunter Name     LS + RS  Quick Menu",
+                        1.80f * u);
         }
         AppendControllerLostCard(hud);
         // Only unlock VSync / VRR tearing while Bloodborne is actually running;
@@ -3434,8 +3447,8 @@ void LoadSettings() {
     const bool first_run = !bbx::platform::ReadText(path, text) || text.empty();
     if (first_run) {
         text = bbx::platform::DefaultIni();
-        // Default Xbox Series S to 900p internal render (upscaled via FSR RCAS)
-        // on a fresh install for smoother 60 FPS headroom; user can still toggle freely.
+        // Default Xbox Series S to 720p (1280x720) internal render (upscaled via
+        // FSR RCAS) on a fresh install so it stays comfortably inside its RAM ceiling.
         const bbx::platform::ConsoleCaps caps =
             g_session.gpu ? g_session.gpu->Console()
                           : bbx::platform::ConsoleCapsFor(bbx::platform::QueryConsoleModel());
@@ -3560,7 +3573,7 @@ void LoadSettings() {
         bbx::platform::IniGet(g_session.ini, "xbox.max_cp_backlog", "2"), 2, 1, 16);
     g_session.model.max_present_ms_abort = ParseIntClamped(
         bbx::platform::IniGet(g_session.ini, "xbox.max_present_ms_abort", "1800"), 1800, 600,
-        10000);
+        3500);
     ApplyXboxResourceCaps(/*pin_caller_as_ui=*/true, /*log_result=*/true);
 
     // Honor per-launch protocol overrides (`bbxbox:?cmd=... --fps=60 --res=900p`).
@@ -3575,11 +3588,12 @@ void LoadSettings() {
     }
 
     const bool safe_mode_requested = g_session.model.safe_mode_next_boot;
-    if (safe_mode_requested) {
+    if (safe_mode_requested || bbx::platform::InSafeMode()) {
         ApplySafeSeriesSDefaults();
+        g_session.model.render_res_mode = 3;  // 960x540 (540p) in Safe Mode
         g_session.model.safe_mode_next_boot = false;  // one-shot recovery profile
         g_session.model.status_banner =
-            "Safe Series S settings applied for this launch; review Display settings when ready.";
+            "Safe Mode (960x540) settings applied for this launch; review Display settings when ready.";
     }
     LoadHunterName();
     bbx::platform::LogSetLevel(g_session.model.verbose_logging

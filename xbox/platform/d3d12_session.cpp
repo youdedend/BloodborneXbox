@@ -104,6 +104,7 @@ struct D3d12Session::Impl {
     mutable std::timed_mutex gpu_mutex;
     std::atomic<const char*> present_phase{"idle"};
     std::atomic<const char*> gpu_mutex_owner{"none"};
+    std::atomic<std::uint64_t> gpu_mutex_present_skips{0};
     bool last_waitable_paced = false;
     bool last_frame_presented = false;
     D3d12Session::FrameTiming last_frame_timing{};
@@ -781,8 +782,9 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     impl.last_waitable_paced = false;
     impl.last_frame_presented = false;
     impl.last_frame_timing = {};
-    // Gate recording & Present on the DXGI frame-latency waitable object outside
-    // all GPU mutexes so Present() never hits an exhausted compositor flip queue.
+    // Gate recording & Present on the DXGI frame-latency waitable object and
+    // current frame-slot fence outside all GPU mutexes so Present() never hits
+    // an exhausted compositor flip queue or blocks while holding gpu_mutex.
     impl.present_phase.store("WaitFrameLatency", std::memory_order_relaxed);
     if (!impl.swapchain.AcquireFrameSlot(16u)) {
         impl.last_waitable_paced = true;
@@ -793,11 +795,52 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         }
         return d3d12::Status::kOk;
     }
+    impl.present_phase.store("CheckFrameSlot", std::memory_order_relaxed);
+    if (!impl.device.WaitForFrameSlot(0u)) {
+        impl.last_waitable_paced = true;
+        impl.present_phase.store("idle", std::memory_order_relaxed);
+        (void)impl.device.SampleHealth();
+        if (impl.device.Halted()) {
+            return d3d12::Status::kDeviceLost;
+        }
+        return d3d12::Status::kOk;
+    }
+
+    // Acquire gpu_mutex ONCE before touching impl.replay, command_list_,
+    // swapchain_, or any guest GPU state. If a guest thread holds gpu_mutex
+    // >25 ms (e.g. cold PSO compile or heavy command batch), NEVER fall through
+    // to BeginFrame / DrawPresent / DrawOverlay / EndFrame concurrently with the
+    // guest thread: return kOk immediately (last_frame_presented = false) so
+    // ui-main keeps pumping CoreWindow events and updating its watchdog heartbeat.
+    impl.present_phase.store("WaitGpuMutex", std::memory_order_relaxed);
+    std::unique_lock<std::timed_mutex> glk(impl.gpu_mutex, std::defer_lock);
+    if (!glk.try_lock_for(std::chrono::milliseconds(25))) {
+        impl.last_waitable_paced = true;
+        const std::uint64_t skips =
+            impl.gpu_mutex_present_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (skips <= 4 || (skips & (skips - 1)) == 0) {
+            LogMessage(Level::kInfo,
+                       "d3d12: Present skipped; gpu_mutex busy >25 ms (guest batch/PSO active, skips=%llu)",
+                       static_cast<unsigned long long>(skips));
+        }
+        impl.present_phase.store("idle", std::memory_order_relaxed);
+        (void)impl.device.SampleHealth();
+        if (impl.device.Halted()) {
+            return d3d12::Status::kDeviceLost;
+        }
+        return d3d12::Status::kOk;
+    }
+
+    struct PresentPhaseReset {
+        std::atomic<const char*>& phase;
+        ~PresentPhaseReset() { phase.store("idle", std::memory_order_relaxed); }
+    } reset_phase{impl.present_phase};
+    Impl::ScopedOwner own_gpu(impl.gpu_mutex_owner, "Present");
+
     impl.present_phase.store("BeginFrame", std::memory_order_relaxed);
     LogCrumb("replay: begin frame");
     d3d12::Status status = impl.replay.BeginFrame();
     if (status != d3d12::Status::kOk) {
-        impl.present_phase.store("idle", std::memory_order_relaxed);
         return status;
     }
     // The guest's frame first, beneath everything: zero-copy GPU direct scanout
@@ -829,24 +872,10 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     if (direct_pending) {
         d3d12::ComPtr<ID3D12Resource> acquired_rt;
         DXGI_FORMAT acquired_fmt = DXGI_FORMAT_UNKNOWN;
-        impl.present_phase.store("WaitGpuMutex_Direct", std::memory_order_relaxed);
-        {
-            // Timed lock: if a guest thread holds gpu_mutex (e.g. cold PSO
-            // compile in DispatchKey), wait up to 25 ms then skip this frame's
-            // direct scanout. The UI thread must keep ticking its watchdog
-            // heartbeat instead of blocking on WaitGpuMutex_OnFrame.
-            std::unique_lock<std::timed_mutex> glk(impl.gpu_mutex, std::defer_lock);
-            if (glk.try_lock_for(std::chrono::milliseconds(25))) {
-                impl.gpu_mutex_owner.store("Present_Direct", std::memory_order_relaxed);
-                impl.FlushAllLocked();
-                (void)impl.guest_graphics.TryAcquirePresentTarget(direct_va, direct_w, direct_h,
-                                                                  &acquired_rt, &acquired_fmt);
-                impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
-            } else {
-                LogMessage(Level::kWarn,
-                           "d3d12: gpu_mutex busy >25ms in Present_Direct; skipping this frame");
-            }
-        }
+        impl.present_phase.store("Present_Direct", std::memory_order_relaxed);
+        impl.FlushAllLocked();
+        (void)impl.guest_graphics.TryAcquirePresentTarget(direct_va, direct_w, direct_h,
+                                                          &acquired_rt, &acquired_fmt);
         if (acquired_rt != nullptr) {
             if (impl.last_direct_rt != nullptr && impl.last_direct_rt.Get() != acquired_rt.Get()) {
                 impl.retired_present_targets.push_back(
@@ -870,22 +899,8 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         // The upload is the description's: the image is made in the guest's
         // format, and a tiled buffer is detiled on the GPU before the present
         // pass samples it.
-        d3d12::Status uploaded = d3d12::Status::kUnavailable;
-        impl.present_phase.store("WaitGpuMutex_Upload", std::memory_order_relaxed);
-        {
-            // Timed lock: never block the UI thread on a guest thread that
-            // holds gpu_mutex during a slow upload or PSO compile.
-            std::unique_lock<std::timed_mutex> glk(impl.gpu_mutex, std::defer_lock);
-            if (glk.try_lock_for(std::chrono::milliseconds(25))) {
-                impl.gpu_mutex_owner.store("Present_Upload", std::memory_order_relaxed);
-                impl.present_phase.store("UploadFrame", std::memory_order_relaxed);
-                uploaded = impl.replay.UploadFrame(frame.data(), frame_desc);
-                impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
-            } else {
-                LogMessage(Level::kWarn,
-                           "d3d12: gpu_mutex busy >25ms in Present_Upload; skipping frame");
-            }
-        }
+        impl.present_phase.store("UploadFrame", std::memory_order_relaxed);
+        const d3d12::Status uploaded = impl.replay.UploadFrame(frame.data(), frame_desc);
         if (uploaded != d3d12::Status::kOk) {
             LogCrumb("replay: guest frame dropped");
         } else {
@@ -911,18 +926,9 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     // draw it dimmed behind the obsidian Yharnam UI. Once Bloodborne presents
     // frames, draw at full 1.0 brightness with optional RCAS sharpening.
     if (!has_guest_frame && !impl.launcher_bg_uploaded && !impl.launcher_bg_rgba.empty()) {
-        d3d12::Status bg_status = d3d12::Status::kUnavailable;
-        {
-            // Timed lock: same guard as the upload path above.
-            std::unique_lock<std::timed_mutex> glk(impl.gpu_mutex, std::defer_lock);
-            if (glk.try_lock_for(std::chrono::milliseconds(25))) {
-                bg_status = impl.replay.UploadFrame(impl.launcher_bg_rgba.data(),
-                                                    impl.launcher_bg_w, impl.launcher_bg_h);
-            } else {
-                LogMessage(Level::kWarn,
-                           "d3d12: gpu_mutex busy >25ms in launcher bg upload; skipping");
-            }
-        }
+        impl.present_phase.store("UploadLauncherBg", std::memory_order_relaxed);
+        const d3d12::Status bg_status = impl.replay.UploadFrame(
+            impl.launcher_bg_rgba.data(), impl.launcher_bg_w, impl.launcher_bg_h);
         if (bg_status == d3d12::Status::kOk) {
             impl.launcher_bg_uploaded = true;
             LogMessage(Level::kInfo, "d3d12: uploaded 4K launcher background (%ux%u)",
@@ -950,7 +956,6 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     }
     if (status != d3d12::Status::kOk) {
         (void)impl.replay.EndFrame(vsync);
-        impl.present_phase.store("idle", std::memory_order_relaxed);
         return status;
     }
     impl.present_phase.store("DrawOverlay", std::memory_order_relaxed);
@@ -1015,29 +1020,28 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         }
     }
     impl.retired_present_targets.resize(keep);
-    impl.present_phase.store("WaitGpuMutex_OnFrame", std::memory_order_relaxed);
-    {
-        std::lock_guard<std::timed_mutex> glk(impl.gpu_mutex);
-        impl.gpu_mutex_owner.store("Present_OnFrame", std::memory_order_relaxed);
-        impl.guest_memory.OnFrame(completed);
-        impl.guest_compute.OnFrame(completed);
-        impl.guest_graphics.OnFrame(completed);
-        if (impl.guest_arena != nullptr) {
-            (void)impl.guest_arena->Collect(completed);
-        }
-        impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
+    impl.present_phase.store("Present_OnFrame", std::memory_order_relaxed);
+    impl.guest_memory.OnFrame(completed);
+    impl.guest_compute.OnFrame(completed);
+    impl.guest_graphics.OnFrame(completed);
+    if (impl.guest_arena != nullptr) {
+        (void)impl.guest_arena->Collect(completed);
     }
+    const bool frame_presented = impl.replay.LastFramePresented();
+    const bool frame_paced = impl.replay.LastFramePaced();
+    impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
+    glk.unlock();
+
     // Three outcomes, not two: "the swapchain took it", "the swapchain still
     // owned every buffer" (pacing, normal at more than the refresh rate) and "the
     // gate refused because the watch latched a hang". Only the last one may be
     // written into a log as a hang.
     const d3d12::PresentOutcome outcome =
-        !impl.replay.LastFramePresented()
-            ? (impl.replay.LastFramePaced() ? d3d12::PresentOutcome::kPaced
-                                           : d3d12::PresentOutcome::kRefusedHung)
+        !frame_presented
+            ? (frame_paced ? d3d12::PresentOutcome::kPaced
+                           : d3d12::PresentOutcome::kRefusedHung)
             : d3d12::PresentOutcome::kPresented;
     impl.LogFrameDiag(end_frame_ms, outcome);
-    impl.present_phase.store("idle", std::memory_order_relaxed);
     return presented;
 }
 

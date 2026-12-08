@@ -65,8 +65,9 @@ public:
     // Crisp vector Xbox button glyph (A/B/X/Y circles or LB/RB shoulder pills).
     void ButtonGlyph(float x, float y, float size, std::string_view label);
     // Draw a real Kenney Xbox Series PNG icon from the icon atlas (texsel=1).
-    // Wide glyphs (menu/view/lb/rb/ls/rs) get ~1.45x width so they are not
-    // squished into circles.  Returns the rendered width.
+    // `size` is the icon height in pixels: round buttons render at `size x size`,
+    // while wide shoulder buttons (xbox_lb / xbox_rb) render at `(size * 1.65f) x size`
+    // (same full height, never shorter). Returns the rendered width.
     float ButtonIcon(float x, float y, float size, std::string_view icon_name,
                      HudColor tint = ThemeTokens::antique_gold);
     // Capsule pill badge with centered UiText; returns rendered width.

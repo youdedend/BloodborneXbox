@@ -40,10 +40,10 @@ TEST(ThemeCompositeFlattensAlphaBeforeMeasuring) {
 }
 
 TEST(ThemeLauncherBodyAndSupportingTextUseTheHudScale) {
-    constexpr float kLauncherBodyScale = 2.75f;
-    constexpr float kSupportingScale = 2.15f;
+    constexpr float kLauncherBodyScale = 2.15f;
+    constexpr float kSupportingScale = 1.75f;
     CHECK(Hud::UiTextHeight(kLauncherBodyScale) >= kMinBodyTextPxAt1080);
-    CHECK(Hud::UiTextHeight(kLauncherBodyScale) < 32.0f);
+    CHECK(Hud::UiTextHeight(kLauncherBodyScale) < 25.0f);
     CHECK(Hud::UiTextHeight(kSupportingScale) >= kMinSupportingTextPxAt1080);
     CHECK(TextLinePxForScale(kLauncherBodyScale) == Hud::UiTextHeight(kLauncherBodyScale));
 
@@ -71,7 +71,7 @@ TEST(ThemeSafeContentReservesHintBarWithoutLeavingTheSafeArea) {
     for (const float height : {720.0f, 1080.0f, 2160.0f}) {
         const float width = height * 16.0f / 9.0f;
         const float u = height / kReferenceHeightPx;
-        const float reserve = HintBarHeightForScale(2.15f * u) + u * 8.0f;
+        const float reserve = HintBarHeightForScale(1.80f * u) + u * 8.0f;
         const float badge = HardwareBadgeReservationForScale(
             HardwareBadgeScaleFor(width, height), u * 12.0f);
         const SafeInsets edges = SafeInsetsFor(width, height);
@@ -89,8 +89,8 @@ TEST(ThemeHintBarSitsInsideTheSafeAreaAndIsReadable) {
         const float width = height * 16.0f / 9.0f;
         Hud hud(width, height);
         const float u = std::clamp(height / kReferenceHeightPx, 0.65f, 2.2f);
-        const float scale = 2.15f * u;
-        const float bar = hud.HintBar("A Select    B Back    Menu Tabs    L3+R3 Quick Menu", scale);
+        const float scale = 1.80f * u;
+        const float bar = hud.HintBar("A Select    B Back    LB / RB Tabs    Menu Hunter Name    LS + RS Quick Menu", scale);
         CHECK(bar > 0.0f);
         const SafeInsets safe = hud.SafeArea();
         float lowest = 0.0f;
@@ -107,9 +107,9 @@ TEST(ThemeHintBarSitsInsideTheSafeAreaAndIsReadable) {
 
 TEST(ThemeHintBarTruncatesInsteadOfOverflowing) {
     Hud hud(1920.0f, 1080.0f);
-    CHECK(hud.HintBar("", 2.15f) == 0.0f);
+    CHECK(hud.HintBar("", 1.80f) == 0.0f);
     const std::string long_hint(400, 'W');
-    CHECK(hud.HintBar(long_hint, 2.15f) > 0.0f);
+    CHECK(hud.HintBar(long_hint, 1.80f) > 0.0f);
     for (const HudQuad& quad : hud.Quads()) {
         CHECK(quad.x + quad.width <= hud.Width() - hud.SafeArea().right + 0.5f);
     }

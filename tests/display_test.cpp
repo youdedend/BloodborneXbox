@@ -64,7 +64,7 @@ TEST(SeriesSIsCappedAt1440pOnFourKTv) {
     const ConsoleCaps caps = ConsoleCapsFor(ConsoleModel::kXboxSeriesS);
     CHECK_EQ(caps.max_swap_width, 2560u);
     CHECK_EQ(caps.max_swap_height, 1440u);
-    CHECK_EQ(caps.default_render_res_mode, 1);  // 900p default on Series S
+    CHECK_EQ(caps.default_render_res_mode, 2);  // 720p (1280x720) safe default on Series S
     const OutputPlan plan = PlanOutput(1920, 1080, Mode(3840, 2160), true,
                                        caps.max_swap_width, caps.max_swap_height);
     CHECK_EQ(plan.swap_width, 2560u);

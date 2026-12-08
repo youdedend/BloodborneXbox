@@ -79,6 +79,50 @@ TEST(HudYharnamUiPrimitivesAndProportionalFont) {
     CHECK(hud.Quads().size() > after_toggles + 30u);
 }
 
+TEST(HudButtonIconAndHintBarGeometryAt1080p) {
+    Hud hud(1920.0f, 1080.0f);
+    const char* round_icons[] = {
+        "xbox_a", "xbox_b", "xbox_x", "xbox_y", "xbox_ls", "xbox_rs", "xbox_view", "xbox_menu"};
+    for (const char* name : round_icons) {
+        const float w = hud.ButtonIcon(100.0f, 100.0f, 27.0f, name);
+        CHECK(std::fabs(w - 27.0f) < 0.01f);
+        const HudQuad& q = hud.Quads().back();
+        CHECK(std::fabs(q.width - 27.0f) < 0.01f);
+        CHECK(std::fabs(q.height - 27.0f) < 0.01f);
+        // Must sample only the single 128px slot (< 0.125 UV span), never a duplicated second slot.
+        CHECK((q.u1 - q.u0) < 0.125f);
+        CHECK(q.texsel > 0.5f);
+    }
+    for (const char* shoulder : {"xbox_lb", "xbox_rb"}) {
+        const float w = hud.ButtonIcon(200.0f, 100.0f, 27.0f, shoulder);
+        CHECK(std::fabs(w - 27.0f * 1.65f) < 0.01f);
+        const HudQuad& q = hud.Quads().back();
+        CHECK(std::fabs(q.height - 27.0f) < 0.01f);  // SAME full height as round icons!
+        CHECK(std::fabs(q.width - 27.0f * 1.65f) < 0.01f);
+        CHECK((q.u1 - q.u0) < 0.125f);
+        CHECK(q.texsel > 0.5f);
+    }
+
+    hud.Clear();
+    const float bar_h = hud.HintBar("A Select", 1.80f);
+    CHECK(bar_h > 0.0f);
+    std::vector<HudQuad> icons;
+    for (const HudQuad& q : hud.Quads()) {
+        if (q.texsel > 0.5f) icons.push_back(q);
+    }
+    // 7 icons: A, B, LB, RB, Menu, LS, RS — all 27 px tall at 1080p!
+    CHECK_EQ(icons.size(), 7u);
+    for (const HudQuad& q : icons) {
+        CHECK(q.height >= 26.0f && q.height <= 28.0f);
+    }
+    // Paired LB + RB (icons[2] and icons[3]) have +8 px gap and width = height * 1.65f.
+    CHECK(std::fabs(icons[2].width - icons[2].height * 1.65f) < 0.01f);
+    CHECK(std::fabs(icons[3].width - icons[3].height * 1.65f) < 0.01f);
+    CHECK(std::fabs((icons[3].x - (icons[2].x + icons[2].width)) - 8.0f) < 0.01f);
+    // Paired LS + RS (icons[5] and icons[6]) have +8 px gap.
+    CHECK(std::fabs((icons[6].x - (icons[5].x + icons[5].width)) - 8.0f) < 0.01f);
+}
+
 TEST(PngDecoderRejectsInvalidData) {
     std::vector<std::uint8_t> rgba;
     std::uint32_t w = 0, h = 0;
