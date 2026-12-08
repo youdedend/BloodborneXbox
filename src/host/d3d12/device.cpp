@@ -481,7 +481,7 @@ Status Device::Trim() {
     // before the Suspending deferral completes. Without it, Xbox OS may
     // terminate the app on resume instead of suspending cleanly.
     ComPtr<IDXGIDevice3> dxgi_device;
-    const HRESULT hr = device_->QueryInterface(IID_PPV_ARGS(&dxgi_device));
+    const HRESULT hr = device_.As(&dxgi_device);
     if (FAILED(hr)) {
         Log("dxgi: Trim() QueryInterface failed (hr=0x%08lX); skipping",
             static_cast<unsigned long>(hr));
