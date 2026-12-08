@@ -123,6 +123,14 @@ public:
     [[nodiscard]] bool HungLockFree() const {
         return atomic_latched_.load(std::memory_order_acquire);
     }
+    // Lock-free reads of the last outstanding submission count and health
+    // (safe from the watchdog thread without touching mutex_).
+    [[nodiscard]] std::uint64_t LastOutstandingLockFree() const {
+        return atomic_last_outstanding_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] GpuHealth HealthLockFree() const {
+        return static_cast<GpuHealth>(atomic_health_.load(std::memory_order_acquire));
+    }
     // kStalled or kHung: anything but "the queue is healthy".
     [[nodiscard]] bool Stalled() const;
     [[nodiscard]] GpuHealthSample Last() const;

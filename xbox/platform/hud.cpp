@@ -75,7 +75,8 @@ float Hud::HintBar(std::string_view hints, float scale) {
     const float safe_w = safe.Width(width_);
     if (safe_w <= 0.0f) return 0.0f;
     const float text_h = UiTextHeight(scale);
-    const float icon_size = scale * 1.15f;
+    // ButtonIcon expects pixels (not scale units): 1.0 scale = 10 px.
+    const float icon_size = scale * 1.15f * kUiTextHeightPxPerScale;
     const float bar_h = HintBarHeightForScale(scale);
     const float y = height_ - safe.bottom - bar_h;
     RoundedPanel(safe.left, y, safe_w, bar_h, bar_h * 0.5f, ThemeTokens::surface);
@@ -277,8 +278,10 @@ float Hud::ButtonIcon(float x, float y, float size, std::string_view icon_name,
     const bool wide = (icon_name == "xbox_menu" || icon_name == "xbox_view" ||
                        icon_name == "xbox_lb" || icon_name == "xbox_rb" ||
                        icon_name == "xbox_ls" || icon_name == "xbox_rs");
+    // Wide glyphs occupy a 2:1 UV cell (two 128px slots). Draw at 1.45x width
+    // with proportional height so the icon is not squished vertically.
     const float w = wide ? size * 1.45f : size;
-    const float h = size;
+    const float h = wide ? size * 0.725f : size;
 
     HudQuad quad{};
     quad.x = x;

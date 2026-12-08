@@ -346,11 +346,15 @@ std::atomic<bool> g_controller_lost{false};
 std::mutex g_key_mu;
 std::deque<char> g_typed_chars;
 std::atomic<bbx::platform::ButtonMask> g_key_nav_edges{0};
-// Rising-edge debounce (#53): when a screen/tab transition happens, the previous
-// pad mask must be cleared so a button held through the transition does not
-// register as already-pressed on the new screen. Set this flag in SwitchTab()
-// and other transition points; the input loop exchanges it to zero each frame.
+// Rising-edge debounce (#53): when a screen/tab transition happens, the
+// currently-held pad bits must be LATCHED into `previous` so `pressed = held &
+// ~previous` is 0 until the user releases and re-presses. Clearing previous to 0
+// would make every held button fire on every frame (60 Hz tab cycling).
 std::atomic<bbx::platform::ButtonMask> g_pad_latch_reset{0};
+// Tab-switch cooldown: LB/RB tab cycling must not fire faster than this, so one
+// tap always moves exactly one tab even if the button is held.
+static constexpr auto kTabSwitchCooldown = std::chrono::milliseconds(160);
+static std::chrono::steady_clock::time_point g_last_tab_switch{};
 std::atomic<bool> g_key_backspace{false};
 std::atomic<bool> g_key_enter{false};
 std::atomic<bool> g_key_escape{false};
@@ -853,10 +857,13 @@ public:
                       }
                   }
 
-                  // 4. 100% lock-free UI heartbeat & present stall check (>3,000 ms
-                  //    while guest is running and app is visible). Floor both
-                  //    timestamps on arming so guest start or Guide resume never
-                  //    triggers a false positive.
+                  // 4. 100% lock-free UI heartbeat & present stall check.
+                  //    While the GPU is idle (0 outstanding submissions) the
+                  //    threshold is raised to 10,000 ms: a guest thread can
+                  //    legitimately hold gpu_mutex for seconds during cold PSO
+                  //    compilation, and killing Bloodborne for that would be
+                  //    a false positive. When the GPU has outstanding work,
+                  //    the 3,000 ms cap applies as before.
                   const bool visible = g_app_visible.load(std::memory_order_acquire);
                   if (guest_active && visible) {
                       if (!ui_armed) {
@@ -867,17 +874,27 @@ public:
                           g_last_ui_heartbeat_ms.load(std::memory_order_acquire);
                       const std::uint64_t last_pres =
                           g_last_present_tick_ms.load(std::memory_order_acquire);
+                      // When the GPU watch reports idle/0 outstanding, a UI
+                      // stall is almost certainly a guest-side PSO/shader
+                      // compile or memory stall — not a real hang. Raise the
+                      // kill threshold so cold shader compiles never kill
+                      // Bloodborne.
+                      std::uint64_t threshold_ms = bbx::d3d12::kUiPresentWatchdogMs;
+                      if (g_session.gpu != nullptr &&
+                          g_session.gpu->HealthLockFree() == bbx::d3d12::GpuHealth::kIdle &&
+                          g_session.gpu->LastOutstandingLockFree() == 0) {
+                          threshold_ms = 10000;
+                      }
                       const bbx::d3d12::UiPresentWatchdogVerdict v =
                           bbx::d3d12::EvaluateUiPresentWatchdog(now_ms, last_hb, last_pres,
-                                                                armed_since_ms);
+                                                                armed_since_ms, threshold_ms);
                       if (v.stalled) {
                           char stall_msg[256];
                           std::snprintf(
                               stall_msg, sizeof(stall_msg),
                               "watchdog: UI/present stalled >%llu ms (ui_silent=%llu ms, "
                               "present_silent=%llu ms, presents=%llu)",
-                              static_cast<unsigned long long>(
-                                  bbx::d3d12::kUiPresentWatchdogMs),
+                              static_cast<unsigned long long>(threshold_ms),
                               static_cast<unsigned long long>(v.ui_silent_ms),
                               static_cast<unsigned long long>(v.present_silent_ms),
                               static_cast<unsigned long long>(
@@ -1690,12 +1707,24 @@ void MoveInTab(int delta) {
 }
 
 void SwitchTab(int delta) {
+    if (delta == 0) {
+        // Forced tab switch (e.g. entering a screen): latch held bits so the
+        // transition does not re-trigger them on the new screen.
+        g_pad_latch_reset.store(static_cast<bbx::platform::ButtonMask>(-1), std::memory_order_release);
+        g_session.launcher_tab = (g_session.launcher_tab + 0) % bbx::platform::kLauncherTabCount;
+        (void)g_session.model.SelectTab(static_cast<bbx::platform::LauncherTab>(g_session.launcher_tab));
+        g_last_tab_switch = std::chrono::steady_clock::now();
+        return;
+    }
+    // Tab cycling with cooldown: one tap always moves exactly one tab.
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g_last_tab_switch < kTabSwitchCooldown) { return; }
     g_session.launcher_tab = (g_session.launcher_tab + delta + bbx::platform::kLauncherTabCount) %
                              bbx::platform::kLauncherTabCount;
     (void)g_session.model.SelectTab(static_cast<bbx::platform::LauncherTab>(g_session.launcher_tab));
-    // #53 rising-edge debounce: clear the pad latch so a button held through the
-    // tab transition does not double-trigger on the new screen.
+    // Latch currently-held pad bits so the transition does not double-trigger.
     g_pad_latch_reset.store(static_cast<bbx::platform::ButtonMask>(-1), std::memory_order_release);
+    g_last_tab_switch = now;
 }
 
 void SaveHunterName() {
@@ -2105,9 +2134,9 @@ void DrawVirtualKeyboard(bbx::platform::Hud& hud, float x, float y, float inner_
     using bbx::platform::Hud;
     using bbx::platform::HudColor;
     using bbx::platform::ThemeTokens;
-    const float title_s = u * 3.4f;
-    const float body_s = u * 2.5f;
-    const float small_s = u * 2.0f;
+    const float title_s = u * 3.6f;
+    const float body_s = u * 2.7f;
+    const float small_s = u * 2.1f;
 
     hud.UiText(x, y, title_s, title, ThemeTokens::text_primary);
     y += Hud::UiTextHeight(title_s) + u * 10.0f;
@@ -2334,14 +2363,14 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
     const float inner_w = card_w - pad_x * 2.0f;
     const float header_h = Hud::UiTextHeight(title_s) + u * 18.0f;
     const float tab_h = Hud::UiTextHeight(tab_s) + u * 16.0f;
-    const float row_h = Hud::UiTextHeight(body_s) + u * 10.0f;
+    const float row_h = Hud::UiTextHeight(body_s) + u * 18.0f;
     const float metric_h = Hud::UiTextHeight(sub_s) + u * 5.0f;
     constexpr std::size_t kVisibleLogLines = 7u;
     const float log_line_h = Hud::UiTextHeight(sub_s) + u * 2.0f;
     const float card_h = std::min(
         content.Height(),
-        pad_y * 2.0f + header_h + tab_h + u * 22.0f + metric_h * 6.0f +
-            row_h * 6.0f + log_line_h * static_cast<float>(kVisibleLogLines) + u * 92.0f);
+        pad_y * 2.0f + header_h + tab_h + metric_h * 6.0f +
+            row_h * 6.0f + log_line_h * static_cast<float>(kVisibleLogLines) + u * 72.0f);
     const float cx = content.left + (content.Width() - card_w) * 0.5f;
     const float cy = content.top + (content.Height() - card_h) * 0.5f;
     hud.GlassCard(cx, cy, card_w, card_h, u * 20.0f);
@@ -2349,7 +2378,7 @@ void DrawDebugMenu(bbx::platform::Hud& hud, float u, float title_s, float body_s
     const float x = cx + pad_x;
     float y = cy + pad_y;
     hud.UiText(x, y, title_s, "Xbox Debug", ThemeTokens::text_primary);
-    const float badge_text_s = u * 1.8f;
+    const float badge_text_s = u * 1.5f;
     const std::string tier = g_session.gpu
                                  ? g_session.gpu->Console().name
                                  : bbx::platform::ConsoleCapsFor(bbx::platform::QueryConsoleModel()).name;
@@ -2528,9 +2557,9 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
         bbx::platform::HardwareBadgeScaleFor(width, height), u * 12.0f);
     const bbx::platform::SafeRect content = bbx::platform::SafeContentRectFor(
         width, height, hint_reservation, badge_reservation);
-    const float title_s = u * 4.2f;
-    const float body_s = u * 2.75f;
-    const float sub_s = u * 2.15f;
+    const float title_s = u * 3.6f;
+    const float body_s = u * 2.7f;
+    const float sub_s = u * 2.1f;
     const float pill_s = u * 2.0f;
 
     // 1. Live "Launching Bloodborne" status sheet while the guest initializes.
@@ -2658,7 +2687,7 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
 
     // The dedicated Debug page includes live diagnostics and a scrollable log
     // tail; the other six tabs share the same 10-foot launcher card.
-    const float tab_s = u * 1.5f;
+    const float tab_s = u * 2.3f;
     if (g_session.launcher_tab == static_cast<int>(bbx::platform::LauncherTab::kDebug)) {
         DrawDebugMenu(hud, u, title_s, body_s, sub_s, tab_s);
         return;
@@ -2801,12 +2830,8 @@ void AppendLauncherToHud(bbx::platform::Hud& hud) {
 
     y += u * 3.0f;
     hud.Hairline(x, y, inner_w, bbx::platform::ThemeTokens::divider);
-    y += u * 8.0f;
-    float hint_x = x + u * 4.0f;
-    hint_x = DrawControllerHint(hud, hint_x, y, u, "A", "Select");
-    hint_x = DrawControllerHint(hud, hint_x, y, u, "B", "Back");
-    hint_x = DrawControllerHint(hud, hint_x, y, u, "LB", "Previous tab");
-    (void)DrawControllerHint(hud, hint_x, y, u, "RB", "Next tab");
+    // The bottom HintBar (drawn in DrawFrame) already covers the controller
+    // mapping, so no duplicate hint row is drawn inside this card.
     if (scrolling) {
         char position[40];
         std::snprintf(position, sizeof(position), "%zu-%zu / %zu", first_row + 1u, end_row, total_rows);
@@ -2826,8 +2851,8 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
     const float height = hud.Height();
     const float u = std::clamp(height / 1080.0f, 0.65f, 2.2f);
     const float title_s = u * 3.6f;
-    const float body_s = u * 2.55f;
-    const float sub_s = u * 2.0f;
+    const float body_s = u * 2.7f;
+    const float sub_s = u * 2.1f;
     const bbx::platform::SafeInsets safe = hud.SafeArea();
     const float badge_reservation = bbx::bridge::Flips() == 0
                                         ? bbx::platform::HardwareBadgeReservationForScale(
@@ -2908,7 +2933,7 @@ void AppendInGameOverlays(bbx::platform::Hud& hud) {
     // The full Debug page can be opened from the in-game quick menu as well as
     // the launcher, so live CPU/memory/queue/log diagnostics remain reachable.
     if (g_session.debug_overlay_open) {
-        DrawDebugMenu(hud, u, title_s, body_s, sub_s, u * 1.5f);
+        DrawDebugMenu(hud, u, title_s, body_s, sub_s, u * 2.3f);
         return;
     }
 
@@ -4303,12 +4328,14 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
 
             // The pad is WinRT's; ignore buttons while Xbox Guide or FolderPicker has focus.
             const bool active_win = g_window_active.load(std::memory_order_acquire);
-            // #53: if a transition reset the latch, clear `previous` so held
-            // buttons do not carry into the new screen as already-pressed.
+            // #53: if a transition reset the latch, LATCH the currently-held bits
+            // into `previous` so pressed = held & ~previous is 0 until the user
+            // releases and re-presses. Clearing previous to 0 would make every
+            // held button fire on every frame (60 Hz tab cycling).
             const bbx::platform::ButtonMask latch_reset =
                 g_pad_latch_reset.exchange(0, std::memory_order_acq_rel);
-            if (latch_reset != 0) previous = 0;
             const bbx::platform::ButtonMask held = active_win ? MaskFromPad() : 0u;
+            if (latch_reset != 0) previous = held;
             const bbx::platform::ButtonMask pressed = active_win ? ((held & ~previous) | key_nav) : 0u;
             const bbx::platform::ButtonMask released = active_win ? (previous & ~held) : 0u;
             previous = held;
