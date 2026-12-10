@@ -169,6 +169,36 @@ Run-2 death-rattle timeline (all lines `loader.log (1)`):
 | 74.125 | `heartbeat: … ui_hb=31 ms present_hb=595 ms gpu=stalled out=1 lost=0 beat=726` | **threads alive, present thread mid-frame, GPU queue silent ≥250 ms, device never removed** |
 | ≈74.2–75 | (silence; user: whole console frozen, `/health` unreachable) | console died **within ~1–2 s of GPU-silence onset — faster than the 1500 ms kHung latch, the 1 s heartbeat and the 3.5 s watchdog** (all three would have printed had the process outlived the console) |
 
+**Run 3 (2026-12-10 ~09:34, video-only evidence — Device Portal performance
+page recorded launch→freeze, `Screen_Recording_20261210_093423_Chrome.mp4`,
+64.3 s, staged at `google_drive/` in the workspace):**
+
+- This is a **different run** from run 2: video t=0 shows the launch-time
+  file-I/O spike (97.08) and memory reconfiguration (579→274 MB), and the
+  freeze lands at video t≈56–57 s ≠ run 2's 74.1 s. Freeze times across runs:
+  **44.5 s, 74.1 s, ≈56.5 s — always during asset loading.**
+- Timeline read from the portal charts (2 fps frame extraction, values are the
+  rendered label text): t=0 I/O **97.08**, Engine 5 **100.00%**; t=15 I/O 0.02,
+  mem 525 MB, Engine 5 98.30%; t=30 mem **868 MB**, Engine 5 98.40%; t=45 mem
+  **1.85 GB**, I/O 0.01, Engine 5 **100.00%**; t=50 I/O **9.28 (Read 6.8 MB)**,
+  mem 1.95 GB, Engine 5 97.50%; t=55 I/O **9.56 (Read 6.7 MB)**, mem
+  **2,029,191,168** (final), Engine 5 98.60%; t=56.5 I/O **18.37 (Read 18.4 MB,
+  Write 2.9 KB)**, Engine 5 drops to **80.49%**, app-CPU curve dives to 0;
+  **t≥56.5 every counter frozen at those exact values through the recording's
+  end at 64.3 s** (the page kept rendering, the samples stopped).
+- **What it decides:** (1) an independent, kernel-side confirmation of the
+  whole-console freeze — Device Portal's performance sampler itself stopped
+  (if only the app had died, the counters would keep updating with app=0);
+  (2) **app CPU was low the whole run** → M2's kill is reinforced from a
+  second vantage; (3) memory plateaued at 2.03 GB of 5120 → M4 reinforced;
+  (4) **GPU Engine 5 (rendered label) pegged 97.5–100.00% for the entire
+  run**, dropping to 80.49% only at the death moment — engine-index→work-type
+  mapping is **unknown** (the playbook has none; do not assume 3D vs copy vs
+  compute); (5) death coincides with an **18.4 MB file-read burst** — the same
+  "freeze during heavy asset loading" correlation as runs 1–2 (run 1 menu
+  asset load, run 2 `sceKernelOpen`/MenuFont reads). Correlation only;
+  mechanism unknown.
+
 Two playbook-worthy facts fall out of that table (write back per Mode 3b step 4):
 (1) `Present()` can block ~1 s **under `DXGI_PRESENT_DO_NOT_WAIT`** (measured,
 contract-violating on its face — mechanism unknown, do not assume one);
@@ -287,6 +317,15 @@ spot. Split logic for the next freeze:
 
 ## 6. Hardware Test Log
 
+- **2026-12-10 ~09:34 · Series S · build unknown (video-only run)** ·
+  Device Portal performance page recorded launch→freeze (64.3 s video, Google
+  Drive `14U_ogmnN5-DYys7rlZUUR8ob55PocLt2`, staged at `google_drive/` in the
+  workspace): freeze at **t≈56.5 s** during an 18.4 MB file-read burst;
+  portal's own sampler stops (all counters identical to the end of the
+  recording) = independent whole-console confirmation; app CPU low, memory
+  2.03/5.12 GB, **GPU Engine 5 pegged 97.5–100% the whole run** (mapping
+  unknown). Full timeline in §5.1 "Run 3". Logs for this run (esp.
+  `heartbeat.log` if this build was deployed) **not yet retrieved**.
 - **2026-12-10 · Series S · build `6d8abe0` (instrumentation live)** ·
   `loader.log (1)` / `errors.log (1)`: Frame 1 at 2.094 s, selection accepted
   12.406 s, steady ~30 fps to 66 s, guest shader cache 40.344 s — then
@@ -329,18 +368,25 @@ spot. Split logic for the next freeze:
    Local: 496 host tests, `syntax_check` PASS (21 TUs), `local_precheck.sh`
    PASS. **Remaining: deploy the release to the Series S** (in-place upgrade,
    keep `LocalState`).
-3. **Run-3 freeze capture — four artifacts, in this order, BEFORE
+3. **Retrieve the video-run's logs** (the run recorded ~09:34): Device
+   Portal → File explorer → `LocalState` → `loader.log`, `errors.log`,
+   **`heartbeat.log`** (if that build was deployed — its presence/absence
+   also identifies the build). The video-run's freeze at ≈56.5 s gives the
+   second data point for `heartbeat.log`'s onset pinning.
+4. **Run-4 freeze capture — four artifacts, in this order, BEFORE
    power-cycling:** phone `GET /health` (whole line), Guide button, Device
    Portal reachable?, then `loader.log`, `errors.log` **and `heartbeat.log`**
    after the power-cycle. `heartbeat.log` pins the wedge's onset to the second
    (`ph=` names the present thread's spot; a file that outlives `loader.log`
-   proves M5); /health + Guide confirm the console-side state (run 2 already
-   answered both: whole console, /health dead).
-4. **Only after run 3 reproduces with `heartbeat.log`, consider the deferred
+   proves M5); /health + Guide confirm the console-side state (runs 2–3
+   already answered both: whole console, /health and portal sampler dead).
+5. **Only after a run reproduces with `heartbeat.log`, consider the deferred
    mitigation** (§5.1: abort on 2× ≥500 ms dxgi/submit stalls) as the smallest
    experiment for "does leaving early save the console?"; ship it only with
-   its run-3 evidence recorded here (§0b: claim → command → result).
-5. **Write back to the playbook** (Mode 3b step 4) the two run-2 facts: a
-   `Present()` blocking ~1 s under `DXGI_PRESENT_DO_NOT_WAIT`, and a
-   whole-console freeze completing in ~1–2 s of GPU-queue silence — both
-   measured, mechanisms not to be assumed.
+   its evidence recorded here (§0b: claim → command → result).
+6. **Write back to the playbook** (Mode 3b step 4): a `Present()` blocking
+   ~1 s under `DXGI_PRESENT_DO_NOT_WAIT` (measured, run 2); a whole-console
+   freeze completing in ~1–2 s of GPU-queue silence (measured, run 2); Device
+   Portal's perf sampler dying with the freeze as an independent
+   whole-console witness + the Engine-5-saturation observation (run 3 video) —
+   mechanisms not to be assumed.
