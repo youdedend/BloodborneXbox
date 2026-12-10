@@ -434,6 +434,26 @@ gameplay on the same Series S**. Evidence (from that repo, cloned to `/tmp/Test-
   structurally do not exist in their stack; their crash history is guest-address/dump-layout
   class, fixed per-test with numbered hardware tests.
 
+**M3 result (2026-12-10, logs `loader.log-3`/`errors.log-3`/`dozen.log.txt`):** the M2 artifact
+(built by OUR CI — error paths `D:\a\BloodborneXbox\BloodborneXbox\vendor\bbport\...`, bundle
+`1.0.26344.1441`) ran on the same Series S and **rendered the game**:
+`Frame rate: 18.7 FPS, slowest frame 199.8 ms`, `Present 6.11 ms/frame`,
+**`UWP memory telemetry: 3806/5120 MiB (level=1, presents=2055)`**, dense GPU arenas streaming
+16-96 MiB releases, `save data 'SPRJ0005' mounted at /savedata0 (existing)` as the last line.
+No whole-console freeze signature: the session ENDED app-level —
+`GPU [Debug] slot_vector.h:225 ValidateIndex: Assertion Failed! SlotVector invalid or freed
+slot index=59 capacity=2978` → `STOP: GPU library assertion failed` (their crash-breadcrumb
+path; Dozen log clean apart from the standard non-conformant warning; vkcache absent =
+first-run shader compile, `Precompile shaders` not run). Baseline for comparison: `bbxbox` on
+the same console/dump froze at 44-74 s with ≤1638 presents and the whole console dead.
+**Verdict:** flipping the engine+shell pair (native `sysv_abi` + shadPS4/Dozen) while keeping
+OUR packaging/console/dump flips the behavior from "whole-console freeze before first frames"
+to "game renders 2000+ presents, dies app-level with breadcrumbs" — console, dump and
+deployment are exonerated; the freeze travels with **our technique** (static recomp + our
+D3D12 path). Open question for the user: did the console stay responsive (Guide/portal) after
+the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining split between
+"our engine" and "our shell" if that distinction still matters.
+
 ## 7. Next Steps (ordered, small, verifiable)
 
 1. ~~Push this branch and wait for CI~~ **DONE 2026-12-10** — pushed as

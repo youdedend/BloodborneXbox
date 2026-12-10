@@ -74,3 +74,13 @@ Precompile shaders, Start game).
   `BloodborneLauncher_1.0.26344.1441_x64.appx` + `Dependencies\Microsoft.VCLibs.x64.14.00.appx`
   bundle), `ref-dozen-uwp`, `ref-bloodborne-map-<sha>`. Next: **M3** — deploy that artifact next
   to `bbxbox` on the same console/dump and run the A/B.
+- 2026-12-10 — **M3 done (result: technique is the decisive variable)**: logs
+  `loader.log-3.txt` / `errors.log-3.txt` / `dozen.log.txt` from the console show the M2
+  artifact (provenance `D:\a\BloodborneXbox\BloodborneXbox\vendor\bbport\...`) rendering the
+  game — `18.7 FPS`, **`presents=2055`**, `3806/5120 MiB`, save `SPRJ0005` mounted — and
+  ending **app-level** (`SlotVector invalid or freed slot index=59` → `STOP: GPU library
+  assertion failed`, breadcrumbs intact, Dozen clean), not with the whole-console freeze
+  `bbxbox` shows on the same console/dump (44-74 s, ≤1638 presents, console dead). Console,
+  dump and deployment exonerated; the freeze travels with our engine/shell pair. Open: did the
+  console stay responsive after STOP? M4 = hybrid (our shell on their engine) to split engine
+  from shell. Full analysis in `templates/PORT_STATE.md` §5.1 (M3 result).
