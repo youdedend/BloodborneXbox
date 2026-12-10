@@ -43,7 +43,12 @@
 Evidence from this session unless noted: `./tools/local_precheck.sh` →
 `precheck: PASS` (2026-12-10), `./tools/build_host.sh` → `496 case(s),
 0 failure(s)`, `./tools/syntax_check.sh` → `PASS (21 Windows-only TUs)`,
-scorecard **19/19**.
+scorecard **19/19**, and CI run
+[48482508353](https://github.com/youdedend/BloodborneXbox/actions/runs/48482508353)
+(push of this session's commit) → both jobs `success` (`portable core + tests`,
+`UWP build + import audit`) — the UWP job is the compile authority for
+`main.cpp`/`wifi_log_server.cpp` (job-log blobs answer `EOF`, so job
+conclusions + annotations are the citable evidence).
 
 | Gate | Status | Evidence (CI run / hardware test / commit) |
 |---|---|---|
@@ -210,11 +215,11 @@ Interpretation matrix:
 
 ## 7. Next Steps (ordered, small, verifiable)
 
-1. **Push this branch** (`git push origin arena/d4169940-bloodbornexbox`) and
-   wait for CI: the `UWP build + import audit` job is the only authority for
-   `xbox/platform/main.cpp` and `wifi_log_server.cpp` (not covered by
-   `tools/syntax_check.sh`). Local evidence already green: 496 host tests,
-   `syntax_check` PASS (21 TUs), `local_precheck.sh` PASS.
+1. ~~Push this branch and wait for CI~~ **DONE 2026-12-10** — pushed as
+   `6d8abe0`; CI run 48482508353 green on both jobs (`portable core + tests`,
+   `UWP build + import audit`). Local evidence: 496 host tests (incl.
+   `DiagHealthLineCarriesEveryLivenessField`), `syntax_check` PASS (21 TUs),
+   `local_precheck.sh` PASS.
 2. **Deploy the release to the Series S** (in-place upgrade, keep `LocalState`).
 3. **Run the freeze experiment in §5.1** (health + Guide + Portal *before*
    power-cycle) and capture the last `heartbeat:` line — that line plus the
