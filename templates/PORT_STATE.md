@@ -406,6 +406,34 @@ spot. Split logic for the next freeze:
   (`DBG_PRINTEXCEPTION_C` recursion → `0xC00000FD`) — fixed by
   `bbx_fault_filter` (PORT_STATUS "fault storm (fixed)").
 
+### Reference port (2026-12-10): `youdedend/Test-project` runs the game on this console
+
+The user's other port of the same game — a fork of `Supermedo/bloodborne_pc` — reaches **live
+gameplay on the same Series S**. Evidence (from that repo, cloned to `/tmp/Test-project`):
+
+- `handoff.md` §2: 10 hardware-test iterations; menus **29.4–29.5 FPS**; **Central Yharnam
+  (`map/m24`) live 3D gameplay at 25.8 FPS, `presents=1885`, swap `corrupt=0`**; all Test #9/#10
+  issues fixed and shipped in `xbox-alpha-1.0.26299.1047`.
+- `docs/hardware-test-11/`: full boot from USB `E:\dumps\Bloodborne` → `Prepared boot image
+  cached` (LocalState) → shadPS4/Dozen runtime → `presents=1376` → fault at
+  `bloodborne.exe+0x3003f0` = split 01.00 dump layout (not GPU); 8 Test #12 fixes are in the
+  Nov-10/11 releases `xbox-alpha-1.0.26314.*` / `xbox-alpha-1.0.26315.0020` (diag-4..6 CI runs).
+- **Recipe**: native `clang-cl` `sysv_abi` execution of the PS4 ELF (in-app C++ prepare →
+  `LocalState\Prepared\boot-linked.bin`, 607 red-zone trampolines) + shadPS4 Liverpool **Vulkan**
+  renderer → **Mesa Dozen** `vulkan_dzn.dll` (Vulkan→D3D12) → native D3D12 CoreWindow flip
+  present; 5,120 MiB Game Mode, guest VA < 1 TiB, sparse swap to LocalState; dump discovery on
+  USB `E:\dumps\Bloodborne` **or internal `D:\DevelopmentFiles\Bloodborne`**.
+- Latest signed artifact: release `xbox-alpha-1.0.26315.0020` → `BloodborneXbox-1.0.26315.20.zip`
+  (`BloodborneLauncher_1.0.26315.20_x64.appx` + `Dependencies\Microsoft.VCLibs.x64.14.00.appx`).
+  Deploy (their `xbox/README.md` §2-4 / release notes): Device Portal → Add both appx → Dev Home
+  → View on the app → **App type = Game** (5,120 MiB) → dump → **Prepare & Launch** (once,
+  ~10-20 s) → **Precompile shaders** → **Start game**.
+- Contrast with this repo: static recomp + hand-rolled D3D12 GX/PM4 replay (has never drawn a
+  frame; freezes mid-load) vs native-exec + Dozen (plays). Different execution engine **and**
+  different GPU path — the freeze candidates measured here (our Present/`gpu_mutex` chain, M1)
+  structurally do not exist in their stack; their crash history is guest-address/dump-layout
+  class, fixed per-test with numbered hardware tests.
+
 ## 7. Next Steps (ordered, small, verifiable)
 
 1. ~~Push this branch and wait for CI~~ **DONE 2026-12-10** — pushed as
@@ -423,7 +451,15 @@ spot. Split logic for the next freeze:
 3. ~~Retrieve the video-run's logs~~ **DONE** — runs 3 & 4 logs in hand
    (`loader.prev`/`heartbeat.prev` = video run; `loader.log-2`/`heartbeat.log`
    = run 4); evidence recorded in §5.1 "Runs 3 & 4".
-4. **THE internal-storage experiment (next, smallest, no code): move the game
+4. **DECISION — "run the game the same way the other one runs" (pending user):**
+   (A) *Deploy the reference port* — download release `xbox-alpha-1.0.26315.0020` on a PC,
+   Device Portal Add (`BloodborneLauncher_1.0.26315.20_x64.appx` + VCLibs dependency), set
+   **App type = Game**, dump already at `E:\dumps\Bloodborne`, then Prepare & Launch →
+   Precompile shaders → Start game (runbook above; fastest route to gameplay);
+   (B) *Re-base this repo* on that runtime (native `sysv_abi` + shadPS4/Dozen) — replaces this
+   repo's engine; heartbeat/log/health instrumentation ports into their shell afterwards;
+   (C) *Keep this repo as the diagnostic line* and continue items 5-6 below.
+5. **THE internal-storage experiment (next, smallest, no code): move the game
    dump to `D:\DevelopmentFiles`, detach the USB drive, run the same build.**
    Split: freeze persists identically → H-Storage exonerated as origin;
    freeze stops/moves → USB path implicated (then instrument around it). For
@@ -432,7 +468,7 @@ spot. Split logic for the next freeze:
    observation), Guide button, Device Portal reachable?; after: `loader.log`,
    `errors.log`, `heartbeat.log` (file stopping before `loader.log` = storage
    flush wedge, as in run 4).
-5. **New — read-throttle A/B (the "cap the hardware" idea, shipped
+6. **New — read-throttle A/B (the "cap the hardware" idea, shipped
    default-off):** `[xbox] io_read_mb_per_s=32` (or 64) in `bbxbox.ini` paces
    every host file read through `bbx::hostfs::g_io_read_throttle`
    (`src/host/core/bbx_io_throttle.h`); `0`/absent = off = behaviour
@@ -444,11 +480,11 @@ spot. Split logic for the next freeze:
    backlog, heavy-thread priority, present tripwire, fps/720p and the
    5,120 MiB memory ceiling were already capped — storage I/O was the one
    uncovered resource (grep: no throttle anywhere before this).
-6. **Deferred mitigation (only if a run-2-style rattle reappears):** abort/
+7. **Deferred mitigation (only if a run-2-style rattle reappears):** abort/
    cease-presenting on 2× ≥500 ms dxgi/submit stalls (§5.1) — runs 3 & 4
    froze *without* any rattle, so there is currently nothing for it to catch;
    do not ship it blind.
-7. **Write back to the playbook** (Mode 3b step 4): a `Present()` blocking
+8. **Write back to the playbook** (Mode 3b step 4): a `Present()` blocking
    ~1 s under `DXGI_PRESENT_DO_NOT_WAIT` (measured, run 2); a whole-console
    freeze completing in ~1–2 s of GPU-queue silence (measured, run 2); Device
    Portal's perf sampler dying with the freeze as an independent
