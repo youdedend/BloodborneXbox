@@ -251,6 +251,7 @@ void ApplyXboxResourceCaps(bool pin_caller_as_ui, bool log_result) {
     model.guest_max_cores = std::clamp(model.guest_max_cores, 1, 64);
     model.max_cp_backlog = std::clamp(model.max_cp_backlog, 1, 16);
     model.max_present_ms_abort = std::clamp(model.max_present_ms_abort, 600, 3500);
+    model.io_read_mb_per_s = std::clamp(model.io_read_mb_per_s, 0, 400);
     g_xbox_reserve_os_cores = static_cast<std::uint32_t>(model.reserve_os_cores);
     g_xbox_guest_max_cores = static_cast<std::uint32_t>(model.guest_max_cores);
     g_xbox_max_cp_backlog = static_cast<std::uint32_t>(model.max_cp_backlog);
@@ -260,13 +261,15 @@ void ApplyXboxResourceCaps(bool pin_caller_as_ui, bool log_result) {
                       pin_caller_as_ui, log_result);
     bbx::bridge::SetMaxCpBacklog(g_xbox_max_cp_backlog);
     g_present_tripwire.Configure(g_xbox_max_present_ms_abort);
+    bbx::hostfs::SetIoReadBudgetMBps(static_cast<unsigned>(model.io_read_mb_per_s));
     if (log_result) {
         bbx::platform::LogMirroredMessage(
             bbx::platform::Level::kInfo,
             "xbox caps: max_cp_backlog=%u max_present_ms_abort=%llu ms "
-            "(warn=500 ms cooldown=50 ms, 2x>1000 ms abort)",
+            "io_read_mb_per_s=%d (warn=500 ms cooldown=50 ms, 2x>1000 ms abort)",
             static_cast<unsigned>(g_xbox_max_cp_backlog),
-            static_cast<unsigned long long>(g_xbox_max_present_ms_abort));
+            static_cast<unsigned long long>(g_xbox_max_present_ms_abort),
+            model.io_read_mb_per_s);
     }
 }
 
@@ -1295,6 +1298,7 @@ void ApplySafeSeriesSDefaults() {
     g_session.model.max_cp_backlog = static_cast<int>(bbx::core::kDefaultMaxCpBacklog);
     g_session.model.max_present_ms_abort =
         static_cast<int>(bbx::core::kDefaultMaxPresentMsAbort);
+    g_session.model.io_read_mb_per_s = 0;
 }
 
 void LoadHunterName() {
@@ -1388,6 +1392,8 @@ void SaveLayoutSettings() {
                                 std::to_string(g_session.model.max_cp_backlog));
     (void)bbx::platform::IniSet(g_session.ini_text, "xbox", "max_present_ms_abort",
                                 std::to_string(g_session.model.max_present_ms_abort));
+    (void)bbx::platform::IniSet(g_session.ini_text, "xbox", "io_read_mb_per_s",
+                                std::to_string(g_session.model.io_read_mb_per_s));
     (void)bbx::platform::IniSet(g_session.ini_text, "debug", "telemetry_visible",
                                 g_session.model.telemetry_visible ? "1" : "0");
     (void)bbx::platform::IniSet(g_session.ini_text, "debug", "verbose_logging",
@@ -3727,6 +3733,8 @@ void LoadSettings() {
     g_session.model.max_present_ms_abort = ParseIntClamped(
         bbx::platform::IniGet(g_session.ini, "xbox.max_present_ms_abort", "1800"), 1800, 600,
         3500);
+    g_session.model.io_read_mb_per_s = ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.io_read_mb_per_s", "0"), 0, 0, 400);
     ApplyXboxResourceCaps(/*pin_caller_as_ui=*/true, /*log_result=*/true);
 
     // Honor per-launch protocol overrides (`bbxbox:?cmd=... --fps=60 --res=900p`).

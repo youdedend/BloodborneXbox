@@ -284,6 +284,9 @@ void LauncherModel::Rebuild() {
     add_info(LauncherTab::kStability,
              "max_present_ms_abort: " + std::to_string(max_present_ms_abort) + " ms",
              "Present-stall tripwire threshold before the emergency exit");
+    add_info(LauncherTab::kStability,
+             "io_read_mb_per_s: " + std::to_string(io_read_mb_per_s),
+             "Host-read budget; 0 = unlimited (pace loads so the storage stack breathes)");
     add(Action::kResetSafeSeriesSDefaults, "Reset to Safe Series S Defaults",
         "Restore safe CPU/queue/present caps, 30 FPS, 720p (540p in Safe Mode), VSync and conservative effects now");
 

@@ -159,6 +159,7 @@ if(BBX_BUILD_TESTS)
         tests/guest_draw_test.cpp
         tests/fault_filter_test.cpp
         tests/resource_caps_test.cpp
+        tests/io_throttle_test.cpp
         tests/win_vm_prot_test.cpp
         tests/redzone_test.cpp
         tests/precompile_test.cpp

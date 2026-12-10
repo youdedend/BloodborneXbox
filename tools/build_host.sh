@@ -69,6 +69,7 @@ sources=(
   "$root"/tests/guest_draw_test.cpp
   "$root"/tests/fault_filter_test.cpp
   "$root"/tests/resource_caps_test.cpp
+  "$root"/tests/io_throttle_test.cpp
   "$root"/tests/win_vm_prot_test.cpp
   "$root"/tests/redzone_test.cpp
   "$root"/tests/precompile_test.cpp

@@ -432,11 +432,23 @@ spot. Split logic for the next freeze:
    observation), Guide button, Device Portal reachable?; after: `loader.log`,
    `errors.log`, `heartbeat.log` (file stopping before `loader.log` = storage
    flush wedge, as in run 4).
-5. **Deferred mitigation (only if a run-2-style rattle reappears):** abort/
+5. **New — read-throttle A/B (the "cap the hardware" idea, shipped
+   default-off):** `[xbox] io_read_mb_per_s=32` (or 64) in `bbxbox.ini` paces
+   every host file read through `bbx::hostfs::g_io_read_throttle`
+   (`src/host/core/bbx_io_throttle.h`); `0`/absent = off = behaviour
+   byte-identical to runs 1-4. Run on USB with the key set vs without:
+   freeze gone only with the cap → storage pressure is causal and the cap is
+   the mitigation; unchanged → cap killed as a fix, suspicion returns to
+   H-GPU. Confirm activation from the startup line
+   `xbox caps: ... io_read_mb_per_s=N` in `loader.log`. CPU cores, CP
+   backlog, heavy-thread priority, present tripwire, fps/720p and the
+   5,120 MiB memory ceiling were already capped — storage I/O was the one
+   uncovered resource (grep: no throttle anywhere before this).
+6. **Deferred mitigation (only if a run-2-style rattle reappears):** abort/
    cease-presenting on 2× ≥500 ms dxgi/submit stalls (§5.1) — runs 3 & 4
    froze *without* any rattle, so there is currently nothing for it to catch;
    do not ship it blind.
-6. **Write back to the playbook** (Mode 3b step 4): a `Present()` blocking
+7. **Write back to the playbook** (Mode 3b step 4): a `Present()` blocking
    ~1 s under `DXGI_PRESENT_DO_NOT_WAIT` (measured, run 2); a whole-console
    freeze completing in ~1–2 s of GPU-queue silence (measured, run 2); Device
    Portal's perf sampler dying with the freeze as an independent

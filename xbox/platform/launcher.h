@@ -145,6 +145,10 @@ struct LauncherModel {
     int guest_max_cores = 4;
     int max_cp_backlog = 2;
     int max_present_ms_abort = 1800;
+    // Host-read budget in MB/s (0 = off): paces the game's storage intake so
+    // the console's storage stack keeps headroom during asset loads (the I/O
+    // half of the core-reserve rule). Applied by the hostfs ReadImpl.
+    int io_read_mb_per_s = 0;
 
     // The `<dump>\\mods` overlay: a directory the player drops loose files into
     // (`msg/`, `font/`, `menu/` - the Arabic localisation patch for CUSA03173

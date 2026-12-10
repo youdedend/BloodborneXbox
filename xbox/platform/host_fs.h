@@ -35,6 +35,8 @@
 #include <string>
 #include <vector>
 
+#include "src/host/core/bbx_io_throttle.h"
+
 namespace bbx::hostfs {
 
 // --- open flags ------------------------------------------------------------
@@ -147,5 +149,20 @@ struct Ops {
 // file system the AppContainer refuses is one logged line with the operation
 // that failed, not a game that hangs at its first save. `why` names the step.
 [[nodiscard]] bool SelfTest(const std::string& dir, std::string* why);
+
+// --- read budget (the I/O half of the core-reserve rule) ------------------
+// Paces host file reads to [xbox] io_read_mb_per_s so the console's storage
+// stack keeps headroom while the game streams assets. 0 (default) = off.
+// The console applies it in host_fs_uwp.cpp's ReadImpl; the desktop backend
+// shares the knob so the seam stays one concept.
+inline bbx::core::IoReadThrottle g_io_read_throttle;
+
+inline void SetIoReadBudgetMBps(unsigned mbps) {
+    g_io_read_throttle.Configure(static_cast<std::uint64_t>(mbps) << 20);
+}
+
+[[nodiscard]] inline unsigned IoReadBudgetMBps() {
+    return static_cast<unsigned>(g_io_read_throttle.RateBytesPerSec() >> 20);
+}
 
 }  // namespace bbx::hostfs

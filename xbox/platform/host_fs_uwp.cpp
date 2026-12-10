@@ -653,6 +653,12 @@ int OpenImpl(const char* path, int flags, int mode) {
 }
 
 std::int64_t ReadImpl(int handle, void* buffer, std::uint64_t count) {
+    // Pace intake to [xbox] io_read_mb_per_s (0 = off): the storage stack and
+    // any device sharing the bus keep headroom instead of being flooded by a
+    // multi-megabyte read burst - the I/O half of the core-reserve rule.
+    if (const auto wait_ms = g_io_read_throttle.Take(count)) {
+        ::Sleep(static_cast<DWORD>(std::min<std::uint64_t>(wait_ms, 60'000)));
+    }
     if (const auto rt = LookupRt(handle, false)) {
         if (count == 0) return 0;
         std::lock_guard<std::mutex> stream_lock(rt->mu);
