@@ -291,8 +291,13 @@ spot. Split logic for the next freeze:
    `UWP build + import audit`). Local evidence: 496 host tests (incl.
    `DiagHealthLineCarriesEveryLivenessField`), `syntax_check` PASS (21 TUs),
    `local_precheck.sh` PASS.
-2. **Ship the `heartbeat.log` change** (this commit): verify CI, deploy the
-   release to the Series S (in-place upgrade, keep `LocalState`).
+2. ~~Ship the `heartbeat.log` change: verify CI~~ **DONE 2026-12-10** — pushed
+   as `d3586f3`; CI run
+   [48489905718](https://github.com/youdedend/BloodborneXbox/actions/runs/48489905718)
+   green on both jobs (this is the compile authority for `log.cpp`/`main.cpp`).
+   Local: 496 host tests, `syntax_check` PASS (21 TUs), `local_precheck.sh`
+   PASS. **Remaining: deploy the release to the Series S** (in-place upgrade,
+   keep `LocalState`).
 3. **Run-3 freeze capture — four artifacts, in this order, BEFORE
    power-cycling:** phone `GET /health` (whole line), Guide button (does the
    dashboard appear?), Device Portal reachable?, then `loader.log`,
