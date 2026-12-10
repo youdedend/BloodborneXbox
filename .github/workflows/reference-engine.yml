@@ -1,0 +1,269 @@
+name: Reference engine build (vendor/bbport)
+
+# M2 of the reference-engine A/B (docs/REFERENCE_ENGINE.md): builds the pinned
+# technique in vendor/bbport — native sysv_abi ELF execution + shadPS4 Vulkan
+# renderer + Mesa Dozen (Vulkan->D3D12) — with Test-project's proven pipeline
+# (their .github/workflows/xbox.yml), adapted for the submodule layout:
+#   * every cwd-relative script step runs with working-directory: vendor/bbport
+#     (their scripts locate everything from $PSScriptRoot, and relative paths
+#     like xbox/scripts and xbox/.local then resolve exactly as they do there);
+#   * cache paths and hashFiles are prefixed vendor/bbport/ (both resolve from
+#     the workspace root, not the step cwd);
+#   * submodules: recursive (vendor/bbport carries imgui, fsr-vulkan,
+#     LibAtrac9, magic_enum, miniz, xbyak as its own submodules);
+#   * ARTIFACT ONLY — no release publishing, no contents:write (their release
+#     step lives on in their repo; M3 needs an artifact, not a release).
+# Heavy on first run: caches are per-repository, so Dozen and the third-party
+# deps build from scratch until this workflow has warmed them once.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'arena/**'
+      - 'main'
+    paths:
+      - 'vendor/bbport'
+      - 'vendor/bbport/**'
+      - '.github/workflows/reference-engine.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reference-engine-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MESA_REPOSITORY: Cosmo/mesa_ai_slop_version
+  MESA_COMMIT: a76cd3caa23f14839f15259cd3abbfa400b1b217
+  DXC_URL: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip
+  DXC_SHA256: ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1
+
+jobs:
+  dozen:
+    name: Reference Dozen
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Cache Dozen DLL
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\dozen
+          key: dozen-uwp-${{ env.MESA_COMMIT }}-msvc14.44
+
+      - name: Checkout Mesa fork
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MESA_REPOSITORY }}
+          ref: ${{ env.MESA_COMMIT }}
+          path: mesa
+          fetch-depth: 1
+
+      - name: Build Dozen (MSVC 14.44)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --quiet meson==1.12.1 ninja==1.13.2 Mako==1.4.3 PyYAML==6.0.3 packaging==26.3
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not (Get-ChildItem "$vs\VC\Tools\MSVC" -Directory | Where-Object Name -like '14.44.*')) {
+            Start-Process -Wait -FilePath "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe" -ArgumentList `
+              'modify', '--installPath', "`"$vs`"", '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64', '--quiet', '--norestart', '--nocache'
+          }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -DevCmdArguments '-arch=x64 -host_arch=x64 -vcvars_ver=14.44' -SkipAutomaticLocation | Out-Null
+          $delayLoad = "['/DELAYLOAD:user32.dll', '/DELAYLOAD:gdi32.dll', '/DELAYLOAD:shell32.dll', '/DELAYLOAD:version.dll', 'delayimp.lib']"
+          meson setup build mesa --backend=ninja -Dbuildtype=release -Dplatforms=windows -Dgallium-drivers= `
+            -Dvulkan-drivers=microsoft-experimental -Dllvm=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false `
+            -Dgles1=disabled -Dgles2=disabled -Dspirv-tools=disabled -Dmicrosoft-clc=disabled -Dbuild-tests=false -Dvideo-codecs= `
+            -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled -Db_ndebug=true -Db_vscrt=mt -Dmin-windows-version=10 `
+            "-Dc_link_args=$delayLoad" "-Dcpp_link_args=$delayLoad"
+          meson compile -C build
+          $out = "$env:RUNNER_TEMP\dozen"
+          New-Item -ItemType Directory $out -Force | Out-Null
+          Copy-Item build\src\microsoft\vulkan\vulkan_dzn.dll, mesa\licenses\MIT $out
+
+      - name: Upload Dozen artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ref-dozen-uwp
+          path: ${{ runner.temp }}\dozen\
+          if-no-files-found: error
+
+  xbox:
+    name: Reference UWP package
+    needs: dozen
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Git settings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Download Dozen artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ref-dozen-uwp
+          path: ${{ runner.temp }}\dozen
+
+      - name: Fetch DXC (dxil.dll)
+        run: |
+          $zip = "$env:RUNNER_TEMP\dxc.zip"
+          Invoke-WebRequest $env:DXC_URL -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:DXC_SHA256) {
+            throw 'DXC archive SHA-256 verification failed'
+          }
+          Expand-Archive $zip "$env:RUNNER_TEMP\dxc"
+
+      - name: Restore third-party dependencies cache
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor/bbport/xbox/.local/deps
+          key: bb-deps-vs2026-${{ hashFiles('vendor/bbport/xbox/scripts/fetch-deps.py', 'vendor/bbport/xbox/scripts/build-deps.ps1', 'vendor/bbport/xbox/scripts/boost-headers.py') }}
+
+      - name: MSYS2 build tools
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --noconfirm --needed make diffutils zstd mingw-w64-ucrt-x86_64-winpthreads'
+
+      - name: Ensure LLVM clang-cl
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          if (-not (Test-Path "$vs\VC\Tools\Llvm\x64\bin\clang-cl.exe")) {
+            Start-Process -Wait -FilePath "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe" -ArgumentList `
+              'modify', '--installPath', "`"$vs`"", '--add', 'Microsoft.VisualStudio.Component.VC.Llvm.Clang', '--quiet', '--norestart', '--nocache'
+          }
+          & "$vs\VC\Tools\Llvm\x64\bin\clang-cl.exe" --version
+
+      - name: Build third-party dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        working-directory: vendor/bbport
+        run: .\xbox\scripts\build-deps.ps1
+
+      - name: Save third-party dependencies cache
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: vendor/bbport/xbox/.local/deps
+          key: bb-deps-vs2026-${{ hashFiles('vendor/bbport/xbox/scripts/fetch-deps.py', 'vendor/bbport/xbox/scripts/build-deps.ps1', 'vendor/bbport/xbox/scripts/boost-headers.py') }}
+
+      - name: Write local build settings
+        working-directory: vendor/bbport
+        run: |
+          New-Item -ItemType Directory xbox\.local -Force | Out-Null
+          @{
+            python       = 'python'
+            mesa_root    = ''
+            dozen_dll    = "$env:RUNNER_TEMP\dozen\vulkan_dzn.dll"
+            mesa_license = "$env:RUNNER_TEMP\dozen\MIT"
+            dxc_root     = "$env:RUNNER_TEMP\dxc"
+          } | ConvertTo-Json | Set-Content xbox\.local\settings.json
+
+      - name: Build reference Bloodborne UWP (vendor/bbport)
+        working-directory: vendor/bbport
+        run: .\xbox\scripts\build.ps1
+
+      - name: Build and run UWP platform unit tests
+        working-directory: vendor/bbport
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $clang = "$vs/VC/Tools/Llvm/x64/bin/clang-cl.exe"
+          $tests = @(
+            @{ name = 'dense_arena'; include = 'xbox/graphics'; sources = @('xbox\tests\dense_arena_lifetime_test.cpp') },
+            @{ name = 'sfo_version'; include = 'xbox/platform'; sources = @('xbox\tests\sfo_version_test.cpp') },
+            @{ name = 'dump_layout'; include = 'xbox/platform'; sources = @('xbox\tests\dump_layout_test.cpp', 'xbox\platform\prepare_game.cpp') },
+            @{ name = 'ini_file'; include = 'xbox/platform'; sources = @('xbox\tests\ini_file_test.cpp') },
+            @{ name = 'overlay_index'; include = 'xbox/platform'; sources = @('xbox\tests\overlay_index_test.cpp') }
+          )
+          function Publish($title, $text) {
+            $lines = $text | Out-String -Stream
+            $interesting = $lines | Where-Object { $_ -match 'FAIL|FATAL|error:|warning:|check\(s\) failed|did not compile' }
+            $flat = ($interesting -join "`n")
+            if (-not $flat) { $flat = ($lines | Select-Object -Last 40) -join "`n" }
+            $flat = $flat -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A'
+            if ($flat.Length -gt 3800) { $flat = $flat.Substring(0, 3800) }
+            Write-Output "::error title=$title::$flat"
+          }
+          foreach ($test in $tests) {
+            $exe = "$env:RUNNER_TEMP\$($test.name)_test.exe"
+            $compile = & $clang /nologo /std:c++20 /EHsc /W3 "/I$($test.include)" /Fe:"$exe" $test.sources 2>&1
+            $compile | Write-Output
+            if ($LASTEXITCODE) {
+              Publish "$($test.name) test did not compile" $compile
+              throw "$($test.name) test did not compile"
+            }
+            $run = & $exe 2>&1
+            $run | Write-Output
+            if ($LASTEXITCODE) {
+              Publish "$($test.name) test failed" $run
+              throw "$($test.name) test failed"
+            }
+          }
+
+      - name: Symbolicate known crash RVAs
+        continue-on-error: true
+        working-directory: vendor/bbport
+        run: |
+          $map = 'xbox/.local/build/bloodborne.map'
+          if (!(Test-Path -LiteralPath $map)) {
+            Write-Output "::warning title=Linker map missing::$map was not produced; check /MAP in xbox/CMakeLists.txt"
+            exit 0
+          }
+          try {
+            python xbox/scripts/symbolicate.py --map $map --rvas xbox/scripts/crash-rvas.txt |
+              Tee-Object -FilePath "$env:RUNNER_TEMP/symbols.txt"
+            Get-Content "$env:RUNNER_TEMP/symbols.txt" -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          } catch {
+            $msg = "$_" -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A'
+            Write-Output "::warning title=Symbolication failed::$msg"
+          }
+
+      - name: Upload linker map & symbol report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ref-bloodborne-map-${{ github.sha }}
+          path: |
+            vendor/bbport/xbox/.local/build/bloodborne.map
+            ${{ runner.temp }}/symbols.txt
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Verify UWP imports & package .appx
+        id: package
+        working-directory: vendor/bbport
+        run: |
+          $lines = @()
+          .\xbox\scripts\package.ps1 -Out "$env:RUNNER_TEMP\package" | ForEach-Object {
+            Write-Output $_
+            $lines += $_
+          }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($line in $lines) {
+            if ($line -match '^(version|zip)=') {
+              $line >> $env:GITHUB_OUTPUT
+            }
+          }
+
+      - name: Upload signed reference UWP package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ref-BloodborneLauncher-${{ steps.package.outputs.version }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
