@@ -434,6 +434,17 @@ gameplay on the same Series S**. Evidence (from that repo, cloned to `/tmp/Test-
   structurally do not exist in their stack; their crash history is guest-address/dump-layout
   class, fixed per-test with numbered hardware tests.
 
+**User requirement check (2026-12-10): "run fine + shaders decompiled to D3D12"** — already
+satisfied by the shipping reference path, evidence from `vendor/bbport`: shadPS4 `EmitSPIRV`
+→ Mesa Dozen *"Vulkan 1.2 on Direct3D 12"* (`xbox/CREDITS.md`) → DXC → **DXIL on the D3D12
+device** (`present_bridge.cpp:39` DXIL-signing preload; `xbox/README.md:73` "first-run DXIL
+compilation"; `package.ps1` ships `dxil.dll`; `main.cpp:800` `dzn_debug=d3d12` = D3D12 debug
+layer; Xbox has no Vulkan driver per their XBOX_UWP.md — the `dzn is not conformant` warning
+is the shim describing itself). The stronger reading — eliminate the SPIR-V/Vulkan shim for a
+hand-written D3D12 backend (SPIRV-Cross → HLSL → DXIL) — is their **open Issue #2**
+(`uwp/renderer/d3d12/*` `TODO(port)` incl. the whole PM4 draw replay); weeks of work that
+replaces the working Dozen path; NOT started, user advised against it for now.
+
 **M3 result (2026-12-10, logs `loader.log-3`/`errors.log-3`/`dozen.log.txt`):** the M2 artifact
 (built by OUR CI — error paths `D:\a\BloodborneXbox\BloodborneXbox\vendor\bbport\...`, bundle
 `1.0.26344.1441`) ran on the same Series S and **rendered the game**:
