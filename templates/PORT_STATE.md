@@ -157,11 +157,11 @@ come from any build ≥ `c861284`; `ba8fe82` is the installable one.
 Smallest instrumentation added (all on top of `ba8fe82`, in this session's diff):
 
 1. **1-second `heartbeat:` line** from the telemetry thread (lock-free reads
-   only, emitted through the async ring so it can never block the thread):
-   `heartbeat: t=… presents=… ui_hb=… present_hb=… gpu=… out=… lost=… beat=…`.
-   Closes the 5 s granularity gap; the last line before a future freeze names
-   which subsystem had stopped (ui-main age, present age, GPU health/outstanding,
-   device-lost, Core-0 beat).
+   only): `heartbeat: t=… presents=… ui_hb=… present_hb=… gpu=… out=… lost=…
+   beat=… ph=…`. Closes the 5 s granularity gap; the last line before a future
+   freeze names which subsystem had stopped (ui-main age, present age,
+   GPU health/outstanding, device-lost, Core-0 beat, present-thread phase).
+   Run 2 proved the line itself: ui_hb=31 ms / beat fresh at t=74.125 s.
 2. **`g_deadman_beat`** — the Core-0 `TIME_CRITICAL` dead-man thread's 100 ms
    counter, zero I/O (`main.cpp` `ScopedDeadManThread`), so "Core 0 is alive"
    is observable without any log write.
@@ -170,6 +170,13 @@ Smallest instrumentation added (all on top of `ba8fe82`, in this session's diff)
    lock-free atomics, served even when `loader.log`'s writer, the async ring or
    `gpu_mutex` are wedged. Test: `DiagHealthLineCarriesEveryLivenessField`
    (496 host tests green).
+4. **`heartbeat.log`** (added after run 2) — `LogHeartbeatDirect`
+   (`log.{h,cpp}`): the same line through its own hostfs handle, write+flush,
+   no `g_mutex` / ring / mirror, rotated at startup. Run 2 showed the ring
+   heartbeat can be convoyed into silence with the threads alive (`LogMessage`
+   degrades to `WriteRaw`, which takes `g_mutex` the writer holds across
+   flushes); this file is the witness that does not share that path, and `ph=`
+   names the present thread's exact spot.
 
 **Smallest on-console experiment (run at the NEXT freeze, BEFORE power-cycling):**
 
@@ -187,6 +194,61 @@ Interpretation matrix:
 | climbing | alive | not a whole-console freeze — app/flip stall only (contradicts the report; re-check) |
 | unreachable | dead | server thread dead too → M2/M5; the heartbeat tail's last line is then the primary evidence |
 
+**Run 2 (2026-12-10, same console, build = this branch's instrumentation
+`6d8abe0` on `ba8fe82`) — the heartbeat worked and named the death:**
+
+- Boot healthy: Frame 1 at 2.094 s, partition/caps lines at 2.140 s, dump found
+  at 4.812 s, `step 6: selection accepted` at 12.406 s, steady ~30 fps
+  (presents 24 → 1536 by 66 s), guest shader cache loaded 40.344 s
+  (8576 entries / 225.8 MiB), memory Low all run, `first Present enter
+  (sync_interval=1, flags=0x8, do_not_wait=1)` at 2.078 s.
+- **Death rattle (the escalation the old 5 s telemetry could never see):**
+  frame 1536 at 68.437 s = 241 ms; frame 1537 at 72.422 s = **1541 ms —
+  `submit 564 ms + dxgi 976 ms (qmu 0 + call 976)`**: a 976 ms block inside
+  the DXGI `Present()` call *with* `DXGI_PRESENT_DO_NOT_WAIT` set; tripwire
+  warn at 73.234 s (`consecutive_over_1000ms=1, cp_backlog=0,
+  active_guest_threads=42`).
+- **Last line, t=74.125 s:** `heartbeat: t=74125 ms presents=1538 ui_hb=31 ms
+  present_hb=595 ms gpu=stalled out=1 lost=0 beat=726` — ui-main stamped 31 ms
+  ago, Core-0 dead-man beat fresh, telemetry thread writing, present thread
+  mid-frame (595 ms), GPU watch `kStalled` with 1 outstanding fence.
+- **Then nothing:** the next 1 s heartbeat (≈75.1), the `kHung` latch's
+  `Present refused` line (silent ≥1500 ms ≈ 75.4), any `present tripwire
+  ABORT` line (that path logs + drains before exiting — its absence rules out
+  a logged abort), the 3.5 s watchdog line, and the 78.031 telemetry never
+  appear. `loader.log (1)` ends at 74.125 s; `errors.log (1)` at 73.234 s.
+
+**What run 2 decides:** M2 (CPU starvation, #18) is **killed again**
+(cp_backlog=0, 42 guest threads, ui_hb=31 ms, beat fresh at the last instant —
+the first direct proof the app was not thread-starved when it died). M1 is
+**strengthened to the leading hypothesis**: a measured kernel-side Present
+block of 976 ms under DO_NOT_WAIT, escalating 241→1541 ms over 4 s, GPU
+`kStalled` with work outstanding — exactly the `bbx_gpu_watch.h:5-16`
+mechanism — **but the silence after 74.125 s is faster than every app-side
+bound** (1 s heartbeat, 1500 ms hang latch, 3.5 s watchdog), so the record
+still cannot split M1 (process/kernel death) from M5 (log-path wedge with
+threads alive): the ring heartbeat shares the sink it would need to disprove,
+and `LogMessage` degrades to `WriteRaw` when the ring is full — but `WriteRaw`
+takes `g_mutex`, which the writer holds across flushes, so a storage/flush
+wedge can convoy every logger into silence while the threads stay alive. M3/M4
+stay killed; M6 stays latent (present_hb reached only 595 ms inside the log).
+
+**Second instrument shipped with this change (after the run-2 analysis):**
+`LocalState/heartbeat.log` — its own file and hostfs handle, rotated at
+startup, written only by `LogHeartbeatDirect` (write + flush, no `g_mutex`, no
+async ring, no mirror, 1 Hz on the telemetry thread — never the watchdog,
+never USB), and the heartbeat line now carries `ph=` from
+`D3d12Session::PresentPhase()` (`EndFrame_Submit` / `EndFrame_DxgiPresent` /
+`WaitGpuMutex` / `idle` …) so the last line names the present thread's exact
+spot. Split logic for the next freeze:
+
+| loader.log | heartbeat.log | phone /health | Conclusion |
+|---|---|---|---|
+| stops | **keeps ticking** | beat climbing | M5 log-path wedge, threads alive; `ph` names where the present thread sits |
+| stops | stops | beat climbing | storage write itself blocked while app CPU lives → kernel/storage wedge (M1-class) |
+| stops | stops | beat frozen | whole process or kernel dead; last `ph` + Guide/Portal (console vs app) pick M1's flavor |
+| any | any | unreachable + Guide dead | whole-console freeze confirmed → M1 |
+
 ### 5.2 Older open items (unchanged)
 
 - Audio on console (ATRAC9 decode) — deferred.
@@ -196,6 +258,15 @@ Interpretation matrix:
 
 ## 6. Hardware Test Log
 
+- **2026-12-10 · Series S · build `6d8abe0` (instrumentation live)** ·
+  `loader.log (1)` / `errors.log (1)`: Frame 1 at 2.094 s, selection accepted
+  12.406 s, steady ~30 fps to 66 s, guest shader cache 40.344 s — then
+  present latency escalates 241 → 1541 ms (dxgi call 976 ms under DO_NOT_WAIT),
+  tripwire warn 73.234 s, **last heartbeat t=74.125 s: `ui_hb=31 ms
+  present_hb=595 ms gpu=stalled out=1 beat=726`** (ui-main + Core 0 alive,
+  present thread mid-frame, GPU kStalled), then silence — no heartbeat, no
+  `Present refused`, no abort, no watchdog line. Console/app state at the
+  freeze not yet reported (asked). See §5.1 "Run 2".
 - **2026-12-10 report · Series S · `ba8fe82` (`Xbox-Pre-release-20261208`)** ·
   full launch: launcher → Frame 1 (0.812 s) → dump found → guest `_start`
   (13.4 s) → boot guard cleared (30.0 s, 588 presents) → menu asset load →
@@ -220,12 +291,19 @@ Interpretation matrix:
    `UWP build + import audit`). Local evidence: 496 host tests (incl.
    `DiagHealthLineCarriesEveryLivenessField`), `syntax_check` PASS (21 TUs),
    `local_precheck.sh` PASS.
-2. **Deploy the release to the Series S** (in-place upgrade, keep `LocalState`).
-3. **Run the freeze experiment in §5.1** (health + Guide + Portal *before*
-   power-cycle) and capture the last `heartbeat:` line — that line plus the
-   three answers decides M1 vs M2 vs M5.
+2. **Ship the `heartbeat.log` change** (this commit): verify CI, deploy the
+   release to the Series S (in-place upgrade, keep `LocalState`).
+3. **Run-3 freeze capture — four artifacts, in this order, BEFORE
+   power-cycling:** phone `GET /health` (whole line), Guide button (does the
+   dashboard appear?), Device Portal reachable?, then `loader.log`,
+   `errors.log` **and `heartbeat.log`** after the power-cycle. The §5.1 split
+   table decides M1 vs M5 from the files alone; /health + Guide decide the
+   console-side flavor. Also report the run-2 observation (whole console vs
+   app-only) still pending from §6.
 4. **Only after a demonstrated mechanism, apply the fix** and record it here in
    the same commit with its evidence (§0b of the playbook: claim → command →
    result).
-5. If the experiment confirms a new platform behavior, write it back into the
-   playbook corpus (FAQ/landmine entry) per Mode 3b step 4.
+5. If the experiment confirms a new platform behavior (e.g. a `Present()` that
+   blocks under `DXGI_PRESENT_DO_NOT_WAIT` — measured at 976 ms in run 2),
+   write it back into the playbook corpus (FAQ/landmine entry) per Mode 3b
+   step 4.

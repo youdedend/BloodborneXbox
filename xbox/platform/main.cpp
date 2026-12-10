@@ -709,10 +709,17 @@ public:
                           gpu_out = g_session.gpu->LastOutstandingLockFree();
                           gpu_lost = g_session.gpu->DeviceLost() ? 1 : 0;
                       }
-                      bbx::platform::LogMessage(
-                          bbx::platform::Level::kInfo,
+                      // One line, two independent sinks: heartbeat.log first
+                      // (its own handle - a wedged async ring or g_mutex cannot
+                      // silence it), then the ring. `ph` names the present
+                      // thread's exact spot, so a run that freezes ends on
+                      // "ph=EndFrame_DxgiPresent" or "ph=WaitGpuMutex" instead
+                      // of an age with no cause.
+                      char hb_text[320];
+                      const int hb_n = std::snprintf(
+                          hb_text, sizeof(hb_text),
                           "heartbeat: t=%llu ms presents=%llu ui_hb=%llu ms "
-                          "present_hb=%llu ms gpu=%s out=%llu lost=%d beat=%llu",
+                          "present_hb=%llu ms gpu=%s out=%llu lost=%d beat=%llu ph=%s",
                           static_cast<unsigned long long>(bbx::platform::LogElapsedMs()),
                           static_cast<unsigned long long>(
                               g_present_count.load(std::memory_order_relaxed)),
@@ -722,7 +729,12 @@ public:
                               age_ms(g_last_present_tick_ms.load(std::memory_order_acquire))),
                           gpu_name, static_cast<unsigned long long>(gpu_out), gpu_lost,
                           static_cast<unsigned long long>(
-                              g_deadman_beat.load(std::memory_order_relaxed)));
+                              g_deadman_beat.load(std::memory_order_relaxed)),
+                          g_session.gpu != nullptr ? g_session.gpu->PresentPhase() : "no-gpu");
+                      if (hb_n > 0) {
+                          bbx::platform::LogHeartbeatDirect(hb_text);
+                          bbx::platform::LogMessage(bbx::platform::Level::kInfo, "%s", hb_text);
+                      }
                   }
                   // Backup hard exit: if another thread latched a GPU hang or
                   // crash fault report and stalled inside USB FlushFileBuffers,

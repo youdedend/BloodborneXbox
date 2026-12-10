@@ -31,6 +31,9 @@ std::mutex g_mutex;
 std::atomic<int> g_file{-1};
 std::atomic<int> g_errors{-1};
 std::atomic<int> g_bake_telemetry{-1}, g_bake_mirror{-1};
+// The freeze witness: its own file, its own handle, written only by
+// LogHeartbeatDirect - independent of the async ring and of g_mutex.
+std::atomic<int> g_heartbeat{-1};
 std::atomic<bool> g_emergency_halted{false};
 std::atomic<std::uint64_t> g_emergency_started_ms{0};
 std::atomic<std::uint64_t> g_guest_core_mask{0};
@@ -658,12 +661,26 @@ bool LogOpen(const std::string& local_state) {
     const int opened_errors = reset_errors >= 0
         ? hostfs::Open(errors_current, hostfs::kWrite | hostfs::kCreate | hostfs::kAppend) : -1;
 
+    // heartbeat.log rotates like the others, but nothing except
+    // LogHeartbeatDirect ever writes it: a separate file and handle, so a
+    // wedge in loader.log's ring, g_mutex or flush cannot silence it.
+    const std::string heartbeat_current = local_state + "\\heartbeat.log";
+    const std::string heartbeat_previous = local_state + "\\heartbeat.prev.log";
+    (void)hostfs::Unlink(heartbeat_previous);
+    (void)hostfs::Rename(heartbeat_current, heartbeat_previous, true);
+    const int reset_heartbeat = hostfs::Open(heartbeat_current,
+                                             hostfs::kWrite | hostfs::kCreate | hostfs::kTruncate);
+    if (reset_heartbeat >= 0) (void)hostfs::Close(reset_heartbeat);
+    const int opened_heartbeat = reset_heartbeat >= 0
+        ? hostfs::Open(heartbeat_current, hostfs::kWrite | hostfs::kCreate | hostfs::kAppend) : -1;
+
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_file >= 0) {
             if (opened_file >= 0) (void)hostfs::Close(opened_file);
             if (opened_errors >= 0) (void)hostfs::Close(opened_errors);
             if (opened_telemetry >= 0) (void)hostfs::Close(opened_telemetry);
+            if (opened_heartbeat >= 0) (void)hostfs::Close(opened_heartbeat);
             return true;
         }
         g_start = ::GetTickCount64();
@@ -672,6 +689,7 @@ bool LogOpen(const std::string& local_state) {
         g_file = opened_file;
         g_bake_telemetry = opened_telemetry;
         g_errors = opened_errors;
+        g_heartbeat = opened_heartbeat;
     }
     if (g_file >= 0) {
         LogMessage(Level::kInfo, "log: LastChance VEH %s", g_veh_source);
@@ -686,6 +704,8 @@ void LogClose() {
     const int telemetry_mirror = g_bake_mirror.exchange(-1);
     if (telemetry >= 0) (void)hostfs::Close(telemetry);
     if (telemetry_mirror >= 0) (void)hostfs::Close(telemetry_mirror);
+    const int heartbeat = g_heartbeat.exchange(-1);
+    if (heartbeat >= 0) (void)hostfs::Close(heartbeat);
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_file >= 0) (void)hostfs::Close(g_file);
     g_file = -1;
@@ -740,6 +760,23 @@ void LogIndependentTelemetry(const char* text) {
     }
     WriteAndFlush(g_bake_telemetry.load(), line);
     WriteAndFlush(g_bake_mirror.load(), line);
+}
+
+void LogHeartbeatDirect(const char* text) {
+    if (text == nullptr || text[0] == '\0') return;
+    if (g_emergency_halted.load(std::memory_order_acquire)) return;
+    const int handle = g_heartbeat.load(std::memory_order_acquire);
+    if (handle < 0) return;
+    char line[400];
+    const auto ms = LogElapsedMs();
+    const int n = std::snprintf(line, sizeof(line), "[%7llu.%03llu I] %s\n",
+        static_cast<unsigned long long>(ms / 1000), static_cast<unsigned long long>(ms % 1000), text);
+    if (n <= 0) return;
+    // Write + flush on this handle only: no g_mutex, no ring, no mirror. The
+    // flush is the point - 1 Hz on LocalState from the telemetry thread (never
+    // the watchdog, never USB) costs nothing and the last line has to survive
+    // the power-cycle that follows a freeze.
+    WriteAndFlush(handle, line);
 }
 
 void LogSetLevel(Level level) { g_level.store(level, std::memory_order_relaxed); }

@@ -72,6 +72,12 @@ void LogEmergencyWriteCrash(const char* text);
 // storage itself can block. Debug output precedes any disk operation.
 void LogIndependentTelemetry(const char* line);
 
+// One heartbeat line straight to `<LocalState>\heartbeat.log` through its own
+// handle: no async ring, no `g_mutex`, no mirror - the witness that keeps
+// ticking when every other log path has gone silent, so a run that freezes
+// ends with a line naming the live subsystems (1 Hz, telemetry thread only).
+void LogHeartbeatDirect(const char* text);
+
 // Elapsed milliseconds since LogOpen, matching the `[seconds.ms]` prefix.
 [[nodiscard]] std::uint64_t LogElapsedMs();
 
