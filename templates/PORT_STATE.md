@@ -491,6 +491,14 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    `ref-BloodborneLauncher-1.0.26344.1441` (signed appx + VCLibs). Next: **M3** = on-console A/B
    — deploy the reference artifact next to `bbxbox`, same dump/console;
    M4 = hybrid shell (our heartbeat/log/health on their engine) to split "engine" from "app".
+   **DEAL (user, 2026-12-10): fix the reference app → user abandons this project (bbxbox
+   line).** Acceptance = their own gate (handoff "Still blocking the merge" #1): Series S run,
+   `presents > 10,000` in Yharnam, zero faults. Pin verified newest-anywhere (e2b1f07 ⊇
+   pager branch 8ac58bdb by +23/−0); M3's `slot_vector` crash class is fixed in the pin
+   (handoff §2h: "the .424 run: the slot_vector stop is gone"; `IsImageAlive` present in
+   `vk_rasterizer.cpp`). Cycle = user tests artifact → attaches 3 logs on failure → diagnose
+   against their defect ledger (§2g–2t, crash-after-character-creation) → fix in vendor/bbport
+   → new artifact.
 5. **THE internal-storage experiment (next, smallest, no code): move the game
    dump to `D:\DevelopmentFiles`, detach the USB drive, run the same build.**
    Split: freeze persists identically → H-Storage exonerated as origin;
