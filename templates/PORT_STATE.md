@@ -451,14 +451,12 @@ gameplay on the same Series S**. Evidence (from that repo, cloned to `/tmp/Test-
 3. ~~Retrieve the video-run's logs~~ **DONE** — runs 3 & 4 logs in hand
    (`loader.prev`/`heartbeat.prev` = video run; `loader.log-2`/`heartbeat.log`
    = run 4); evidence recorded in §5.1 "Runs 3 & 4".
-4. **DECISION — "run the game the same way the other one runs" (pending user):**
-   (A) *Deploy the reference port* — download release `xbox-alpha-1.0.26315.0020` on a PC,
-   Device Portal Add (`BloodborneLauncher_1.0.26315.20_x64.appx` + VCLibs dependency), set
-   **App type = Game**, dump already at `E:\dumps\Bloodborne`, then Prepare & Launch →
-   Precompile shaders → Start game (runbook above; fastest route to gameplay);
-   (B) *Re-base this repo* on that runtime (native `sysv_abi` + shadPS4/Dozen) — replaces this
-   repo's engine; heartbeat/log/health instrumentation ports into their shell afterwards;
-   (C) *Keep this repo as the diagnostic line* and continue items 5-6 below.
+4. **DECISION (resolved 2026-12-10): (B) — integrate the reference technique into this repo.**
+   M1 done: `vendor/bbport` submodule pinned at `36e388d` (native `sysv_abi` runtime + shadPS4 +
+   Dozen), experiment design and build flow in `docs/REFERENCE_ENGINE.md`. Next: M2 = adapt their
+   `xbox.yml` into `.github/workflows/reference-engine.yml` (paths under `vendor/bbport/`,
+   artifact-only); then M3 = on-console A/B (reference appx vs `bbxbox`, same dump/console);
+   M4 = hybrid shell (our heartbeat/log/health on their engine) to split "engine" from "app".
 5. **THE internal-storage experiment (next, smallest, no code): move the game
    dump to `D:\DevelopmentFiles`, detach the USB drive, run the same build.**
    Split: freeze persists identically → H-Storage exonerated as origin;

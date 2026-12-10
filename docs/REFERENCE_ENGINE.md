@@ -1,0 +1,68 @@
+# Reference engine A/B — "is it my app or my way of running it?"
+
+**Question (user, 2026-12-10):** BloodborneXbox (static recomp + hand-rolled D3D12) freezes the
+whole console mid-load; the user's other port of the same game
+([`youdedend/Test-project`](https://github.com/youdedend/Test-project), native `sysv_abi` ELF
+execution + shadPS4 Vulkan renderer + Mesa Dozen) reaches live gameplay on the same Series S.
+Goal: make *this* app use *that* technique, as a controlled test of whether the freeze belongs to
+this app's engine/approach ("my way of running it") or to the app around it ("my app").
+
+**Control already observed:** reference technique on this console = playable
+(`handoff.md` §2: Central Yharnam 25.8 FPS, `presents=1885`, `corrupt=0`; 10 hardware tests;
+latest signed release `xbox-alpha-1.0.26315.0020`).
+
+## What is pinned here
+
+| Item | Value |
+|---|---|
+| Submodule | `vendor/bbport` → `youdedend/Test-project` @ `36e388d` (main head, 2026-10-26) |
+| Technique | native `clang-cl` `sysv_abi` execution of the PS4 ELF (`src/`, 25 files: `probe.c` + `runtime*.c` HLE) + shadPS4 Liverpool Vulkan renderer (`gpu/shadps4`, 396 files / 5.3 MB) translated to D3D12 by packaged Mesa Dozen (`vulkan_dzn.dll`) + native D3D12 CoreWindow flip present (`xbox/graphics`) |
+| Their shell | `xbox/` (62 files) — AppxManifest, launcher, `prepare_game.cpp` (in-app dump prepare → `LocalState\Prepared\boot-linked.bin`), guest memory/swap `.inc`, audio/input |
+| Shared ancestry | both shells descend from one Xbox-port skeleton: `guest_memory.inc`, `guest_swap.inc`, `sfo_version.h`, `overlay_index.h`, `dump_panel.h`, `ini_file.h` exist in both (content has diverged) |
+| Their own deps | `git submodule update --init --recursive` inside `vendor/bbport` (imgui, fsr-vulkan, LibAtrac9, magic_enum, miniz, xbyak); build-time deps via `vendor/bbport/xbox/scripts/fetch-deps.py` + `build-deps.ps1`; Dozen/DXC recipes in `vendor/bbport/.github/workflows/xbox.yml` |
+| License | see `vendor/bbport/LICENSE` (upstream `Supermedo/bloodborne_pc` lineage) |
+
+## Experiment design (each milestone isolates one variable)
+
+- **M1 — pinned technique (done 2026-12-10):** `vendor/bbport` submodule. The code is in-tree
+  and buildable; nothing about `bbxbox` changed.
+- **M2 — reference build from this repo:** adapt their `xbox.yml` into
+  `.github/workflows/reference-engine.yml` (paths prefixed `vendor/bbport/`, Dozen + DXC + package
+  jobs, **artifact upload only — no releases**). Output: the reference technique's `.appx` built
+  from *this* repository's CI.
+- **M3 — on-console A/B (the user's test):** deploy the M2 appx next to `bbxbox` on the same
+  console, same dump, same deployment method.
+  - Reference runs, `bbxbox` freezes → the **engine/approach** (static recomp + our D3D12 path)
+    is implicated; console, dump and deployment are exonerated.
+  - Reference also freezes → look at what the two share (console state, dump layout, Dev Mode
+    configuration) — "my way of running it" in the deployment sense.
+- **M4 — hybrid (the full answer):** our shell (heartbeat `log.cpp`, `/health`, launcher,
+  instrumentation) on their engine. Hybrid runs → **our engine** was the problem. Hybrid freezes →
+  **our shell/platform layer** is implicated. This is the milestone that literally makes "my app
+  use their technique".
+
+## Building the reference technique (local, from this repo)
+
+```bash
+git submodule update --init --recursive vendor/bbport   # their third-party submodules
+```
+Windows host (their exact flow, see `vendor/bbport/xbox/README.md` and
+`vendor/bbport/.github/workflows/xbox.yml`):
+```powershell
+# 1. Dozen: meson build of vulkan_dzn.dll (their pinned Mesa fork + MSVC 14.44 recipe)
+# 2. DXC: dxil.dll v1.9.2609 (their pinned URL + SHA-256 in xbox.yml)
+cd vendor/bbport
+.\xbox\scripts\build-deps.ps1      # SDL3, boost headers, etc. into build-deps\prefix
+# write xbox\.local\settings.json (python, dozen_dll, dxc_root — see their workflow)
+.\xbox\scripts\build.ps1           # bloodborne.exe (WindowsStore, x64, clang-cl, Ninja)
+# package: check-imports.ps1 + MakeAppx + SignTool → BloodborneLauncher_<v>_x64.appx
+```
+Deploy: their `xbox/README.md` §2-4 (Device Portal Add appx + VCLibs, **App type = Game**,
+dump on `E:\dumps\Bloodborne` or `D:\DevelopmentFiles\Bloodborne`, Prepare & Launch,
+Precompile shaders, Start game).
+
+## Status log
+
+- 2026-12-10 — M1 done: `vendor/bbport` @ `36e388d`; this document written; PORT_STATE §7.4
+  updated. M2 (Windows reference workflow) is next and is deliberately not attempted in the same
+  change as M1.
