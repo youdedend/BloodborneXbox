@@ -453,9 +453,10 @@ gameplay on the same Series S**. Evidence (from that repo, cloned to `/tmp/Test-
    = run 4); evidence recorded in §5.1 "Runs 3 & 4".
 4. **DECISION (resolved 2026-12-10): (B) — integrate the reference technique into this repo.**
    M1 done: `vendor/bbport` submodule pinned at `36e388d` (native `sysv_abi` runtime + shadPS4 +
-   Dozen), experiment design and build flow in `docs/REFERENCE_ENGINE.md`. Next: M2 = adapt their
-   `xbox.yml` into `.github/workflows/reference-engine.yml` (paths under `vendor/bbport/`,
-   artifact-only); then M3 = on-console A/B (reference appx vs `bbxbox`, same dump/console);
+   Dozen), experiment design and build flow in `docs/REFERENCE_ENGINE.md`.
+   **M2 done 2026-12-10** (run `48566653404`, green first try) → artifact
+   `ref-BloodborneLauncher-1.0.26344.1441` (signed appx + VCLibs). Next: **M3** = on-console A/B
+   — deploy the reference artifact next to `bbxbox`, same dump/console;
    M4 = hybrid shell (our heartbeat/log/health on their engine) to split "engine" from "app".
 5. **THE internal-storage experiment (next, smallest, no code): move the game
    dump to `D:\DevelopmentFiles`, detach the USB drive, run the same build.**

@@ -66,3 +66,11 @@ Precompile shaders, Start game).
 - 2026-12-10 — M1 done: `vendor/bbport` @ `36e388d`; this document written; PORT_STATE §7.4
   updated. M2 (Windows reference workflow) is next and is deliberately not attempted in the same
   change as M1.
+- 2026-12-10 — **M2 done, green on first run**: `.github/workflows/reference-engine.yml`
+  (adapted from their `xbox.yml`: `working-directory: vendor/bbport` on cwd-relative steps,
+  prefixed cache/`hashFiles`/artifact paths, `submodules: recursive`, artifact-only, no release
+  permissions). Run `48566653404`: Reference Dozen 3m48s + Reference UWP package 16m38s →
+  artifacts **`ref-BloodborneLauncher-1.0.26344.1441`** (10,200,375 B — the signed
+  `BloodborneLauncher_1.0.26344.1441_x64.appx` + `Dependencies\Microsoft.VCLibs.x64.14.00.appx`
+  bundle), `ref-dozen-uwp`, `ref-bloodborne-map-<sha>`. Next: **M3** — deploy that artifact next
+  to `bbxbox` on the same console/dump and run the A/B.
