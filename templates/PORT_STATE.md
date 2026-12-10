@@ -98,7 +98,7 @@ conclusions + annotations are the citable evidence).
 
 ## 5. Open Problems
 
-### 5.1 NEWEST — Whole-console freeze at t≈44.5 s on Series S (build `ba8fe82`, reported 2026-12-10)
+### 5.1 NEWEST — Whole-console freeze on Series S, two runs 2026-12-10 (run 1 `ba8fe82` at t≈44.5 s; run 2 `6d8abe0` at t≈74 s — M1 demonstrated in run 2)
 
 **Symptom:** the game freezes the entire console at launch — no error, no crash
 screen, hard power-cycle required. Treated as the pre-freeze record (post-freeze
@@ -145,14 +145,43 @@ come from any build ≥ `c861284`; `ba8fe82` is the installable one.
 
 | # | Mechanism (citation) | Evidence for | Evidence against / missing | Verdict |
 |---|---|---|---|---|
-| M1 | **GPU queue wedge → `Present()` waits in-kernel behind the shell's compositor → frozen console** — the project's own verified mechanism (`src/host/d3d12/bbx_gpu_watch.h:5-16`: "a frozen console, not a dropped frame… presents 58473→58478→58479, then `ui_phase=EndFrame_Present` for five seconds"; playbook landmine #4 GPU-hang class, FAQ Q65) | last line = first GPU-behind flip (GPU not retiring work at 44.468 s) | if the process lived ≥1.5 s after the fence went silent, `GpuProgressWatch` latches → `Present refused`/`watchdog: D3D12 GPU hung/lost` lines (`swapchain.cpp:340`, `main.cpp`); if ui-main stopped ≥3.5 s → watchdog exit line; if health was `kStalled` while presenting ≥250 ms → a `gpu frame … stalled` W-line (`GpuFrameDiagWanted`) — **none of these appear** | **UNKNOWN** — either death beat every app-side bound (<~1 s, kernel-level wedge) or the GPU never went silent ≥250 ms while the app ran. This record cannot decide. |
-| M2 | **CPU starvation of OS/UI/watchdog cores — landmine #18**, this project's *previous* whole-console lockup (commit `c861284`: "ed85114 (0.1.290.0) at t=48.55s … 48 uncapped guest pthreads saturating Core 0/1, cp-backlog 5..6, DXGI Present spiking 243→1694 ms") | 48 guest pthreads again | every runtime signature of the old lockup is absent: partition applied (`0.843`), helpers pinned (`16.890`), `cp-backlog ≤ 2` (old: 5–6), zero tripwire warns (old: 1694 ms presents), guest threads sleeping (`sync: sleeps/s 1923`), telemetry ticking normally to 40.578 | **KILLED as primary** — residual unknown: no runtime line proves *every* thread's affinity mask, only the configuration |
+| M1 | **GPU queue wedge → `Present()` waits in-kernel behind the shell's compositor → frozen console** — the project's own verified mechanism (`src/host/d3d12/bbx_gpu_watch.h:5-16`: "a frozen console, not a dropped frame… presents 58473→58478→58479, then `ui_phase=EndFrame_Present` for five seconds"; `swapchain.cpp:330-335` gate comment; playbook landmine #4 GPU-hang class, FAQ Q65) | **run 2 chain, every link measured:** driver-side `ExecuteAndSignal` stall **565 ms on an empty present submit** (submit ring `cpu=565 ms t=69344`, draws=0); frame 1537 = **1541 ms with `dxgi call 976 ms` under `flags=0x8` DO_NOT_WAIT** (t=72.422); GPU `kStalled out=1 removed 0x00000000` at the last heartbeat t=74.125 with **ui-main (31 ms) and Core-0 beat alive**; **user confirms the whole console froze** (Guide dead, `/health` unreachable) — the console died before the app's 1500 ms kHung latch, next 1 s heartbeat, or 3.5 s watchdog could print | device never removed (`removed=0x0`, `lost=0`) and DRED is off on arden (Q65), so the **root trigger inside the GPU/driver is not observable from the app**; run 1 reached the same end-state with no slow presents at all (different app-side path to the same wedge) | **DEMONSTRATED (class)** — a kernel/driver graphics wedge froze the whole console while the app was alive and its guards were armed. Root trigger below the app layer: **unknown** (no app-side instrument can see it: no DRED, no device removal) |
+| M2 | **CPU starvation of OS/UI/watchdog cores — landmine #18**, this project's *previous* whole-console lockup (commit `c861284`: "ed85114 (0.1.290.0) at t=48.55s … 48 uncapped guest pthreads saturating Core 0/1, cp-backlog 5..6, DXGI Present spiking 243→1694 ms") | 48 guest pthreads again (both runs) | every runtime signature of the old lockup is absent: partition applied, helpers pinned, `cp-backlog ≤ 2` (old: 5–6), no tripwire warns in run 1, guest threads sleeping; **run 2 at the death instant: `cp_backlog=0`, 42 active guest threads, `ui_hb=31 ms`, beat fresh** | **KILLED** (both runs) — residual unknown: no runtime line proves *every* thread's affinity mask, only the configuration |
 | M3 | **Blocking `Present` / DO_NOT_WAIT ratchet** (AGENTS.md "never freeze the console"; landmine #4) | — | `do_not_wait=1` from the first Present; one bounded 16 ms waitable skip at 21.687; no `Present refused DXGI_PRESENT_DO_NOT_WAIT … presenting synchronously` ratchet line (`swapchain.cpp:308`) | **KILLED** |
 | M4 | **OS memory/pagefile thrash** (`main.cpp` detector: 1 s tick delayed ≥6 s → exit) | — | memory 1846/5120 `level=0/Low` the whole run; no thrash line | **KILLED** |
-| M5 | **Log-sink wedge (app CPU alive, logging stuck)** vs **whole-kernel wedge** | the missing 45.578 telemetry line fits both (telemetry's line is a synchronous write; the async ring drops rather than blocks, so async silence ≠ thread death) | — | **UNKNOWN** — only the phone experiment (below) can split it |
+| M5 | **Log-sink wedge (app CPU alive, logging stuck)** vs **whole-kernel wedge** | the missing 45.578 telemetry line fits both; run 2's mechanism: `LogMessage` degrades to `WriteRaw` when the 256 KiB ring fills, but `WriteRaw` takes `g_mutex`, which the writer holds across flushes — a storage/flush wedge can convoy every logger into silence while threads live | the console freeze itself is now independently established (user observation), so M5 no longer has to explain it — only why the log may have stopped *before* the console did | **SECONDARY** — `heartbeat.log` (own handle, no ring, no `g_mutex`) splits it next run: file keeps ticking ⇒ log-path wedge with threads alive |
 | M6 | **Watchdog too slow to recover — FAQ Q64 / landmine #57** ("10 s lets Dev Mode freeze the console before recovery") | `StallWatchdog` needs 2×5 s = 10 s of zero presents — above the ≤3.5 s policy | presents never stalled before the freeze (climbing to 40.578), so it never had a chance to fire | Latent deviation (§4), **not this freeze's cause** |
 
-**No cause is demonstrated ⇒ this session ships instrumentation, not a fix.**
+**Status after run 2: M1's class is DEMONSTRATED; the root trigger below the
+app layer is unknown and not app-observable; M2/M3/M4 killed; M5 secondary;
+M6 latent. No app-side fix can repair a kernel wedge ⇒ the deliverable stays
+instrumentation, plus one deferred mitigation experiment (below).**
+
+Run-2 death-rattle timeline (all lines `loader.log (1)`):
+
+| t (s) | Line | Meaning |
+|---|---|---|
+| 67.672 | `Present skipped; gpu_mutex busy >25 ms (owner=MemWrite, skips=8)` | guest 4 MiB mem-write slice held `gpu_mutex` across a flush (8th such skip; also at 40.8–43.3) — `Present()`'s 25 ms bail working as designed (Q64/#57) |
+| 68.437 | `gpu frame 1536: present 241 ms … dxgi call 233 ms` | first kernel-side Present stretch |
+| 69.344 | submit ring `cpu=565 ms` on a `type=present` submit, draws=0 | **driver-side `ExecuteCommandLists`/`Signal` stall #1 on an empty command list** |
+| 70.9–72.4 | `gpu frame 1537: present 1541 ms (submit 564 + dxgi 976 [call 976])` | stall #2 + **976 ms inside DXGI `Present()` despite `DO_NOT_WAIT`** |
+| 73.234 | `present tripwire: slow frame latency=1541 … consecutive_over_1000ms=1` | warn only; abort needs 2×>1000 or >1800 |
+| 74.125 | `heartbeat: … ui_hb=31 ms present_hb=595 ms gpu=stalled out=1 lost=0 beat=726` | **threads alive, present thread mid-frame, GPU queue silent ≥250 ms, device never removed** |
+| ≈74.2–75 | (silence; user: whole console frozen, `/health` unreachable) | console died **within ~1–2 s of GPU-silence onset — faster than the 1500 ms kHung latch, the 1 s heartbeat and the 3.5 s watchdog** (all three would have printed had the process outlived the console) |
+
+Two playbook-worthy facts fall out of that table (write back per Mode 3b step 4):
+(1) `Present()` can block ~1 s **under `DXGI_PRESENT_DO_NOT_WAIT`** (measured,
+contract-violating on its face — mechanism unknown, do not assume one);
+(2) a whole-console freeze from a GPU/compositor wedge can complete in
+**~1–2 s of queue silence**, so app-side latches at 1500–3500 ms (Q64/#57)
+cannot be relied on to save the console — only *not reaching* the wedge can.
+
+**Deferred mitigation experiment (not shipped — needs run 3 first):** abort/
+cease-presenting on two consecutive **dxgi-call or submit** stalls ≥500 ms
+(components already measured per frame) instead of waiting for end-to-end
+latency — hypothesis: leaving the flip queue before it wedges the compositor
+saves the console. Undemonstrated; run 3 with `heartbeat.log` must first
+reproduce and timestamp the wedge, then this is the smallest test.
 
 Smallest instrumentation added (all on top of `ba8fe82`, in this session's diff):
 
@@ -265,8 +294,10 @@ spot. Split logic for the next freeze:
   tripwire warn 73.234 s, **last heartbeat t=74.125 s: `ui_hb=31 ms
   present_hb=595 ms gpu=stalled out=1 beat=726`** (ui-main + Core 0 alive,
   present thread mid-frame, GPU kStalled), then silence — no heartbeat, no
-  `Present refused`, no abort, no watchdog line. Console/app state at the
-  freeze not yet reported (asked). See §5.1 "Run 2".
+  `Present refused`, no abort, no watchdog line. **User observations (asked
+  and answered): WHOLE CONSOLE froze (dashboard dead, hard power-cycle), and
+  `http://<xbox>:8080/health` did not answer before the power-cycle.** M1
+  confirmed at class level; see §5.1 "Run 2" for the full chain and timeline.
 - **2026-12-10 report · Series S · `ba8fe82` (`Xbox-Pre-release-20261208`)** ·
   full launch: launcher → Frame 1 (0.812 s) → dump found → guest `_start`
   (13.4 s) → boot guard cleared (30.0 s, 588 presents) → menu asset load →
@@ -299,16 +330,17 @@ spot. Split logic for the next freeze:
    PASS. **Remaining: deploy the release to the Series S** (in-place upgrade,
    keep `LocalState`).
 3. **Run-3 freeze capture — four artifacts, in this order, BEFORE
-   power-cycling:** phone `GET /health` (whole line), Guide button (does the
-   dashboard appear?), Device Portal reachable?, then `loader.log`,
-   `errors.log` **and `heartbeat.log`** after the power-cycle. The §5.1 split
-   table decides M1 vs M5 from the files alone; /health + Guide decide the
-   console-side flavor. Also report the run-2 observation (whole console vs
-   app-only) still pending from §6.
-4. **Only after a demonstrated mechanism, apply the fix** and record it here in
-   the same commit with its evidence (§0b of the playbook: claim → command →
-   result).
-5. If the experiment confirms a new platform behavior (e.g. a `Present()` that
-   blocks under `DXGI_PRESENT_DO_NOT_WAIT` — measured at 976 ms in run 2),
-   write it back into the playbook corpus (FAQ/landmine entry) per Mode 3b
-   step 4.
+   power-cycling:** phone `GET /health` (whole line), Guide button, Device
+   Portal reachable?, then `loader.log`, `errors.log` **and `heartbeat.log`**
+   after the power-cycle. `heartbeat.log` pins the wedge's onset to the second
+   (`ph=` names the present thread's spot; a file that outlives `loader.log`
+   proves M5); /health + Guide confirm the console-side state (run 2 already
+   answered both: whole console, /health dead).
+4. **Only after run 3 reproduces with `heartbeat.log`, consider the deferred
+   mitigation** (§5.1: abort on 2× ≥500 ms dxgi/submit stalls) as the smallest
+   experiment for "does leaving early save the console?"; ship it only with
+   its run-3 evidence recorded here (§0b: claim → command → result).
+5. **Write back to the playbook** (Mode 3b step 4) the two run-2 facts: a
+   `Present()` blocking ~1 s under `DXGI_PRESENT_DO_NOT_WAIT`, and a
+   whole-console freeze completing in ~1–2 s of GPU-queue silence — both
+   measured, mechanisms not to be assumed.
