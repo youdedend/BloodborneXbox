@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -43,6 +44,12 @@ public:
     bool Start(const std::string& local_state, std::uint16_t port = kDefaultWifiLogPort,
                std::string* why = nullptr);
 
+    // The one-line liveness answer `/health` serves. Set it BEFORE Start(): the
+    // provider runs on the server worker and must read only lock-free atomics
+    // (no log files, no mutexes), so a phone still gets an answer while the
+    // logger or the GPU is wedged. Unset, `/health` answers `ok` as before.
+    void SetStatusProvider(std::function<std::string()> provider);
+
     void Stop();
 
     [[nodiscard]] bool Running() const { return running_.load(std::memory_order_relaxed); }
@@ -65,6 +72,7 @@ private:
     std::uintptr_t listen_socket_ = static_cast<std::uintptr_t>(~static_cast<std::uintptr_t>(0));
     std::string local_state_;
     std::uint16_t port_ = 0;
+    std::function<std::string()> status_provider_;
 };
 
 }  // namespace bbx::platform

@@ -73,6 +73,7 @@
 #include "xbox/platform/shader_baker.h"
 #include "xbox/platform/storage.h"
 #include "xbox/platform/ux.h"
+#include "xbox/platform/wifi_log_page.h"
 #include "xbox/platform/wifi_log_server.h"
 
 namespace {
@@ -165,6 +166,10 @@ std::atomic<std::uint64_t> g_hang_exit_started_ms{0};
 // read exclusively by the dedicated HIGHEST-priority lock-free watchdog thread.
 std::atomic<std::uint64_t> g_last_present_tick_ms{0};
 std::atomic<std::uint64_t> g_last_ui_heartbeat_ms{0};
+// The dead-man thread's 100 ms loop counter: bumped with zero I/O on Core 0 at
+// TIME_CRITICAL, and reported by the 1 s heartbeat and `/health`, so a frozen
+// TV can be told apart from a dead CPU ("beat still climbing = Core 0 alive").
+std::atomic<std::uint64_t> g_deadman_beat{0};
 std::atomic<const char*> g_ui_loop_phase{"init"};
 std::atomic<std::uint64_t> g_cached_mem_used_mib{0};
 std::atomic<std::uint64_t> g_cached_mem_limit_mib{0};
@@ -649,6 +654,7 @@ public:
               (void)QueryTelemetrySample();
               std::int64_t telemetry_accum_ms = 0;
               std::int64_t mem_cache_accum_ms = 0;
+              std::int64_t heartbeat_accum_ms = 0;
               const std::int64_t telemetry_period_ms =
                   static_cast<std::int64_t>(bbx::platform::kTelemetryPeriodSeconds) * 1000;
               std::uint64_t last_sample_presents = g_present_count.load(std::memory_order_relaxed);
@@ -668,10 +674,55 @@ public:
                   if (tick_ms > 0) {
                       telemetry_accum_ms += tick_ms;
                       mem_cache_accum_ms += tick_ms;
+                      heartbeat_accum_ms += tick_ms;
                   }
                   if (mem_cache_accum_ms >= 750 && telemetry_accum_ms < telemetry_period_ms) {
                       mem_cache_accum_ms = 0;
                       (void)QueryTelemetrySample();
+                  }
+                  // 1 s liveness heartbeat. The launch's 100 ms boot heartbeat
+                  // stops at DumpScanFinished (Steps().StopHeartbeatThread), so
+                  // between step 5 and here the finest liveness line was the 5 s
+                  // telemetry - and every freeze seen on hardware died inside
+                  // exactly such a gap (loader.log last line 44.468 s, next
+                  // telemetry due 45.578 s, neither reached). This line reads
+                  // only lock-free atomics and goes through the async ring, so
+                  // it never blocks this thread; its last occurrence before a
+                  // freeze says whether Core 0 (beat), ui-main (ui_hb), the
+                  // present loop (present_hb) and the GPU (gpu/out/lost) were
+                  // still moving, which is the difference between a console
+                  // wedge, an app wedge and a log wedge.
+                  if (heartbeat_accum_ms >= 1000) {
+                      heartbeat_accum_ms -= 1000;
+                      const std::uint64_t hb_now =
+                          static_cast<std::uint64_t>(::GetTickCount64());
+                      const auto age_ms = [hb_now](std::uint64_t stamp) -> std::uint64_t {
+                          const std::uint64_t at = stamp & ~1ull;  // stamps carry |1
+                          return (at != 0 && hb_now >= at) ? hb_now - at : 0;
+                      };
+                      const char* gpu_name = "none";
+                      std::uint64_t gpu_out = 0;
+                      int gpu_lost = 0;
+                      if (g_session.gpu != nullptr) {
+                          gpu_name =
+                              bbx::d3d12::GpuHealthName(g_session.gpu->HealthLockFree());
+                          gpu_out = g_session.gpu->LastOutstandingLockFree();
+                          gpu_lost = g_session.gpu->DeviceLost() ? 1 : 0;
+                      }
+                      bbx::platform::LogMessage(
+                          bbx::platform::Level::kInfo,
+                          "heartbeat: t=%llu ms presents=%llu ui_hb=%llu ms "
+                          "present_hb=%llu ms gpu=%s out=%llu lost=%d beat=%llu",
+                          static_cast<unsigned long long>(bbx::platform::LogElapsedMs()),
+                          static_cast<unsigned long long>(
+                              g_present_count.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(
+                              age_ms(g_last_ui_heartbeat_ms.load(std::memory_order_acquire))),
+                          static_cast<unsigned long long>(
+                              age_ms(g_last_present_tick_ms.load(std::memory_order_acquire))),
+                          gpu_name, static_cast<unsigned long long>(gpu_out), gpu_lost,
+                          static_cast<unsigned long long>(
+                              g_deadman_beat.load(std::memory_order_relaxed)));
                   }
                   // Backup hard exit: if another thread latched a GPU hang or
                   // crash fault report and stalled inside USB FlushFileBuffers,
@@ -788,6 +839,8 @@ public:
               while (!stop_.load(std::memory_order_acquire)) {
                   ::Sleep(100);
                   if (stop_.load(std::memory_order_acquire)) break;
+                  // Zero-I/O liveness proof for the heartbeat and `/health`.
+                  g_deadman_beat.fetch_add(1, std::memory_order_relaxed);
                   sync_affinity();
                   const std::uint64_t now_ms =
                       static_cast<std::uint64_t>(::GetTickCount64()) | 1ull;
@@ -1411,6 +1464,31 @@ void StartWifiLogOnce() {
         }
         const int port = ParseIntClamped(
             bbx::platform::IniGet(g_session.ini, "debug.wifi_log_port", "8080"), 8080, 1024, 65535);
+        // Before Start(): `/health` answers from lock-free atomics only, so at a
+        // freeze the phone can tell a live CPU (beat climbing) from a dead one
+        // without touching loader.log, the async ring, or gpu_mutex.
+        g_wifi_log.SetStatusProvider([]() {
+            bbx::platform::diag::HealthStats stats;
+            stats.alive_ms = bbx::platform::LogElapsedMs();
+            stats.beat = g_deadman_beat.load(std::memory_order_relaxed);
+            stats.presents = g_present_count.load(std::memory_order_relaxed);
+            const std::uint64_t now = static_cast<std::uint64_t>(::GetTickCount64());
+            const auto age_ms = [now](std::uint64_t stamp) -> std::uint64_t {
+                const std::uint64_t at = stamp & ~1ull;  // stamps carry |1
+                return (at != 0 && now >= at) ? now - at : 0;
+            };
+            stats.ui_hb_ms =
+                age_ms(g_last_ui_heartbeat_ms.load(std::memory_order_acquire));
+            stats.present_hb_ms =
+                age_ms(g_last_present_tick_ms.load(std::memory_order_acquire));
+            if (g_session.gpu != nullptr) {
+                stats.have_gpu = true;
+                stats.gpu = bbx::d3d12::GpuHealthName(g_session.gpu->HealthLockFree());
+                stats.gpu_out = g_session.gpu->LastOutstandingLockFree();
+                stats.device_lost = g_session.gpu->DeviceLost();
+            }
+            return bbx::platform::diag::BuildHealthLine(stats);
+        });
         std::string why;
         if (!g_wifi_log.Start(bbx::platform::Paths().local_state,
                               static_cast<std::uint16_t>(port), &why)) {

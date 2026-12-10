@@ -98,3 +98,34 @@ TEST(DiagRoutesAreTheOnlyPathsServed) {
         CHECK(!RouteFor(path).served);
     }
 }
+
+TEST(DiagHealthLineCarriesEveryLivenessField) {
+    // The idle app: no GPU session yet, nothing happened yet. The line must
+    // still name every field a freeze diagnosis reads, because a missing key
+    // and a zero look alike on a phone at 2 a.m.
+    const std::string idle = BuildHealthLine(HealthStats{});
+    CHECK(idle.rfind("ok ", 0) == 0);
+    CHECK(idle.back() == '\n');
+    for (const char* key : {"alive_ms=", "beat=", "presents=", "ui_hb_ms=",
+                            "present_hb_ms=", "gpu=none", "out=", "lost=0"}) {
+        CHECK_MSG(idle.find(key) != std::string::npos, key);
+    }
+    // The state a freeze run must be able to report: Core 0 still beating while
+    // ui-main and the present loop have gone stale, GPU stalled with work
+    // outstanding and the device lost. This is the line that distinguishes the
+    // three wedge classes without a power cycle.
+    HealthStats frozen;
+    frozen.have_gpu = true;
+    frozen.device_lost = true;
+    frozen.alive_ms = 45123;
+    frozen.beat = 445;
+    frozen.presents = 1021;
+    frozen.ui_hb_ms = 610;
+    frozen.present_hb_ms = 640;
+    frozen.gpu = "stalled";
+    frozen.gpu_out = 2;
+    const std::string line = BuildHealthLine(frozen);
+    CHECK(line.rfind("ok alive_ms=45123 beat=445 presents=1021 ui_hb_ms=610 "
+                     "present_hb_ms=640 gpu=stalled out=2 lost=1\n",
+                     0) == 0);
+}

@@ -2,6 +2,8 @@
 // The pure half of the phone log page: request parsing, escaping, tailing.
 #include "xbox/platform/wifi_log_page.h"
 
+#include <cstdio>
+
 namespace bbx::platform::diag {
 
 HttpRequest ParseRequestLine(std::string_view line) {
@@ -114,6 +116,28 @@ std::string BuildPlainTail(std::string_view bytes, std::size_t max_bytes) {
     const std::size_t nl = tail.find('\n');
     if (nl != std::string_view::npos) tail = tail.substr(nl + 1);
     return std::string(tail);
+}
+
+std::string BuildHealthLine(const HealthStats& stats) {
+    // Fixed fields, one snprintf: the server worker runs on the 1 MiB-stack
+    // thread, so the line is built in a buffer, not assembled from strings.
+    char line[256];
+    const int n = std::snprintf(
+        line, sizeof(line),
+        "ok alive_ms=%llu beat=%llu presents=%llu ui_hb_ms=%llu present_hb_ms=%llu "
+        "gpu=%s out=%llu lost=%d\n",
+        static_cast<unsigned long long>(stats.alive_ms),
+        static_cast<unsigned long long>(stats.beat),
+        static_cast<unsigned long long>(stats.presents),
+        static_cast<unsigned long long>(stats.ui_hb_ms),
+        static_cast<unsigned long long>(stats.present_hb_ms),
+        stats.gpu != nullptr ? stats.gpu : "none",
+        static_cast<unsigned long long>(stats.gpu_out),
+        stats.device_lost ? 1 : 0);
+    if (n <= 0) return "ok\n";
+    return std::string(line, static_cast<std::size_t>(n) < sizeof(line)
+                                 ? static_cast<std::size_t>(n)
+                                 : sizeof(line) - 1);
 }
 
 Route RouteFor(std::string_view path) {

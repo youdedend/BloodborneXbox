@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,5 +66,27 @@ struct Route {
     const char* content_type = "text/plain; charset=utf-8";
 };
 [[nodiscard]] Route RouteFor(std::string_view path);
+
+// What `/health` reports: one line assembled from lock-free atomics only, so it
+// can still be produced when the log files, the async ring, or `gpu_mutex` are
+// wedged - which is exactly the moment a phone on the LAN needs an answer
+// ("is the app's CPU alive, or is only the disk/GPU stuck?"). Ages are
+// milliseconds; 0 means "never happened yet".
+struct HealthStats {
+    bool have_gpu = false;      // a D3D12 session exists
+    bool device_lost = false;
+    std::uint64_t alive_ms = 0;      // ms since the logs opened
+    std::uint64_t beat = 0;          // dead-man thread's 100 ms loop counter
+    std::uint64_t presents = 0;      // swapchain presents completed
+    std::uint64_t ui_hb_ms = 0;      // age of ui-main's loop heartbeat
+    std::uint64_t present_hb_ms = 0; // age of the last successful present
+    const char* gpu = "none";        // GpuHealthName(), or "none" with no session
+    std::uint64_t gpu_out = 0;       // submissions the GPU has not retired
+};
+
+// `ok alive_ms=... beat=... presents=... ui_hb_ms=... present_hb_ms=...
+// gpu=... out=... lost=0|1\n` - still starts with `ok` so a client that only
+// checked for that word keeps working, and ends with one newline.
+[[nodiscard]] std::string BuildHealthLine(const HealthStats& stats);
 
 }  // namespace bbx::platform::diag

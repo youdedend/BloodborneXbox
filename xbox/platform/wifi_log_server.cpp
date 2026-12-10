@@ -77,6 +77,13 @@ std::string HttpReply(int status, const char* reason, const char* content_type,
 
 }  // namespace
 
+void WifiLogServer::SetStatusProvider(std::function<std::string()> provider) {
+    // Before Start() only: the worker reads this without a lock, by design (a
+    // status line that took a mutex could block behind the very wedge it is
+    // meant to report).
+    status_provider_ = provider;
+}
+
 bool WifiLogServer::Start(const std::string& local_state, std::uint16_t port, std::string* why) {
     Stop();
 #if defined(_WIN32)
@@ -219,7 +226,12 @@ std::string WifiLogServer::Handle(const std::string& request) const {
                          "try /logs, /loader.log, /errors.log or /health\n");
     }
     if (parsed.path == "/health") {
-        return HttpReply(200, "OK", route.content_type, std::string("ok\n"));
+        // The liveness line when one is registered: built from lock-free
+        // atomics only, so it answers even while loader.log's writer, the async
+        // ring, or the GPU are stuck - the case this endpoint exists for.
+        const std::string body =
+            status_provider_ ? status_provider_() : std::string("ok\n");
+        return HttpReply(200, "OK", route.content_type, body);
     }
     if (route.is_html) {
         const std::string loader = ReadTail("loader.log", kMaxTailBytes);
