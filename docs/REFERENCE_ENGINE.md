@@ -15,7 +15,7 @@ latest signed release `xbox-alpha-1.0.26315.0020`).
 
 | Item | Value |
 |---|---|
-| Submodule | `vendor/bbport` → `youdedend/Test-project` @ `36e388d` (main head, 2026-10-26) |
+| Submodule | `vendor/bbport` → `youdedend/Test-project` @ `e2b1f07` = tag `xbox-alpha-1.0.26315.0020` (2026-11-11, **+103 commits past `main`** — their hardware-tested release line; re-pinned from `36e388d` after M3) |
 | Technique | native `clang-cl` `sysv_abi` execution of the PS4 ELF (`src/`, 25 files: `probe.c` + `runtime*.c` HLE) + shadPS4 Liverpool Vulkan renderer (`gpu/shadps4`, 396 files / 5.3 MB) translated to D3D12 by packaged Mesa Dozen (`vulkan_dzn.dll`) + native D3D12 CoreWindow flip present (`xbox/graphics`) |
 | Their shell | `xbox/` (62 files) — AppxManifest, launcher, `prepare_game.cpp` (in-app dump prepare → `LocalState\Prepared\boot-linked.bin`), guest memory/swap `.inc`, audio/input |
 | Shared ancestry | both shells descend from one Xbox-port skeleton: `guest_memory.inc`, `guest_swap.inc`, `sfo_version.h`, `overlay_index.h`, `dump_panel.h`, `ini_file.h` exist in both (content has diverged) |
@@ -84,3 +84,10 @@ Precompile shaders, Start game).
   dump and deployment exonerated; the freeze travels with our engine/shell pair. Open: did the
   console stay responsive after STOP? M4 = hybrid (our shell on their engine) to split engine
   from shell. Full analysis in `templates/PORT_STATE.md` §5.1 (M3 result).
+- 2026-12-10 — **Re-pin `36e388d` → `e2b1f07`** (tag `xbox-alpha-1.0.26315.0020`, +103/−0 vs
+  `main`): their hardware-tested release line contains the fix for the exact M3 crash
+  (`slot_vector.h:225 … capacity=2978` diagnosed upstream as a texture-eviction use-after-free →
+  `TextureCache::IsImageAlive()` + `GuestBuffer::IsValid()` de-assert). Same turn: repaired
+  `vendor/bbport/.git` and restored `origin` after the sandbox re-cloned `.git` for the third
+  time (a `git -C` walk-up had briefly pointed `origin` at the wrong repository — restored to
+  `youdedend/BloodborneXbox` before any push; verified).

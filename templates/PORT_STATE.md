@@ -472,8 +472,10 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    (`loader.prev`/`heartbeat.prev` = video run; `loader.log-2`/`heartbeat.log`
    = run 4); evidence recorded in §5.1 "Runs 3 & 4".
 4. **DECISION (resolved 2026-12-10): (B) — integrate the reference technique into this repo.**
-   M1 done: `vendor/bbport` submodule pinned at `36e388d` (native `sysv_abi` runtime + shadPS4 +
-   Dozen), experiment design and build flow in `docs/REFERENCE_ENGINE.md`.
+   M1 done: `vendor/bbport` submodule — **re-pinned 2026-12-10 to `e2b1f07`**
+   (tag `xbox-alpha-1.0.26315.0020`, +103 past main: hardware-tested release line incl. the
+   fix for M3's `slot_vector.h:225` crash; was `36e388d`) (native `sysv_abi` runtime +
+   shadPS4 + Dozen), experiment design and build flow in `docs/REFERENCE_ENGINE.md`.
    **M2 done 2026-12-10** (run `48566653404`, green first try) → artifact
    `ref-BloodborneLauncher-1.0.26344.1441` (signed appx + VCLibs). Next: **M3** = on-console A/B
    — deploy the reference artifact next to `bbxbox`, same dump/console;
