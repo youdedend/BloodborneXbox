@@ -199,6 +199,52 @@ page recorded launch→freeze, `Screen_Recording_20261210_093423_Chrome.mp4`,
   asset load, run 2 `sceKernelOpen`/MenuFont reads). Correlation only;
   mechanism unknown.
 
+**Runs 3 & 4 (both on the `heartbeat.log` build — the file witness works, and
+it caught two staggered-death phenomena):**
+
+- **Run 3 = the video run** (`loader.prev`/`errors.prev`/`heartbeat.prev`;
+  matches the recording: app dead at 63.344 s, recording ends 64.3 s). The
+  heartbeat file ticks 1 Hz, healthy to its very last line — `t=63344
+  presents=1527 ui_hb=16 ms present_hb=32 ms gpu=ok out=1 beat=622 ph=idle` —
+  then both files die within 16 ms of each other. **But the video shows Device
+  Portal's perf sampler frozen from ≈56.5 s** (identical values to the end of
+  the recording) → **~7 s window where the kernel's perf service was dead while
+  the app ran normally** (phone-page-polling artifact cannot be fully excluded
+  from the recording alone).
+- **Run 4** (`loader.log-2`/`errors.log-2`/`heartbeat.log`): heartbeat healthy
+  to `t=68328 … gpu=ok ph=idle`, then **the heartbeat file stops 2.8 s before
+  `loader.log`'s last line** (guest `np: POST` at 71.109); the 5 s telemetry
+  misses its ≈70.9 tick while that guest line still lands → **the telemetry
+  thread was specifically stuck in file I/O (its Write+Flush, or `WriteRaw`'s
+  flush after a full ring) from ≈69.3 while other threads lived to 71.109**,
+  then everything dies. M5's mechanism (staggered sink death) is now observed
+  directly — and it still didn't save the console.
+- **Both runs: no death rattle.** No tripwire line, no late `gpu frame` line,
+  no `Present refused`, `gpu=ok`/`ph=idle` at every final sample, only mild
+  flip stalls (106–551 ms) — healthy → dead within ≤1 s at 1 Hz resolution.
+  Run 2 remains the only run whose prelude was visible (5 s of escalating
+  frames); the wedge's *visible* prelude varies run to run.
+- **Both deaths land in the same context as runs 1–2:** the guest's
+  loading/service-init storm with heavy `E:\` (USB) reads — run 3: an
+  18.4 MB read burst at the death moment (video); run 4: `sceHttp`/
+  `NexusRevolution`/`sceUserService` init at 64.7 s, `sceSystemService` at
+  67.9 s, last line an np poll at 71.1 s.
+- **Synthesis after four runs:** whole-console death, app alive to the last
+  line, first dying subsystem **varies** (run 2: GPU queue + measured kernel
+  Present blocks; run 3: portal perf sampler ~7 s early; run 4: storage flush
+  ~1.8 s early) while the shared context is the USB asset-loading storm. The
+  upstream trigger is still **unknown**; two hypotheses remain live —
+  (H-GPU) the graphics/compositor wedge of `bbx_gpu_watch.h:5-16` (run 2's
+  measurements), and (H-Storage) the USB/storage stack wedging during the read
+  storm (run 3's 18.4 MB burst, run 4's flush that never completed, all four
+  runs freezing mid-load). Neither is demonstrated as the *origin*.
+
+**Smallest experiment to split H-Storage vs H-GPU: run the same build with the
+game dump on INTERNAL storage (`D:\DevelopmentFiles`) and the USB drive
+detached.** Freeze persists identically → storage exonerated as origin (GPU/
+loading remains); freeze stops or moves → the USB path is implicated. No code
+change; next in the ladder: the phone `/health` probe (still never captured).
+
 Two playbook-worthy facts fall out of that table (write back per Mode 3b step 4):
 (1) `Present()` can block ~1 s **under `DXGI_PRESENT_DO_NOT_WAIT`** (measured,
 contract-violating on its face — mechanism unknown, do not assume one);
@@ -317,15 +363,21 @@ spot. Split logic for the next freeze:
 
 ## 6. Hardware Test Log
 
-- **2026-12-10 ~09:34 · Series S · build unknown (video-only run)** ·
+- **2026-12-10 ~09:34 · Series S · `heartbeat.log` build (video run = run 3)** ·
   Device Portal performance page recorded launch→freeze (64.3 s video, Google
   Drive `14U_ogmnN5-DYys7rlZUUR8ob55PocLt2`, staged at `google_drive/` in the
-  workspace): freeze at **t≈56.5 s** during an 18.4 MB file-read burst;
-  portal's own sampler stops (all counters identical to the end of the
-  recording) = independent whole-console confirmation; app CPU low, memory
-  2.03/5.12 GB, **GPU Engine 5 pegged 97.5–100% the whole run** (mapping
-  unknown). Full timeline in §5.1 "Run 3". Logs for this run (esp.
-  `heartbeat.log` if this build was deployed) **not yet retrieved**.
+  workspace): portal sampler frozen from ≈56.5 s (18.4 MB read burst at the
+  death moment; app CPU low; memory 2.03/5.12 GB; **GPU Engine 5 pegged
+  97.5–100% whole run**, mapping unknown); app heartbeat healthy to **63.344 s**
+  then dead (`loader.prev`/`heartbeat.prev` retrieved). Logs + video in hand;
+  full timeline in §5.1 "Runs 3 & 4".
+- **2026-12-10 later · Series S · `heartbeat.log` build (run 4)** ·
+  `loader.log-2`/`errors.log-2`/`heartbeat.log`: healthy 1 Hz heartbeat to
+  **68.328 s** (`gpu=ok ph=idle`), **heartbeat file stops 2.8 s before
+  loader.log's last line** (np poll 71.109; 5 s telemetry misses its ≈70.9
+  tick) → telemetry thread stuck in file I/O ≈69.3 while other threads lived;
+  no rattle lines; abrupt end = freeze signature (console state not stated by
+  user). Detail in §5.1 "Runs 3 & 4".
 - **2026-12-10 · Series S · build `6d8abe0` (instrumentation live)** ·
   `loader.log (1)` / `errors.log (1)`: Frame 1 at 2.094 s, selection accepted
   12.406 s, steady ~30 fps to 66 s, guest shader cache 40.344 s — then
@@ -368,22 +420,22 @@ spot. Split logic for the next freeze:
    Local: 496 host tests, `syntax_check` PASS (21 TUs), `local_precheck.sh`
    PASS. **Remaining: deploy the release to the Series S** (in-place upgrade,
    keep `LocalState`).
-3. **Retrieve the video-run's logs** (the run recorded ~09:34): Device
-   Portal → File explorer → `LocalState` → `loader.log`, `errors.log`,
-   **`heartbeat.log`** (if that build was deployed — its presence/absence
-   also identifies the build). The video-run's freeze at ≈56.5 s gives the
-   second data point for `heartbeat.log`'s onset pinning.
-4. **Run-4 freeze capture — four artifacts, in this order, BEFORE
-   power-cycling:** phone `GET /health` (whole line), Guide button, Device
-   Portal reachable?, then `loader.log`, `errors.log` **and `heartbeat.log`**
-   after the power-cycle. `heartbeat.log` pins the wedge's onset to the second
-   (`ph=` names the present thread's spot; a file that outlives `loader.log`
-   proves M5); /health + Guide confirm the console-side state (runs 2–3
-   already answered both: whole console, /health and portal sampler dead).
-5. **Only after a run reproduces with `heartbeat.log`, consider the deferred
-   mitigation** (§5.1: abort on 2× ≥500 ms dxgi/submit stalls) as the smallest
-   experiment for "does leaving early save the console?"; ship it only with
-   its evidence recorded here (§0b: claim → command → result).
+3. ~~Retrieve the video-run's logs~~ **DONE** — runs 3 & 4 logs in hand
+   (`loader.prev`/`heartbeat.prev` = video run; `loader.log-2`/`heartbeat.log`
+   = run 4); evidence recorded in §5.1 "Runs 3 & 4".
+4. **THE internal-storage experiment (next, smallest, no code): move the game
+   dump to `D:\DevelopmentFiles`, detach the USB drive, run the same build.**
+   Split: freeze persists identically → H-Storage exonerated as origin;
+   freeze stops/moves → USB path implicated (then instrument around it). For
+   whichever run comes next, capture BEFORE power-cycling: phone `GET
+   /health` (still never captured — the single most valuable missing
+   observation), Guide button, Device Portal reachable?; after: `loader.log`,
+   `errors.log`, `heartbeat.log` (file stopping before `loader.log` = storage
+   flush wedge, as in run 4).
+5. **Deferred mitigation (only if a run-2-style rattle reappears):** abort/
+   cease-presenting on 2× ≥500 ms dxgi/submit stalls (§5.1) — runs 3 & 4
+   froze *without* any rattle, so there is currently nothing for it to catch;
+   do not ship it blind.
 6. **Write back to the playbook** (Mode 3b step 4): a `Present()` blocking
    ~1 s under `DXGI_PRESENT_DO_NOT_WAIT` (measured, run 2); a whole-console
    freeze completing in ~1–2 s of GPU-queue silence (measured, run 2); Device
