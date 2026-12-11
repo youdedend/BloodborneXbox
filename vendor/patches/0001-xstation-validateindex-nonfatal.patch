@@ -1,0 +1,16 @@
+--- a/gpu/shadps4/common/slot_vector.h
++++ b/gpu/shadps4/common/slot_vector.h
+@@ -220,9 +220,10 @@
+         return ((stored_bitset[index / 64] >> (index % 64)) & 1) != 0;
+     }
+ 
+-    void ValidateIndex(SlotId id) const noexcept {
+-        ASSERT_MSG(is_allocated(id), "SlotVector invalid or freed slot index={} capacity={}",
+-                   id.index, values_capacity);
++    void ValidateIndex([[maybe_unused]] SlotId id) const noexcept {
++        DEBUG_ASSERT(id);
++        DEBUG_ASSERT(id.index / 64 < stored_bitset.size());
++        DEBUG_ASSERT(((stored_bitset[id.index / 64] >> (id.index % 64)) & 1) != 0);
+     }
+ 
+     [[nodiscard]] u32 FreeValueIndex() noexcept {

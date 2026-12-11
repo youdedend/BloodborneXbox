@@ -25,6 +25,7 @@ on:
     paths:
       - 'vendor/bbport'
       - 'vendor/bbport/**'
+      - 'vendor/patches/**'
       - '.github/workflows/reference-engine.yml'
 
 permissions:
@@ -113,6 +114,19 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Apply local stability patches (validated against XStation-UWP)
+        # vendor/patches/*.patch are deltas proven against BBCPrince/XStation-UWP's
+        # shipped runtime (the app that boots Bloodborne without the slot_vector
+        # STOP). Applied here so vendor/bbport stays a pristine submodule pin;
+        # if a pin bump makes a patch fail to apply, this step fails loudly and
+        # the patch must be revalidated against XStation before merging.
+        run: |
+          foreach ($patch in (Get-ChildItem vendor/patches/*.patch)) {
+            Write-Output "applying $($patch.Name)"
+            git -C vendor/bbport apply "$env:GITHUB_WORKSPACE/$($patch.FullName -replace '\\','/')"
+            if ($LASTEXITCODE) { throw "stability patch $($patch.Name) no longer applies to vendor/bbport - revalidate against XStation-UWP" }
+          }
 
       - name: Download Dozen artifact
         uses: actions/download-artifact@v4

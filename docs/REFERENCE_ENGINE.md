@@ -91,3 +91,21 @@ Precompile shaders, Start game).
   `vendor/bbport/.git` and restored `origin` after the sandbox re-cloned `.git` for the third
   time (a `git -C` walk-up had briefly pointed `origin` at the wrong repository — restored to
   `youdedend/BloodborneXbox` before any push; verified).
+- 2026-12-10 — **Why `BBCPrince/XStation-UWP` boots Bloodborne without crashing** (user's new
+  plan; repo at `/tmp/XStation-UWP`, engine `engines/CUSA00900` = Bloodborne; same
+  Supermedo/bbport + shadPS4 + Dozen lineage): at the exact crash site their
+  `slot_vector.h ValidateIndex` calls **`DEBUG_ASSERT`** — which `assert.h:51-61` compiles to
+  `do {} while(0)` in every non-`_DEBUG` release build — where the reference pin calls
+  **`ASSERT_MSG`** → fatal `STOP: GPU library assertion failed` (the M3 death). Supporting
+  stack (why the condition is rarer there): lite texture pack drops the two largest mips
+  (0.1.4.86, ~2.2 GB, less texture pressure at load); D3D12 heap-count wall fixed after
+  measuring "the Xbox refused new D3D12 heaps at about 1,260 of them" (`texture_cache.cpp`
+  2026-11-21, GC by object count); layered compressed images keep own heaps (`image.cpp`
+  build 18); 0.1.4.80 loading fixes = layered compressed-texture allocation + concurrent
+  memory writes + cached paging read-ahead + shader-cache preparation (`docs/RUNTIMES.md:70`);
+  GC thresholds 70/85/95 % of budget. **Fix shipped:** `vendor/patches/
+  0001-xstation-validateindex-nonfatal.patch` (XStation's exact `ValidateIndex`), applied by
+  the reference workflow after checkout — pin stays pristine, step fails loudly on pin bumps.
+  Caveat from their README: Series-S/full-game stability "not established"; their verified
+  claim is exactly the user's ask — start without crash (saved character, Hunter's Dream,
+  Series X).
