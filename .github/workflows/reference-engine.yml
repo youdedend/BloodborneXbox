@@ -123,8 +123,11 @@ jobs:
         # the patch must be revalidated against XStation before merging.
         run: |
           foreach ($patch in (Get-ChildItem vendor/patches/*.patch)) {
-            Write-Output "applying $($patch.Name)"
-            git -C vendor/bbport apply "$env:GITHUB_WORKSPACE/$($patch.FullName -replace '\\','/')"
+            # git -C resolves path arguments inside vendor/bbport, so the patch
+            # must be addressed by its absolute path (GITHUB_WORKSPACE + Name).
+            $path = "$env:GITHUB_WORKSPACE/vendor/patches/$($patch.Name)"
+            Write-Output "applying $($patch.Name) from $path"
+            git -C vendor/bbport apply $path
             if ($LASTEXITCODE) { throw "stability patch $($patch.Name) no longer applies to vendor/bbport - revalidate against XStation-UWP" }
           }
 
