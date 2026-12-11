@@ -346,12 +346,12 @@ TEST(GpuWatchDefaultHangThresholdStaysTightAt1500Ms) {
     CHECK_EQ(watch.config().hang_ms, std::uint64_t{1500});
 }
 
-TEST(GpuSubmitRingKeepsLastEightInOrderAndMarksInFlight) {
+TEST(GpuSubmitRingKeepsLast64InOrderAndMarksInFlight) {
     bbx::d3d12::GpuSubmitRing ring;
     CHECK_EQ(ring.TotalRecorded(), std::uint64_t{0});
 
     std::uint64_t first_seq = 0;
-    for (std::uint64_t i = 1; i <= 11; ++i) {
+    for (std::uint64_t i = 1; i <= 70; ++i) {
         bbx::d3d12::GpuSubmitRecord meta{};
         if (i == 9) {
             meta.kind = bbx::d3d12::GpuSubmitKind::kUntile;
@@ -376,21 +376,22 @@ TEST(GpuSubmitRingKeepsLastEightInOrderAndMarksInFlight) {
         }
         const std::uint64_t seq = ring.Begin(meta, 6960 + i, 80000 + i * 10);
         if (i == 1) first_seq = seq;
-        if (i < 11) {
+        if (i < 70) {
             ring.Complete(seq, static_cast<std::uint32_t>(i * 3));
         }
     }
-    // Completing an already-evicted entry must not overwrite slot #9.
+    // Completing an already-evicted entry must not overwrite the record that
+    // now sits in seq 1's old slot (seq 65, capacity 64).
     ring.Complete(first_seq, 999);
 
-    CHECK_EQ(ring.TotalRecorded(), std::uint64_t{11});
+    CHECK_EQ(ring.TotalRecorded(), std::uint64_t{70});
     std::array<bbx::d3d12::GpuSubmitRecord, bbx::d3d12::GpuSubmitRing::kCapacity> snap{};
     const std::size_t n = ring.Snapshot(snap);
-    CHECK_EQ(n, std::size_t{8});
-    CHECK_EQ(snap[0].seq, std::uint64_t{4});
-    CHECK_EQ(snap[7].seq, std::uint64_t{11});
-    CHECK_EQ(snap[5].submit_ms, std::uint32_t{27});  // seq 9 was untouched by stale Complete(1)
-    CHECK_EQ(snap[7].submit_ms, bbx::d3d12::GpuSubmitRecord::kInFlight);
+    CHECK_EQ(n, std::size_t{64});
+    CHECK_EQ(snap[0].seq, std::uint64_t{7});   // seq 1-6 evicted at capacity 64
+    CHECK_EQ(snap[63].seq, std::uint64_t{70}); // newest still in flight
+    CHECK_EQ(snap[2].submit_ms, std::uint32_t{27});  // seq 9 untouched by stale Complete(1)
+    CHECK_EQ(snap[63].submit_ms, bbx::d3d12::GpuSubmitRecord::kInFlight);
 
     const std::string text = ring.Format(/*completed_fence=*/6969);
     CHECK(text.find("type=untile dispatch=(240,135,1) bytes=8294400 slab=none") != std::string::npos);

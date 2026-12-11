@@ -262,14 +262,16 @@ void ApplyXboxResourceCaps(bool pin_caller_as_ui, bool log_result) {
     bbx::bridge::SetMaxCpBacklog(g_xbox_max_cp_backlog);
     g_present_tripwire.Configure(g_xbox_max_present_ms_abort);
     bbx::hostfs::SetIoReadBudgetMBps(static_cast<unsigned>(model.io_read_mb_per_s));
+    bbx::d3d12::g_skip_gpu_untile.store(model.skip_gpu_untile != 0,
+                                         std::memory_order_relaxed);
     if (log_result) {
         bbx::platform::LogMirroredMessage(
             bbx::platform::Level::kInfo,
             "xbox caps: max_cp_backlog=%u max_present_ms_abort=%llu ms "
-            "io_read_mb_per_s=%d (warn=500 ms cooldown=50 ms, 2x>1000 ms abort)",
+            "io_read_mb_per_s=%d skip_gpu_untile=%d (warn=500 ms cooldown=50 ms, 2x>1000 ms abort)",
             static_cast<unsigned>(g_xbox_max_cp_backlog),
             static_cast<unsigned long long>(g_xbox_max_present_ms_abort),
-            model.io_read_mb_per_s);
+            model.io_read_mb_per_s, model.skip_gpu_untile);
     }
 }
 
@@ -3735,6 +3737,8 @@ void LoadSettings() {
         3500);
     g_session.model.io_read_mb_per_s = ParseIntClamped(
         bbx::platform::IniGet(g_session.ini, "xbox.io_read_mb_per_s", "0"), 0, 0, 400);
+    g_session.model.skip_gpu_untile = ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.skip_gpu_untile", "0"), 0, 0, 1);
     ApplyXboxResourceCaps(/*pin_caller_as_ui=*/true, /*log_result=*/true);
 
     // Honor per-launch protocol overrides (`bbxbox:?cmd=... --fps=60 --res=900p`).

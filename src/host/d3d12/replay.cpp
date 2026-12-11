@@ -1097,6 +1097,12 @@ Status Replay::DispatchUntile(const UntilePlan& plan, ID3D12Resource* tiled_sour
         Log("untile: no plan (%s); the copy is skipped", plan.reason.c_str());
         return Status::kInvalidArgument;
     }
+    if (g_skip_gpu_untile.load(std::memory_order_relaxed)) {
+        static std::atomic<bool> skip_logged{false};
+        if (!skip_logged.exchange(true)) {
+            Log("untile: Dispatch() suppressed (xbox.skip_gpu_untile=1); barriers still run");
+        }
+    }
     if (tiled_source == nullptr || linear_destination == nullptr || source_bytes < 4 ||
         destination_bytes < 4 || bytes_per_tile == 0) {
         return Status::kInvalidArgument;
@@ -1160,7 +1166,9 @@ Status Replay::DispatchUntile(const UntilePlan& plan, ID3D12Resource* tiled_sour
         // Root parameters 1 and 2 are the source and destination tables (b0 is 0).
         command_list_->SetComputeRootDescriptorTable(1, source.gpu);
         command_list_->SetComputeRootDescriptorTable(2, destination.gpu);
-        command_list_->Dispatch(dispatch.groups_x, dispatch.groups_y, dispatch.groups_z);
+        if (!g_skip_gpu_untile.load(std::memory_order_relaxed)) {
+            command_list_->Dispatch(dispatch.groups_x, dispatch.groups_y, dispatch.groups_z);
+        }
         (void)TransitionBarrier(linear_destination, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, /*uav=*/true);
         frame_untiled_this_frame_ = true;

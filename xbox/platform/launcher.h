@@ -149,6 +149,9 @@ struct LauncherModel {
     // the console's storage stack keeps headroom during asset loads (the I/O
     // half of the core-reserve rule). Applied by the hostfs ReadImpl.
     int io_read_mb_per_s = 0;
+    // Diagnostic (xbox.skip_gpu_untile=1): suppress the untile Dispatch() so a
+    // GPU hang can be bisected between the untile path and everything else.
+    int skip_gpu_untile = 0;
 
     // The `<dump>\\mods` overlay: a directory the player drops loose files into
     // (`msg/`, `font/`, `menu/` - the Arabic localisation patch for CUSA03173

@@ -530,3 +530,27 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    Portal's perf sampler dying with the freeze as an independent
    whole-console witness + the Engine-5-saturation observation (run 3 video) —
    mechanisms not to be assumed.
+9. **2026-12-10 — bbxbox wall diagnosed: deterministic GPU hang, not an
+   unsolvable mystery.** Two user runs (uploaded logs) die at the same wall:
+   t≈69.7–71.2 s, presents 1624–1631, memory Low (~1.9 GiB of 5,120, level 0),
+   DXIL 6.4 cache loaded (8,576 entries), guest healthy to the wall. Run B ends
+   `watchdog: D3D12 GPU hung/lost … terminating immediately (code 1) to protect
+   Xbox console` at t=71.250 with `fence 1918/1922 (4 outstanding), silent
+   1508 ms`; the wedge batch = 3 tiny uploads (8–16 B) + 1 untile dispatch
+   (160×90, tag 0x2d0). CPU side exonerated (all four submits show
+   `cpu=… ms`, not `IN_SUBMIT` — `ExecuteCommandLists`+`Signal` returned);
+   device not removed (`removed 0x00000000`); no queue-level `Wait(` exists
+   anywhere in `src/host/d3d12` → genuine GPU-side wedge. Run A = same wall,
+   logs stop at 71.109 with no watchdog line → the console died ~140 ms before
+   the flush (the whole-console freeze = this hang's consequence; run B proves
+   the watchdog now wins the race and preserves the record). Shipped with this
+   diagnosis: submit ring 8→64 and hang-dump buffers 3200→7400 (whole wedge
+   window, all submit kinds incl. graphics/present/atlas) + the
+   `[xbox] skip_gpu_untile=1` diagnostic (suppresses only the `Dispatch()` in
+   `Replay::DispatchUntile`; barriers still run so states stay consistent;
+   screen shows a stale frame; default 0 = behaviour unchanged). Protocol:
+   run 1 gate=0 → widened dump names the full window; run 2 gate=1 → wall
+   gone = untile dispatch convicted, wall persists = uploads/present path
+   convicted → next split. NOTE: these logs are bbxbox (grep-proven strings in
+   `xbox/platform/*`), not the reference — the reference-with-XStation-patch
+   cycle (item 4) still awaits its own logs.

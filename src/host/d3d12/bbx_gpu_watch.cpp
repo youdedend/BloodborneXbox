@@ -582,7 +582,7 @@ std::size_t GpuSubmitRing::FormatTo(char* out, std::size_t cap, std::uint64_t co
 }
 
 std::string GpuSubmitRing::Format(std::uint64_t completed_fence) const {
-    char buf[2800];
+    char buf[8000];  // kCapacity(64) lines + header
     const std::size_t written = FormatTo(buf, sizeof(buf), completed_fence, false);
     return std::string(buf, written);
 }

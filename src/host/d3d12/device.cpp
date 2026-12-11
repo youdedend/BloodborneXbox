@@ -716,7 +716,7 @@ GpuHealthSample Device::SampleHealth() {
         // every thread stops submitting immediately.
         device_lost_.store(true, std::memory_order_release);
         removed_reason_ = kDeviceHung;
-        char detail[3200];
+        char detail[7400];  // room for the 64-entry submit-ring dump
         char desc[256];
         (void)watch_.FormatDescribeTo(desc, sizeof(desc), /*non_blocking=*/true);
         const int head = std::snprintf(detail, sizeof(detail), "gpu hung: %s\n", desc);
@@ -752,7 +752,7 @@ GpuHealthSample Device::SampleHealthNonBlocking() {
         device_lost_.store(true, std::memory_order_release);
         removed_reason_ = DXGI_ERROR_DEVICE_REMOVED;
         if (!watch_hung_.exchange(true, std::memory_order_acq_rel)) {
-            char detail[3200];
+            char detail[7400];  // room for the 64-entry submit-ring dump
             char desc[256];
             (void)watch_.FormatDescribeTo(desc, sizeof(desc), /*non_blocking=*/true);
             const int head = std::snprintf(
@@ -782,7 +782,7 @@ GpuHealthSample Device::SampleHealthNonBlocking() {
     if (sample.health == GpuHealth::kHung && !watch_hung_.exchange(true, std::memory_order_acq_rel)) {
         device_lost_.store(true, std::memory_order_release);
         removed_reason_ = kDeviceHung;
-        char detail[3200];
+        char detail[7400];  // room for the 64-entry submit-ring dump
         char desc[256];
         (void)watch_.FormatDescribeTo(desc, sizeof(desc), /*non_blocking=*/true);
         const int head = std::snprintf(detail, sizeof(detail), "gpu hung: %s\n", desc);

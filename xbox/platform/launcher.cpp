@@ -287,6 +287,9 @@ void LauncherModel::Rebuild() {
     add_info(LauncherTab::kStability,
              "io_read_mb_per_s: " + std::to_string(io_read_mb_per_s),
              "Host-read budget; 0 = unlimited (pace loads so the storage stack breathes)");
+    add_info(LauncherTab::kStability,
+             "skip_gpu_untile: " + std::to_string(skip_gpu_untile),
+             "Diagnostic: 1 suppresses the untile dispatch (stale frame) to bisect a GPU hang");
     add(Action::kResetSafeSeriesSDefaults, "Reset to Safe Series S Defaults",
         "Restore safe CPU/queue/present caps, 30 FPS, 720p (540p in Safe Mode), VSync and conservative effects now");
 

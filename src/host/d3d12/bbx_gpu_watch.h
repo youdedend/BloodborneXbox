@@ -284,6 +284,12 @@ struct GpuFrameDiag {
 // ---------------------------------------------------------------------------
 inline constexpr std::uint64_t kSlowPresentRingMs = 200;
 
+// Diagnostic switch (`xbox.skip_gpu_untile=1` in bbxbox.ini): suppresses only
+// the untile Dispatch() while keeping every barrier, so a GPU hang can be
+// split between the untile dispatch and the rest of the submit batch. Set by
+// ApplyXboxResourceCaps; checked per dispatch in Replay::DispatchUntile.
+inline std::atomic<bool> g_skip_gpu_untile{false};
+
 enum class GpuSubmitKind : std::uint8_t {
     kUnknown = 0,
     kUntile,
@@ -327,7 +333,9 @@ struct GpuSubmitRecord {
 
 class GpuSubmitRing {
 public:
-    static constexpr std::size_t kCapacity = 8;
+    // 64 so a hang dump keeps the whole submit window (last graphics/atlas
+    // submits plus the pending wedge batch) instead of only the final 8.
+    static constexpr std::size_t kCapacity = 64;
 
     GpuSubmitRing() = default;
     GpuSubmitRing(const GpuSubmitRing&) = delete;
