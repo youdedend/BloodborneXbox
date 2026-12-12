@@ -540,10 +540,10 @@ struct D3d12Session::Impl {
         if (diag_lines >= kMaxDiagLines) {
             if (diag_lines == kMaxDiagLines) {
                 ++diag_lines;
-                LogMirroredMessage(Level::kWarn,
-                                   "d3d12: %llu frame diagnostic line(s) written; further ones are "
-                                   "suppressed until the next boot",
-                                   static_cast<unsigned long long>(kMaxDiagLines));
+                LogEnqueue(Level::kWarn,
+                           "d3d12: %llu frame diagnostic line(s) written; further ones are "
+                           "suppressed until the next boot",
+                           static_cast<unsigned long long>(kMaxDiagLines));
             }
             return;
         }
@@ -551,18 +551,21 @@ struct D3d12Session::Impl {
         const bool healthy = (diag.health == d3d12::GpuHealth::kOk || diag.health == d3d12::GpuHealth::kIdle) &&
                              diag.removed_reason == 0 && diag.end_frame_ms <= d3d12::kSlowPresentRingMs &&
                              diag.present != d3d12::PresentOutcome::kRefusedHung;
-        // Flushed *before* the next frame: a hang takes the log with it otherwise.
-        // Mirrored and flushed: a hang takes an unflushed line with it, and this
-        // is the line that says which flip began the hang.
-        LogMirroredMessage(healthy ? Level::kInfo : Level::kWarn, "d3d12: %s",
-                           d3d12::FormatGpuFrameDiag(diag).c_str());
-        // On a GPU hang or any slow present (> 200 ms), flush the last 8
-        // pre-submit GPU breadcrumbs to errors.log in one write+flush pass.
+        // Enqueued, never flushed here: this runs on ui-main after every frame,
+        // and the synchronous mirror write behind it wedged the UI for 3.6 s
+        // (log-8: dxgi 946 ms, then the mirror's USB write, then the 3 s
+        // watchdog kill at t=68.688 with ph=Present_Diag). Hang survival for
+        // this line is the sampler's stall-time dump (device.cpp), which runs
+        // on its own thread and demonstrably reaches disk (log-8 dump complete).
+        LogEnqueue(healthy ? Level::kInfo : Level::kWarn, "d3d12: %s",
+                   d3d12::FormatGpuFrameDiag(diag).c_str());
+        // On a GPU hang or any slow present (> 200 ms), the last pre-submit
+        // GPU breadcrumbs go through the ring for the same reason.
         if (dump_ring && ring_dumps < kMaxRingDumps) {
             ++ring_dumps;
             char ring_buf[2900];
             if (device.FormatSubmitRingTo(ring_buf, sizeof(ring_buf), /*non_blocking=*/true) > 0) {
-                LogMirroredBlock(ring_buf);
+                LogEnqueueBlock(ring_buf);
             }
         }
     }

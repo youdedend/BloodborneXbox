@@ -54,6 +54,14 @@ void LogMirroredMessage(Level level, const char* format, ...);
 // per handle without the 1024-byte single-line truncation limit.
 void LogMirroredBlock(const char* text);
 
+// Enqueue-only twins of the Mirrored pair: same content, both files (the ring's
+// also_errors flag), but the calling thread never performs disk or USB I/O.
+// For per-frame paths (LogFrameDiag on ui-main): a synchronous mirror write
+// wedged the UI 3.6 s behind a stalled USB drive and the 3 s watchdog killed
+// the run. Hang survival moves to the sampler's stall-time dump (device.cpp).
+void LogEnqueue(Level level, const char* format, ...);
+void LogEnqueueBlock(const char* text);
+
 // Emergency hang/watchdog exit helpers: zero `g_mutex`, zero heap allocation,
 // zero `OutputDebugStringA`, single `WriteFile` + `FlushFileBuffers` per handle.
 // `LogEmergencyHalt()` stops all non-emergency log writes from other threads so

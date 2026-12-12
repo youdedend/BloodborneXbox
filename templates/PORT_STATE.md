@@ -596,3 +596,26 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    after the mutex release, `Present_Diag` before the frame-diag log write) +
    heartbeat `own=<gpu_mutex_owner>` — the next run's last heartbeat names
    the exact blocking step and the lock holder.
+   Run D result (log-8, build `4f2c7a6`, gate still 1): breadcrumbs named the
+   freeze in one shot — last heartbeat `ph=Present_Diag own=FenceSignal`,
+   `ui_hb=2110 ms`, `gpu=idle out=0`, fence complete; watchdog kill line at
+   t=68.688: `UI/present stalled >3000 ms (ui_silent=3610 ms,
+   present_phase=Present_Diag, gpu_mutex=none); flushing logs and
+   terminating (code 1)`. **Exact point: ui-main inside `LogFrameDiag` →
+   `LogMirroredMessage` → `WriteRaw` → `WriteAndFlush(g_mirror)` = synchronous
+   USB write to `<dump>\bbxbox_logs\` (E:\XStation).** The frame line
+   (`present 950 ms`, dxgi call 946 ms) is `kWarn` → sync by design; its
+   LocalState writes flushed (line on disk t=66.031) then the mirror step
+   wedged ≥2.6 s behind a stalled USB drive (guest flip stalls cp-zeros
+   64.2–64.9 s = the game itself reading E:), and the 3 s dead-man killed the
+   run. The64-entry stall dump completed on the sampler thread (np poll
+   spliced at t=67.781 — ring path alive throughout). Wall: presents 2554 /
+   t=67.2 — this run died at the LOG WRITE, not a GPU event (GPU recovered:
+   `gpu watch: ok fence 3007/3008` in the flush). Fix shipped: `LogEnqueue` /
+   `LogEnqueueBlock` (force-async twins of the Mirrored pair — enqueue-only,
+   drop on full ring, never disk/USB on the caller) and `LogFrameDiag`'s
+   three UI-thread sites converted; hang survival stays with the sampler's
+   stall-time dump (proven complete in this very log). Open: why the
+   USB/WDDM system stall at 64.5–68.7 s (946 ms raw DXGI call + hb beats
+   64.500→67.188) — §7.5 internal-storage run is now the decisive split and
+   has still never been executed.

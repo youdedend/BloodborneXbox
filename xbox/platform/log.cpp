@@ -577,8 +577,8 @@ void OnTerminate() {
     FatalFlushAndTerminate(g_report);
 }
 
-void FormatAndWrite(Level level, bool mirror_to_errors, bool immediate, const char* format,
-                    std::va_list args) {
+void FormatAndWrite(Level level, bool mirror_to_errors, bool immediate, bool force_async,
+                    const char* format, std::va_list args) {
     if (g_emergency_halted.load(std::memory_order_acquire)) return;
     if (level < g_level.load(std::memory_order_relaxed)) return;
     thread_local bool in_log = false;
@@ -615,11 +615,17 @@ void FormatAndWrite(Level level, bool mirror_to_errors, bool immediate, const ch
     // `LogMilestone` drain queued RAM lines non-blockingly and flush immediately.
     const bool also_errors = mirror_to_errors || level >= Level::kWarn;
     const bool sync_flush = immediate || mirror_to_errors || level >= Level::kWarn;
-    if (g_async_mode.load(std::memory_order_acquire) && !sync_flush) {
+    if (g_async_mode.load(std::memory_order_acquire) && (!sync_flush || force_async)) {
         ::OutputDebugStringA(line);
         if (g_async_ring.Enqueue(line, std::strlen(line), also_errors)) {
             return;
         }
+        // force_async callers (the UI present path) drop a line rather than
+        // fall into WriteRaw: a synchronous mirror write once wedged ui-main
+        // for 3.6 s behind a stalled USB drive and the 3 s watchdog killed
+        // the run (log-8, ph=Present_Diag). Hang survival for those lines is
+        // the sampler's stall-time dump, written from its own thread.
+        if (force_async) return;
     } else if (g_async_mode.load(std::memory_order_acquire)) {
         DrainAsyncRingNonBlocking(/*halt=*/false);
     }
@@ -782,7 +788,8 @@ void LogHeartbeatDirect(const char* text) {
 void LogSetLevel(Level level) { g_level.store(level, std::memory_order_relaxed); }
 
 void LogVF(Level level, const char* format, std::va_list args) {
-    FormatAndWrite(level, /*mirror_to_errors=*/false, /*immediate=*/false, format, args);
+    FormatAndWrite(level, /*mirror_to_errors=*/false, /*immediate=*/false,
+                   /*force_async=*/false, format, args);
 }
 
 void LogMessage(Level level, const char* format, ...) {
@@ -796,7 +803,8 @@ void LogMilestone(Level level, const char* format, ...) {
     if (g_emergency_halted.load(std::memory_order_acquire)) return;
     std::va_list args;
     va_start(args, format);
-    FormatAndWrite(level, /*mirror_to_errors=*/false, /*immediate=*/true, format, args);
+    FormatAndWrite(level, /*mirror_to_errors=*/false, /*immediate=*/true,
+                   /*force_async=*/false, format, args);
     va_end(args);
 }
 
@@ -806,8 +814,38 @@ void LogMirroredMessage(Level level, const char* format, ...) {
     va_start(args, format);
     // FormatAndWrite calls WriteRaw -> WriteAndFlush (hostfs::Flush / FlushFileBuffers)
     // on every open local and mirror handle once; avoid a second redundant flush pass.
-    FormatAndWrite(level, /*mirror_to_errors=*/true, /*immediate=*/true, format, args);
+    FormatAndWrite(level, /*mirror_to_errors=*/true, /*immediate=*/true,
+                   /*force_async=*/false, format, args);
     va_end(args);
+}
+
+void LogEnqueue(Level level, const char* format, ...) {
+    if (g_emergency_halted.load(std::memory_order_acquire)) return;
+    std::va_list args;
+    va_start(args, format);
+    // Same content and bookkeeping as LogMirroredMessage (both files via the
+    // ring's also_errors flag), but the calling thread never touches disk or
+    // USB: ui-main calls this per frame from LogFrameDiag, where a synchronous
+    // mirror write wedged the UI for 3.6 s behind a stalled USB drive and the
+    // 3 s watchdog killed the run (log-8, ph=Present_Diag, kill t=68.688).
+    FormatAndWrite(level, /*mirror_to_errors=*/true, /*immediate=*/true,
+                   /*force_async=*/true, format, args);
+    va_end(args);
+}
+
+void LogEnqueueBlock(const char* text) {
+    if (text == nullptr || text[0] == '\0') return;
+    if (g_emergency_halted.load(std::memory_order_acquire)) return;
+    if (g_async_mode.load(std::memory_order_acquire)) {
+        // Enqueue-only twin of LogMirroredBlock (same also_errors=true), no
+        // DrainAsyncRingNonBlocking (file I/O) and no WriteRaw fallback: drop
+        // on a full ring rather than block the UI present path.
+        ::OutputDebugStringA(text);
+        (void)g_async_ring.Enqueue(text, std::strlen(text), /*also_errors=*/true);
+        return;
+    }
+    // Pre-async boot window: the mirror is idle this early; keep durability.
+    WriteRaw(text, /*also_errors=*/true, /*to_debugger=*/false);
 }
 
 void LogMirroredBlock(const char* text) {
