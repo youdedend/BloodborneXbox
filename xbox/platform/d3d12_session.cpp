@@ -105,8 +105,31 @@ struct D3d12Session::Impl {
     mutable std::timed_mutex gpu_mutex;
     std::atomic<const char*> present_phase{"idle"};
     mutable std::atomic<const char*> gpu_mutex_owner{"none"};
+    // When the current owner acquired gpu_mutex (GetTickCount64 | 1; 0 =
+    // free) and which internal call it is inside. The watchdog's held-too-
+    // long kill reads both, so a skip-spin freeze (run-H: owner=MemWrite
+    // from 133.688, ui-main alive and heartbeating, therefore no silence-
+    // based kill ever fired) is reported with the exact hanging call.
+    mutable std::atomic<std::uint64_t> gpu_mutex_held_since_ms{0};
+    mutable std::atomic<const char*> gpu_mutex_stage{"idle"};
     mutable std::atomic<bool> present_wants_gpu_mutex{false};
-    std::atomic<std::uint64_t> gpu_mutex_present_skips{0};
+    mutable std::atomic<std::uint64_t> gpu_mutex_present_skips{0};
+
+    // The single stamp point for owner + held-since + stage. Every acquire
+    // and release goes through here so the watchdog can never observe an
+    // owner without its timestamp.
+    void NoteOwner(const char* name) const {
+        gpu_mutex_owner.store(name, std::memory_order_release);
+        if (name == nullptr || std::strcmp(name, "none") == 0) {
+            gpu_mutex_held_since_ms.store(0, std::memory_order_release);
+            gpu_mutex_stage.store("idle", std::memory_order_release);
+        } else {
+            gpu_mutex_held_since_ms.store(
+                static_cast<std::uint64_t>(::GetTickCount64()) | 1ull,
+                std::memory_order_release);
+            gpu_mutex_stage.store("enter", std::memory_order_release);
+        }
+    }
     bool last_waitable_paced = false;
     bool last_frame_presented = false;
     D3d12Session::FrameTiming last_frame_timing{};
@@ -150,11 +173,11 @@ struct D3d12Session::Impl {
     }
 
     struct ScopedOwner {
-        std::atomic<const char*>& slot;
-        ScopedOwner(std::atomic<const char*>& s, const char* name) : slot(s) {
-            slot.store(name, std::memory_order_release);
+        Impl& impl;
+        explicit ScopedOwner(Impl& i, const char* name) : impl(i) {
+            impl.NoteOwner(name);
         }
-        ~ScopedOwner() { slot.store("none", std::memory_order_release); }
+        ~ScopedOwner() { impl.NoteOwner("none"); }
     };
 
     static void YieldForPresentIfWaiting(const Impl& impl) {
@@ -173,15 +196,40 @@ struct D3d12Session::Impl {
         const Impl& impl;
         std::unique_lock<std::timed_mutex> lk;
 
-        GuestGpuLock(const Impl& i, const char* name)
+        // report_wait_ms > 0 converts the otherwise-infinite lock wait into a
+        // one-shot flushed log naming function, line and current owner/stage
+        // (run-E rule: every infinite wait in the freeze path gets a 5 s
+        // timeout log), then keeps waiting - the caller still gets the lock
+        // or never does, but the record says who is holding it.
+        GuestGpuLock(const Impl& i, const char* name, std::uint64_t report_wait_ms = 0,
+                     int line = 0)
             : impl(i), lk(i.gpu_mutex, std::defer_lock) {
             YieldForPresentIfWaiting(impl);
-            lk.lock();
-            impl.gpu_mutex_owner.store(name, std::memory_order_release);
+            if (report_wait_ms == 0) {
+                lk.lock();
+            } else {
+                const std::uint64_t t0 = static_cast<std::uint64_t>(::GetTickCount64());
+                bool reported = false;
+                while (!lk.try_lock()) {
+                    const std::uint64_t waited =
+                        static_cast<std::uint64_t>(::GetTickCount64()) - t0;
+                    if (!reported && waited >= report_wait_ms) {
+                        reported = true;
+                        LogEnqueue(Level::kInfo,
+                                   "%s: waiting %llu ms for gpu_mutex "
+                                   "(d3d12_session.cpp:%d, owner=%s, stage=%s)",
+                                   name, static_cast<unsigned long long>(waited), line,
+                                   impl.gpu_mutex_owner.load(std::memory_order_acquire),
+                                   impl.gpu_mutex_stage.load(std::memory_order_acquire));
+                    }
+                    ::Sleep(1);
+                }
+            }
+            impl.NoteOwner(name);
         }
         ~GuestGpuLock() {
             if (lk.owns_lock()) {
-                impl.gpu_mutex_owner.store("none", std::memory_order_release);
+                impl.NoteOwner("none");
             }
         }
         GuestGpuLock(const GuestGpuLock&) = delete;
@@ -190,27 +238,27 @@ struct D3d12Session::Impl {
 
     static void UnlockComputeGpuMutex(void* user) {
         Impl& impl = *static_cast<Impl*>(user);
-        impl.gpu_mutex_owner.store("none", std::memory_order_release);
+        impl.NoteOwner("none");
         impl.gpu_mutex.unlock();
     }
     static void RelockComputeGpuMutex(void* user) {
         Impl& impl = *static_cast<Impl*>(user);
         YieldForPresentIfWaiting(impl);
         impl.gpu_mutex.lock();
-        impl.gpu_mutex_owner.store("Dispatch", std::memory_order_release);
+        impl.NoteOwner("Dispatch");
         impl.FlushMemoryLocked();
         impl.FlushGraphicsLocked();
     }
     static void UnlockGraphicsGpuMutex(void* user) {
         Impl& impl = *static_cast<Impl*>(user);
-        impl.gpu_mutex_owner.store("none", std::memory_order_release);
+        impl.NoteOwner("none");
         impl.gpu_mutex.unlock();
     }
     static void RelockGraphicsGpuMutex(void* user) {
         Impl& impl = *static_cast<Impl*>(user);
         YieldForPresentIfWaiting(impl);
         impl.gpu_mutex.lock();
-        impl.gpu_mutex_owner.store("Draw", std::memory_order_release);
+        impl.NoteOwner("Draw");
         impl.FlushMemoryLocked();
         impl.FlushComputeLocked();
     }
@@ -235,7 +283,9 @@ struct D3d12Session::Impl {
     }
     static bool FenceWait(void* user, std::uint64_t value, std::uint64_t timeout_ms) {
         Impl& impl = *static_cast<Impl*>(user);
-        if (impl.device.CompletedValue() >= value) return true;
+        // Lock-free fast path: a live GetCompletedValue() here blocks the
+        // guest CP thread forever under a wedged driver (run-F class).
+        if (impl.device.CompletedValueLockFree() >= value) return true;
         // Flush open batched command lists whenever `value > SubmittedValue()`
         // (e.g. coalesced 4/8-byte `host_gpu_mem_write_ordered` writes waiting on
         // `t_cp_writes_need = SubmittedValue() + 1`), then release `gpu_mutex`
@@ -247,11 +297,13 @@ struct D3d12Session::Impl {
             }
         }
         const std::uint64_t target = std::min(value, impl.device.SubmittedValue());
-        if (target == 0 || impl.device.CompletedValue() >= target) return true;
+        if (target == 0 || impl.device.CompletedValueLockFree() >= target) return true;
         while (true) {
             const auto slice = static_cast<std::uint32_t>(timeout_ms > 0xffffffffull ? 0xffffffffull : timeout_ms);
             if (impl.device.WaitFor(target, slice)) return true;
-            if (impl.device.DeviceLost() || timeout_ms <= 0xffffffffull) return false;
+            // Halted() = atomic latch; DeviceLost() probes the fence (a
+            // driver call that blocks forever under a wedged driver).
+            if (impl.device.Halted() || timeout_ms <= 0xffffffffull) return false;
             timeout_ms -= slice;
         }
     }
@@ -264,9 +316,20 @@ struct D3d12Session::Impl {
         std::size_t done = 0;
         while (done < bytes) {
             const std::size_t chunk = std::min<std::size_t>(bytes - done, kGuestUploadYieldSliceBytes);
-            GuestGpuLock lk(impl, "MemWrite");
+            // 5 s wait report (run-E rule): if another owner wedges holding
+            // gpu_mutex this names function, line and holder instead of the
+            // caller vanishing into an infinite lock wait.
+            GuestGpuLock lk(impl, "MemWrite", 5000, __LINE__);
+            // Stage checkpoints: one atomic store between every call in the
+            // critical section. The watchdog's held-too-long kill reads the
+            // stage, so a run that dies here reports the EXACT hanging call
+            // (flush-c / flush-g / write) in its kill line even if the log
+            // ring never drains (run-H: owner=MemWrite, call unknown).
+            impl.gpu_mutex_stage.store("flush-c", std::memory_order_relaxed);
             impl.FlushComputeLocked();
+            impl.gpu_mutex_stage.store("flush-g", std::memory_order_relaxed);
             impl.FlushGraphicsLocked();
+            impl.gpu_mutex_stage.store("write", std::memory_order_relaxed);
             if (impl.guest_memory.WriteGuest(impl.guest_plan.table, va + done, src + done, chunk) !=
                 d3d12::Status::kOk) {
                 return false;
@@ -503,7 +566,8 @@ struct D3d12Session::Impl {
         diag.frame = replay.Stats().frames;
         const d3d12::GpuHealthSample health = device.LastHealth();
         diag.submitted = device.SubmittedValue();
-        diag.completed = device.CompletedValue();
+        // Lock-free: LogFrameDiag runs on ui-main under gpu_mutex.
+        diag.completed = device.CompletedValueLockFree();
         diag.end_frame_ms = end_frame_ms;
         diag.draws = guest_graphics.Drawn();
         diag.dispatches = guest_compute.Ran();
@@ -995,7 +1059,7 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
         std::atomic<const char*>& phase;
         ~PresentPhaseReset() { phase.store("idle", std::memory_order_relaxed); }
     } reset_phase{impl.present_phase};
-    Impl::ScopedOwner own_gpu(impl.gpu_mutex_owner, "Present");
+    Impl::ScopedOwner own_gpu(impl, "Present");
 
     impl.present_phase.store("BeginFrame", std::memory_order_relaxed);
     LogCrumb("replay: begin frame");
@@ -1169,7 +1233,7 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     }
     // Reclaim completed direct-present references and guest GPU resources whose
     // fence has passed so shader-visible descriptors and allocators recycle cleanly.
-    const std::uint64_t completed = impl.device.CompletedValue();
+    const std::uint64_t completed = impl.device.CompletedValueLockFree();
     std::size_t keep = 0;
     for (std::size_t i = 0; i < impl.retired_present_targets.size(); ++i) {
         if (impl.retired_present_targets[i].fence > completed) {
@@ -1193,7 +1257,7 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     // (log-7: ph=Present_OnFrame >=1.9 s, fence complete, no stall, no latch):
     // the next heartbeat's ph must name WHICH step blocked, not the whole window.
     impl.present_phase.store("Present_OnFrameDone", std::memory_order_relaxed);
-    impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
+    impl.NoteOwner("none");
     glk.unlock();
     impl.present_phase.store("Present_Unlocked", std::memory_order_relaxed);
 
@@ -1405,6 +1469,21 @@ const char* D3d12Session::GpuMutexOwner() const {
     return impl_->gpu_mutex_owner.load(std::memory_order_relaxed);
 }
 
+std::uint64_t D3d12Session::GpuMutexHeldSinceMs() const {
+    if (impl_ == nullptr) { return 0; }
+    return impl_->gpu_mutex_held_since_ms.load(std::memory_order_acquire);
+}
+
+const char* D3d12Session::GpuMutexStage() const {
+    if (impl_ == nullptr) { return "no-impl"; }
+    return impl_->gpu_mutex_stage.load(std::memory_order_acquire);
+}
+
+std::uint64_t D3d12Session::GpuMutexPresentSkips() const {
+    if (impl_ == nullptr) { return 0; }
+    return impl_->gpu_mutex_present_skips.load(std::memory_order_relaxed);
+}
+
 bbx::d3d12::Status D3d12Session::OnModeChanged(std::uint32_t window_width,
                                                std::uint32_t window_height) {
     if (impl_ == nullptr || !impl_->ready) { return d3d12::Status::kUnavailable; }
@@ -1425,7 +1504,7 @@ bbx::d3d12::Status D3d12Session::OnModeChanged(std::uint32_t window_width,
     // Wait for all pending GPU work before releasing/resizing swapchain buffers.
     {
         std::lock_guard<std::timed_mutex> glk(impl.gpu_mutex);
-        Impl::ScopedOwner own(impl.gpu_mutex_owner, "OnModeChanged");
+        Impl::ScopedOwner own(impl, "OnModeChanged");
         impl.FlushAllLocked();
     }
     (void)impl.device.WaitIdle();
@@ -1448,7 +1527,7 @@ bbx::d3d12::Status D3d12Session::TrimDevice() {
     if (impl_ == nullptr || !impl_->ready) { return d3d12::Status::kUnavailable; }
     Impl& impl = *impl_;
     std::lock_guard<std::timed_mutex> glk(impl.gpu_mutex);
-    Impl::ScopedOwner own(impl.gpu_mutex_owner, "TrimDevice");
+    Impl::ScopedOwner own(impl, "TrimDevice");
     // PLM Suspend hygiene (#41): trim the DXGI device to release GPU memory
     // before the Suspending deferral completes.
     return impl.device.Trim();
@@ -1477,7 +1556,7 @@ void D3d12Session::Destroy() {
     d3d12::SetGuestGpuBinding(nullptr);
     {
         std::lock_guard<std::timed_mutex> glk(impl_->gpu_mutex);
-        Impl::ScopedOwner own(impl_->gpu_mutex_owner, "Destroy");
+        Impl::ScopedOwner own(*impl_, "Destroy");
         impl_->FlushAllLocked();
     }
     (void)impl_->device.WaitIdle();

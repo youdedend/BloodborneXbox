@@ -132,6 +132,12 @@ public:
     [[nodiscard]] std::uint64_t LastOutstandingLockFree() const;
     [[nodiscard]] const char* PresentPhase() const;
     [[nodiscard]] const char* GpuMutexOwner() const;
+    // Skip-spin diagnostics for the watchdog: when the current owner acquired
+    // gpu_mutex (0 = free), which internal call it is inside, and how many
+    // Presents have skipped behind it. All lock-free atomic reads.
+    [[nodiscard]] std::uint64_t GpuMutexHeldSinceMs() const;
+    [[nodiscard]] const char* GpuMutexStage() const;
+    [[nodiscard]] std::uint64_t GpuMutexPresentSkips() const;
     // A television mode change: re-plan, resize the swapchain, resize the HUD.
     bbx::d3d12::Status OnModeChanged(std::uint32_t window_width, std::uint32_t window_height);
 

@@ -305,12 +305,13 @@ void EmergencyExitOnGpuHang(const char* reason, const char* detail) {
     if (ui_loop == nullptr) ui_loop = "unknown";
     const char* present_phase = g_session.gpu ? g_session.gpu->PresentPhase() : "no-gpu";
     const char* gpu_owner = g_session.gpu ? g_session.gpu->GpuMutexOwner() : "no-gpu";
+    const char* gpu_stage = g_session.gpu ? g_session.gpu->GpuMutexStage() : "no-gpu";
     const int n = std::snprintf(
         block, sizeof(block),
-        "[%7llu.%03llu E] %s (ui_loop=%s, present_phase=%s, gpu_mutex=%s); flushing logs and terminating immediately (code 1) to protect Xbox console\n",
+        "[%7llu.%03llu E] %s (ui_loop=%s, present_phase=%s, gpu_mutex=%s, stage=%s); flushing logs and terminating immediately (code 1) to protect Xbox console\n",
         ms / 1000ull, ms % 1000ull,
         reason != nullptr ? reason : "watchdog: D3D12 GPU hung/lost", ui_loop, present_phase,
-        gpu_owner);
+        gpu_owner, gpu_stage);
     std::size_t off = (n > 0 && static_cast<std::size_t>(n) < sizeof(block))
                           ? static_cast<std::size_t>(n)
                           : 0;
@@ -718,7 +719,11 @@ public:
                           gpu_name =
                               bbx::d3d12::GpuHealthName(g_session.gpu->HealthLockFree());
                           gpu_out = g_session.gpu->LastOutstandingLockFree();
-                          gpu_lost = g_session.gpu->DeviceLost() ? 1 : 0;
+                          // Latch-only read: DeviceLost() probes the fence
+                          // (a driver call that blocks forever under a
+                          // wedged driver) and would freeze this beat thread
+                          // mid-heartbeat - the run-H silence.
+                          gpu_lost = g_session.gpu->DeviceLostLockFree() ? 1 : 0;
                       }
                       // One line, two independent sinks: heartbeat.log first
                       // (its own handle - a wedged async ring or g_mutex cannot
@@ -731,7 +736,7 @@ public:
                           hb_text, sizeof(hb_text),
                           "heartbeat: t=%llu ms presents=%llu ui_hb=%llu ms "
                           "present_hb=%llu ms gpu=%s out=%llu lost=%d beat=%llu "
-                          "ph=%s own=%s",
+                          "ph=%s own=%s stage=%s",
                           static_cast<unsigned long long>(bbx::platform::LogElapsedMs()),
                           static_cast<unsigned long long>(
                               g_present_count.load(std::memory_order_relaxed)),
@@ -744,6 +749,8 @@ public:
                               g_deadman_beat.load(std::memory_order_relaxed)),
                           g_session.gpu != nullptr ? g_session.gpu->PresentPhase() : "no-gpu",
                           g_session.gpu != nullptr ? g_session.gpu->GpuMutexOwner()
+                                                   : "no-gpu",
+                          g_session.gpu != nullptr ? g_session.gpu->GpuMutexStage()
                                                    : "no-gpu");
                       if (hb_n > 0) {
                           bbx::platform::LogHeartbeatDirect(hb_text);
@@ -771,11 +778,13 @@ public:
                   // Fence polling lives ONLY on the sacrificial gpu-sampler
                   // thread: PollHealthLockFree reads the fence (driver call)
                   // and froze this thread mid-loop in log-9 - beats stopped at
-                  // 61.594 and the stall dump never fired. Halted()/DeviceLost()
-                  // are atomic latches now (d3d12_session.cpp), so this check
-                  // costs nothing and never touches the driver.
+                  // 61.594 and the stall dump never fired. DeviceLostLockFree()
+                  // is the device_lost_ latch alone; plain DeviceLost() still
+                  // probes GetCompletedValue() when the latch is unset and
+                  // would freeze this beat thread under a wedged driver
+                  // (run-H: beats stopped at 133.531 with no other cause).
                   if (GuestActiveForWatchdog() && g_session.gpu != nullptr &&
-                      g_session.gpu->DeviceLost()) {
+                      g_session.gpu->DeviceLostLockFree()) {
                       EmergencyExitOnGpuHang(
                           "watchdog: GPU halt latch set (telemetry) while guest is running",
                           nullptr);
@@ -981,17 +990,60 @@ public:
                   // ran, no kill line was ever written, and the app sat frozen.
                   // Fence sampling lives on the sacrificial gpu-sampler thread;
                   // this loop must stay scheduler-and-driver-free forever.
+                  // DeviceLostLockFree() = the device_lost_ latch only.
+                  // DeviceLost() also probes GetCompletedValue() whenever the
+                  // latch is unset - a driver call that blocks forever under a
+                  // wedged driver. This loop must stay scheduler-and-driver-free
+                  // forever; the fence read here froze the watchdog in run-H
+                  // (owner=MemWrite from 133.688, no kill line at all).
                   if (guest_active && g_display_ready.load(std::memory_order_acquire) &&
-                      g_session.gpu != nullptr && g_session.gpu->DeviceLost()) {
+                      g_session.gpu != nullptr && g_session.gpu->DeviceLostLockFree()) {
                       EmergencyExitOnGpuHang(
                           "watchdog: GPU halt latch set while guest is running", nullptr);
+                  }
+
+                  // 4b. gpu_mutex held too long: the skip-spin blind spot.
+                  //     ui-main can keep pumping heartbeats while every
+                  //     Present skips behind a wedged holder, so item 4's
+                  //     silence verdict never fires (run-H: owner=MemWrite
+                  //     from 133.688, skips=1/2 logged, heartbeats fresh,
+                  //     no kill line in any file). Same two-tier ceiling as
+                  //     item 4; the kill line carries owner + MemWrite stage
+                  //     + held ms + skips via EmergencyExitOnGpuHang.
+                  if (guest_active && g_session.gpu != nullptr) {
+                      const std::uint64_t held_since =
+                          g_session.gpu->GpuMutexHeldSinceMs();
+                      if (held_since != 0 && now_ms > held_since) {
+                          const std::uint64_t held_ms = now_ms - held_since;
+                          std::uint64_t hold_threshold_ms = bbx::d3d12::kUiPresentWatchdogMs;
+                          if (g_session.gpu->HealthLockFree() ==
+                                  bbx::d3d12::GpuHealth::kIdle &&
+                              g_session.gpu->LastOutstandingLockFree() == 0) {
+                              hold_threshold_ms = 6000;
+                          }
+                          if (held_ms > hold_threshold_ms) {
+                              char hold_msg[256];
+                              std::snprintf(
+                                  hold_msg, sizeof(hold_msg),
+                                  "watchdog: gpu_mutex held >%llu ms (owner=%s, "
+                                  "stage=%s, held=%llu ms, skips=%llu)",
+                                  static_cast<unsigned long long>(hold_threshold_ms),
+                                  g_session.gpu->GpuMutexOwner(),
+                                  g_session.gpu->GpuMutexStage(),
+                                  static_cast<unsigned long long>(held_ms),
+                                  static_cast<unsigned long long>(
+                                      g_session.gpu->GpuMutexPresentSkips()));
+                              EmergencyExitOnGpuHang(hold_msg, nullptr);
+                          }
+                      }
                   }
 
                   // 4. 100% lock-free UI heartbeat & present stall check.
                   //    Disk/USB shader-cache I/O and cold PSO compilation run
                   //    outside gpu_mutex, so Present() acquires gpu_mutex within
-                  //    1 frame while the hard 3,500 ms console-protection ceiling
-                  //    remains intact (3,000 ms when GPU work is outstanding).
+                  //    1 frame; ceiling is two-tier: 3,000 ms busy GPU (fast-die
+                  //    wedge class), 6,000 ms GPU idle (recoverable compositor
+                  //    stalls measured at 3.6-4.1 s - run G's evidence).
                   const bool visible = g_app_visible.load(std::memory_order_acquire);
                   if (guest_active && visible) {
                       if (!ui_armed) {
@@ -1559,7 +1611,9 @@ void StartWifiLogOnce() {
                 stats.have_gpu = true;
                 stats.gpu = bbx::d3d12::GpuHealthName(g_session.gpu->HealthLockFree());
                 stats.gpu_out = g_session.gpu->LastOutstandingLockFree();
-                stats.device_lost = g_session.gpu->DeviceLost();
+                // Latch-only: this line is built on a diagnostic thread
+                // that must never block in the driver.
+                stats.device_lost = g_session.gpu->DeviceLostLockFree();
             }
             return bbx::platform::diag::BuildHealthLine(stats);
         });

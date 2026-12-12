@@ -134,6 +134,14 @@ public:
     [[nodiscard]] GpuHealth HealthLockFree() const {
         return static_cast<GpuHealth>(atomic_health_.load(std::memory_order_acquire));
     }
+    // Sampler-mirrored completed fence value: <=250 ms stale, never ahead of
+    // the real fence (it is only ever written from a real GetCompletedValue
+    // sample). Conservative answer for submit-path retirement checks that must
+    // not issue a live fence query under gpu_mutex (run-H class: a fence query
+    // on the MemWrite thread blocks forever under a wedged driver).
+    [[nodiscard]] std::uint64_t CompletedLockFree() const {
+        return atomic_last_completed_.load(std::memory_order_acquire);
+    }
     // kStalled or kHung: anything but "the queue is healthy".
     [[nodiscard]] bool Stalled() const;
     [[nodiscard]] GpuHealthSample Last() const;

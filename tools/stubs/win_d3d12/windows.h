@@ -172,6 +172,7 @@ BOOL GetLastErrorAsBool();
 DWORD GetLastError();
 void Sleep(DWORD milliseconds);
 DWORD GetCurrentThreadId();
+UINT64 GetTickCount64();
 HANDLE GetCurrentThread();
 BOOL SetThreadPriority(HANDLE thread, int priority);
 using DWORD_PTR = UINT_PTR;

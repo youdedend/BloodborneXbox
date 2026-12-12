@@ -131,6 +131,10 @@ struct TestFenceOwner {
     unsigned waits = 0;
     bool DeviceLost() const { return lost; }
     std::uint64_t CompletedValue() const { return completed; }
+    // WaitForRetirement() now reads the lock-free variants only (submit-path
+    // fence queries freeze under a wedged driver - run-H class).
+    bool Halted() const { return lost; }
+    std::uint64_t CompletedValueLockFree() const { return completed; }
     bool WaitFor(std::uint64_t) {
         ++waits;
         completed = after_wait;

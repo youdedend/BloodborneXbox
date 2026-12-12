@@ -153,6 +153,20 @@ public:
     [[nodiscard]] std::uint64_t LastOutstandingLockFree() const {
         return watch_.LastOutstandingLockFree();
     }
+    // Latch-only device-lost read: never touches the fence. DeviceLost()
+    // probes GetCompletedValue() (a driver call that blocks forever under a
+    // wedged driver - the run-F freeze class) and must not run on the
+    // heartbeat, watchdog or submit threads; the 250 ms gpu-sampler latches
+    // device_lost_ within one cadence.
+    [[nodiscard]] bool DeviceLostLockFree() const {
+        return device_lost_.load(std::memory_order_acquire);
+    }
+    // The sampler-mirrored completed fence value (<=250 ms stale, never ahead
+    // of the real fence): for callers on gpu_mutex-holding submit paths that
+    // only need a conservative retirement answer, not a live fence query.
+    [[nodiscard]] std::uint64_t CompletedValueLockFree() const {
+        return watch_.CompletedLockFree();
+    }
     // The last sample, for a caller that wants the silence and the outstanding
     // count as well as the verdict (the frame diagnostic does).
     [[nodiscard]] GpuHealthSample LastHealth() const { return watch_.Last(); }
@@ -170,11 +184,13 @@ public:
     // Pre-submit ring breadcrumb (last 8 queue submits, recorded *before*
     // ExecuteCommandLists / Signal).
     [[nodiscard]] const GpuSubmitRing& SubmitRing() const { return submit_ring_; }
+    // Lock-free completed value: diagnostics only, never a live fence query
+    // (these format helpers run on the frame-diag path under gpu_mutex).
     [[nodiscard]] std::string FormatSubmitRing() const {
-        return submit_ring_.Format(CompletedValue());
+        return submit_ring_.Format(CompletedValueLockFree());
     }
     std::size_t FormatSubmitRingTo(char* out, std::size_t cap, bool non_blocking = false) const {
-        return submit_ring_.FormatTo(out, cap, CompletedValue(), non_blocking);
+        return submit_ring_.FormatTo(out, cap, CompletedValueLockFree(), non_blocking);
     }
 
     // Optional callback fired synchronously (at most once per device lifetime)
@@ -213,9 +229,11 @@ public:
     // Atomically submits command lists on GraphicsQueue() and signals the fence
     // under signal_mutex_ so concurrent guest and UI submissions never race on
     // ID3D12CommandQueue (which is not free-threaded in Direct3D 12).
-    // Always checks `SampleHealth()` *before* submitting so a hung queue never
-    // receives another command list, and writes `meta` into `submit_ring_`
-    // before entering `ExecuteCommandLists`.
+    // Checks the atomic `Halted()` latch *before* submitting so a hung queue
+    // never receives another command list (health sampling itself lives on
+    // the 250 ms gpu-sampler - submit threads must never issue fence reads),
+    // and writes `meta` into `submit_ring_` before entering
+    // `ExecuteCommandLists`.
     std::uint64_t ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count);
     std::uint64_t ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count,
                                    const GpuSubmitRecord& meta);

@@ -520,12 +520,19 @@ std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT cou
 
 std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT count,
                                        const GpuSubmitRecord& meta) {
-    // Check health *before* acquiring QueueMutex() so SampleHealth() / logging
-    // never stalls Swapchain::Present() behind signal_mutex_.
+    // Check health *before* acquiring QueueMutex() so logging never stalls
+    // Swapchain::Present() behind signal_mutex_.
     if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
-    (void)SampleHealth();
+    // NO SampleHealth() on submit threads: it reads GetCompletedValue() - a
+    // driver call that blocks forever under a wedged driver (run-F froze
+    // heartbeat/watchdog/UI on this exact call). Every caller here holds
+    // gpu_mutex (MemWrite/Draw/Dispatch/FenceSignal), so a blocked fence read
+    // wedges the mutex with ui-main alive and skipping Presents - run-H's
+    // owner=MemWrite kill-less freeze. Health sampling belongs to the 250 ms
+    // sacrificial gpu-sampler (PollHealthLockFree); Halted() below is the
+    // atomic latch it publishes.
     if (Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
@@ -551,10 +558,10 @@ std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT cou
         submit_ring_.Complete(
             seq, elapsed > 0xFFFFFFFEull ? 0xFFFFFFFEu : static_cast<std::uint32_t>(elapsed));
     }
-    // Run NoteDeviceLost() (which queries GetDeviceRemovedReason and logs) and
-    // post-submit SampleHealth() strictly OUTSIDE QueueMutex().
+    // Run NoteDeviceLost() (which queries GetDeviceRemovedReason and logs)
+    // strictly OUTSIDE QueueMutex(). No post-submit SampleHealth(): same
+    // fence-read rule as above - the sampler owns health sampling.
     if (FAILED(hr)) { NoteDeviceLost(hr); }
-    (void)SampleHealth();
     return value;
 }
 
@@ -562,7 +569,8 @@ std::uint64_t Device::Signal() {
     if (fence_ == nullptr || graphics_ == nullptr || Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
-    (void)SampleHealth();
+    // No SampleHealth() here either: submit threads hold gpu_mutex and a
+    // fence query under a wedged driver freezes the holder (run-H class).
     if (Halted()) {
         return submitted_.load(std::memory_order_acquire);
     }
@@ -586,19 +594,23 @@ std::uint64_t Device::Signal() {
             seq, elapsed > 0xFFFFFFFEull ? 0xFFFFFFFEu : static_cast<std::uint32_t>(elapsed));
     }
     if (FAILED(hr)) { NoteDeviceLost(hr); }
-    (void)SampleHealth();
     return value;
 }
 
 bool Device::WaitFor(std::uint64_t value, std::uint32_t timeout_ms) {
     if (fence_ == nullptr) { return true; }
     if (Halted()) { return false; }
-    const auto completed = fence_->GetCompletedValue();
-    if (completed == kFenceDeviceRemoved) {
-        NoteDeviceLost(DXGI_ERROR_DEVICE_REMOVED);
-        return false;
-    }
-    if (FenceReached(completed, value)) { return true; }
+    // No live GetCompletedValue() here: the query itself blocks forever
+    // inside a wedged driver (run-F froze three threads on it), and this
+    // wait runs on guest threads that hold gpu_mutex via FenceWait callers'
+    // flush path. Completion is proven by the event below (SetEventOnCompletion
+    // on an already-retired fence signals immediately), device loss by the
+    // sampler's Halted() latch; the loop stays bounded by timeout_ms.
+    // Already-done fast path reads the sampler-mirrored value (<=250 ms
+    // stale, never ahead): a zero-timeout poll must still answer without
+    // touching the driver, and a stale-low answer only costs the event
+    // loop below, which returns at once for an already-retired fence.
+    if (FenceReached(CompletedValueLockFree(), value)) { return true; }
     if (timeout_ms == 0) { return false; }
 
     // The wait is cut into slices so a latched hang ends it at once instead of at
@@ -659,16 +671,12 @@ bool Device::WaitFor(std::uint64_t value, std::uint32_t timeout_ms) {
         }
         // Do not recycle an event that still has a pending completion callback.
         CloseHandle(ev);
-        // The fence may have passed between the timeout and this read.
-        const auto after = fence_->GetCompletedValue();
-        if (after == kFenceDeviceRemoved) {
-            NoteDeviceLost(DXGI_ERROR_DEVICE_REMOVED);
-            return false;
-        }
-        if (FenceReached(after, value)) { return true; }
-        // Sample the watch between slices: this reports the stall and latches a
-        // hang, which makes the next iteration return immediately.
-        (void)SampleHealth();
+        // Timeout slice: NO GetCompletedValue()/SampleHealth() probe here -
+        // both are live fence queries that block forever under a wedged
+        // driver, and this loop runs on threads that can hold gpu_mutex
+        // (run-H: owner=MemWrite). If the fence retired during the slice the
+        // next SetEventOnCompletion signals immediately; if the driver is
+        // gone the sampler's Halted() latch ends the wait within 250 ms.
         if (Halted()) {
             Log("fence %llu did not complete within %u ms (wait %lu): %s",
                 static_cast<unsigned long long>(value), timeout_ms,

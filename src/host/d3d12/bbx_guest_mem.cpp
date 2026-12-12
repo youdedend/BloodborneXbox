@@ -542,7 +542,7 @@ Status GuestMemory::Create(Device& device, Budget& budget, const GuestPlan& plan
         keep->charge = std::move(boot_upload); keep->upload = std::move(upload);
         keep->allocator = std::move(allocator); keep->list = std::move(list);
         owner_->RetireGuestRegion(visible_base_, kVisibleDescriptorCount, value, std::move(keep));
-        return owner_->DeviceLost() ? Status::kDeviceLost : Status::kUnavailable;
+        return owner_->Halted() ? Status::kDeviceLost : Status::kUnavailable;
     }
 
     // Keep the boot allocator and list in the pool so future async batches reuse them.
@@ -572,14 +572,14 @@ D3D12_GPU_DESCRIPTOR_HANDLE GuestMemory::TableHandle() {
 }
 
 Status GuestMemory::PrepareTable(std::uint32_t* slot) {
-    if (!owner_ || owner_->DeviceLost()) return Status::kDeviceLost;
-    *slot = versions_.Writable(owner_->CompletedValue(), owner_->DeviceLost());
+    if (!owner_ || owner_->Halted()) return Status::kDeviceLost;
+    *slot = versions_.Writable(owner_->CompletedValueLockFree(), owner_->Halted());
     if (*slot != GuestTableVersions::kUnavailable) return Status::kOk;
     // Bounded backpressure, never overwrite a recorded or in-flight table.
     if (flush_recorders_) flush_recorders_();
     if (versions_.HasRecorded()) return Status::kUnavailable;
     if (!WaitForRetirement(*owner_, versions_.LastFence())) return Status::kUnavailable;
-    *slot = versions_.Writable(owner_->CompletedValue(), owner_->DeviceLost());
+    *slot = versions_.Writable(owner_->CompletedValueLockFree(), owner_->Halted());
     return *slot == GuestTableVersions::kUnavailable ? Status::kUnavailable : Status::kOk;
 }
 
@@ -615,7 +615,7 @@ Status GuestMemory::DiscardSlab(std::uint32_t slab) {
     slabs_.erase(it);
     slab_footprints_[slab] = 0;
     slabs_resident_ = static_cast<std::uint32_t>(slabs_.size() + 1);
-    OnFrame(owner_->CompletedValue());
+    OnFrame(owner_->CompletedValueLockFree());
     return Status::kOk;
 }
 
@@ -627,7 +627,7 @@ D3D12_GPU_DESCRIPTOR_HANDLE GuestMemory::VisibleHandle(std::uint32_t index) cons
 
 Status GuestMemory::EnsureSlab(std::uint32_t slab) {
     if (!Ready() || slab >= kGuestSlabCount) return Status::kInvalidArgument;
-    if (owner_->DeviceLost()) return Status::kDeviceLost;
+    if (owner_->Halted()) return Status::kDeviceLost;
     if (slab == kGuestGuardSlab || slabs_.count(slab) != 0) return Status::kOk;  // the guard buffer is slab 0's
     // Note: Xbox Series S umd12ddi_arden.dll hits a driver DebugBreak (0x80000003)
     // inside UpdateTileMappings on D3D12_RESOURCE_DIMENSION_BUFFER reserved
@@ -667,9 +667,9 @@ std::string GuestMemory::Describe() const {
 }
 
 void GuestMemory::OnFrame(std::uint64_t completed) {
-    if (!owner_ || owner_->DeviceLost() || completed == kFenceDeviceRemoved) return;
+    if (!owner_ || owner_->Halted() || completed == kFenceDeviceRemoved) return;
     owner_->CollectGuestRegions();
-    retired_slabs_.Collect(completed, owner_->DeviceLost());
+    retired_slabs_.Collect(completed, owner_->Halted());
     if (pending_allocators_.empty()) return;
     std::size_t write = 0;
     for (std::size_t read = 0; read < pending_allocators_.size(); ++read) {
@@ -723,11 +723,11 @@ Status GuestMemory::ReserveUpload(std::size_t bytes, std::uint64_t* out_offset) 
         upload_slice_ = (upload_slice_ + 1u) % kUploadSlices;
         upload_slice_cursor_ = 0;
         const std::uint64_t wait_fence = upload_slice_fence_[upload_slice_];
-        if (wait_fence != 0 && owner_->CompletedValue() < wait_fence) {
+        if (wait_fence != 0 && owner_->CompletedValueLockFree() < wait_fence) {
             if (!owner_->WaitFor(wait_fence)) {
-                return owner_->DeviceLost() ? Status::kDeviceLost : Status::kUnavailable;
+                return owner_->Halted() ? Status::kDeviceLost : Status::kUnavailable;
             }
-            OnFrame(owner_->CompletedValue());
+            OnFrame(owner_->CompletedValueLockFree());
         }
     }
     *out_offset = static_cast<std::uint64_t>(upload_slice_) * kUploadSliceBytes + upload_slice_cursor_;
@@ -737,7 +737,7 @@ Status GuestMemory::ReserveUpload(std::size_t bytes, std::uint64_t* out_offset) 
 
 Status GuestMemory::BeginBatch() {
     if (batch_open_) return Status::kOk;
-    OnFrame(owner_->CompletedValue());
+    OnFrame(owner_->CompletedValueLockFree());
     ComPtr<ID3D12CommandAllocator> allocator;
     if (!free_allocators_.empty()) {
         allocator = std::move(free_allocators_.back());
@@ -829,7 +829,7 @@ Status GuestMemory::Flush() {
     const std::uint64_t fence = owner_->ExecuteAndSignal(lists, 1, meta);
     pending_allocators_.push_back(PendingAllocator{std::move(active_allocator_), fence});
     ++flushes_;
-    return owner_->DeviceLost() ? Status::kDeviceLost : Status::kOk;
+    return owner_->Halted() ? Status::kDeviceLost : Status::kOk;
 }
 
 Status GuestMemory::WriteGuest(const GuestPageTable& table, std::uint64_t va, const void* data, std::size_t bytes) {
@@ -964,7 +964,7 @@ Status GuestMemory::ReadGuest(const GuestPageTable& table, std::uint64_t va, voi
     }
     if (const Status flushed = Flush(); flushed != Status::kOk) return flushed;
     const std::uint64_t fence = owner_->SubmittedValue();
-    if (!owner_->WaitFor(fence)) return owner_->DeviceLost() ? Status::kDeviceLost : Status::kUnavailable;
+    if (!owner_->WaitFor(fence)) return owner_->Halted() ? Status::kDeviceLost : Status::kUnavailable;
 
     void* mapped = nullptr;
     const D3D12_RANGE read_range{0, bytes};

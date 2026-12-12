@@ -700,3 +700,46 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    PrewarmShaders USB-I/O stall) was a *different class* — our own I/O
    under gpu_mutex — already fixed by moving the cache read outside the
    lock (`d3d12_session.cpp` PrewarmShaders comment).
+   Run H result (log files `-3`, build `ba101bc`): **the 6,000 ms ceiling
+   held and the run set every record** — t=133.797 (2.1x every prior run),
+   beats continuous 1.297 to 133.531 with zero gaps >2 s (no storage wedge
+   this run), the Run G killer window (55-75 s) rode out clean
+   (gpu=idle, presents climbing 4/s), and the game reached the
+   **interactive main menu for the first time** (dvdroot menu .gfx loads,
+   scePadOpen, mouse camera, NP signaling, AJM x4 at 131.609), presents
+   2949 at ~59/s. Exact freeze point: `133.688 Present skipped; gpu_mutex
+   busy >25 ms (owner=MemWrite, skips=1)` -> `133.781 skips=2` ->
+   `133.797 flip #86 dump (guest CP alive)` -> **total silence** — no beat
+   at ~134.5, no telemetry at ~136, no watchdog kill at ~139.8, no
+   shutdown lines. Why nothing fired: ui-main kept pumping heartbeats
+   while skipping Presents behind MemWrite (item 4's silence verdict never
+   arms in a skip-spin), AND two sites documented as "atomic-only" still
+   probed the fence — the heartbeat builder's `DeviceLost()`
+   (main.cpp:721; device.h:189 ORs a live `GetCompletedValue()` whenever
+   the latch is unset) froze the beat thread at wedge onset, and watchdog
+   item 3's `DeviceLost()` (main.cpp:992) froze the watchdog itself.
+   ExecuteAndSignal/Signal likewise ran `SampleHealth()` (fence read) on
+   submit threads holding gpu_mutex — MemWrite's observed owner state.
+   Fix in this patch (fence reads gone from every non-sacrificial thread,
+   sampler at 250 ms remains the ONLY fence reader): ExecuteAndSignal/
+   Signal SampleHealth x4 removed; WaitFor's initial + per-slice queries
+   and its SampleHealth removed (event-bounded loop: completion proven by
+   SetEventOnCompletion, loss by the Halted latch, deadline by
+   timeout_ms); heartbeat/watchdog/health-line `DeviceLost()` ->
+   new `DeviceLostLockFree()`; LogFrameDiag, FenceWait fast+post-flush
+   paths, Present-tail reclamation, FormatSubmitRing(To) `CompletedValue()`
+   -> new `CompletedValueLockFree()` (sampler-mirrored, <=250 ms stale,
+   never ahead — conservative in every direction); bbx_guest_mem submit
+   path DeviceLost->Halted x10 and CompletedValue->LockFree x6;
+   WaitForRetirement template now reads Halted()+CompletedValueLockFree()
+   (test fake updated). Skip-spin blindness closed: `NoteOwner` stamps
+   held-since + MemWrite stage checkpoints (flush-c/flush-g/write) between
+   every call in its critical section; new watchdog item 4b kills when any
+   owner holds > threshold (same two-tier 3000/6000) with
+   owner+stage+held+skips in the kill line; MemWrite's lock wait reports
+   after 5 s with holder+stage (run-E rule) — the next run that dies here
+   names the exact hanging call. Known remaining fence-read site: the
+   swapchain gate (PresentDecision/DeviceLost at swapchain.cpp:352-353,
+   ui-main under gpu_mutex) — covered by item 4 silence + item 4b
+   held-time (owner=Present) rather than converted this patch.
+   §7 item5 (internal-storage split) still never run.
