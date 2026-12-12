@@ -272,6 +272,10 @@ private:
     // The watch's latch, mirrored as an atomic so `Halted()` is one load on the
     // hot path instead of a mutex on every draw.
     std::atomic<bool> watch_hung_{false};
+    // One submit-ring dump per stall episode: the console can die before the
+    // 700 ms latch's flush reaches disk (measured), so the window is captured
+    // at the 250 ms stall instead. Shared by both samplers; reset on recovery.
+    std::atomic<bool> stall_dumped_{false};
     std::atomic<bool> hang_cb_fired_{false};
     std::mutex hang_cb_mutex_;
     HangCallback hang_cb_ = nullptr;

@@ -711,6 +711,27 @@ GpuHealthSample Device::SampleHealth() {
     const std::uint64_t completed = FenceForReclamation(raw_completed);
     const GpuHealthSample sample =
         watch_.Sample(SteadyMs(), submitted_.load(std::memory_order_acquire), completed);
+    if (sample.health == GpuHealth::kStalled) {
+        // The console can die under ~1 s into a wedge (measured twice), before
+        // the 700 ms latch's flush reaches disk: capture the submit window at
+        // the 250 ms stall transition, while ordinary logging still survives.
+        if (!stall_dumped_.exchange(true, std::memory_order_acq_rel)) {
+            char detail[7400];  // room for the 64-entry submit-ring dump
+            char desc[256];
+            (void)watch_.FormatDescribeTo(desc, sizeof(desc), /*non_blocking=*/true);
+            const int head = std::snprintf(detail, sizeof(detail), "gpu stalled: %s\n", desc);
+            const std::size_t off = (head > 0 && static_cast<std::size_t>(head) < sizeof(detail))
+                                        ? static_cast<std::size_t>(head)
+                                        : 0;
+            if (off + 1 < sizeof(detail)) {
+                (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, completed,
+                                            /*non_blocking=*/true);
+            }
+            bbx::platform::LogMirroredBlock(detail);
+        }
+    } else if (sample.health == GpuHealth::kOk || sample.health == GpuHealth::kIdle) {
+        stall_dumped_.store(false, std::memory_order_release);
+    }
     if (sample.health == GpuHealth::kHung && !watch_hung_.exchange(true, std::memory_order_acq_rel)) {
         // Latch device_lost_ atomically *before* any logging or D3D12 call so
         // every thread stops submitting immediately.
@@ -779,6 +800,26 @@ GpuHealthSample Device::SampleHealthNonBlocking() {
     }
     const std::uint64_t completed = FenceForReclamation(raw_completed);
     const GpuHealthSample sample = watch_.SampleNonBlocking(SteadyMs(), submitted, completed);
+    if (sample.health == GpuHealth::kStalled) {
+        // Same one-shot stall dump as the locked sampler (shared flag): the
+        // present thread is the sampler that reliably runs during a wedge.
+        if (!stall_dumped_.exchange(true, std::memory_order_acq_rel)) {
+            char detail[7400];
+            char desc[256];
+            (void)watch_.FormatDescribeTo(desc, sizeof(desc), /*non_blocking=*/true);
+            const int head = std::snprintf(detail, sizeof(detail), "gpu stalled: %s\n", desc);
+            const std::size_t off = (head > 0 && static_cast<std::size_t>(head) < sizeof(detail))
+                                        ? static_cast<std::size_t>(head)
+                                        : 0;
+            if (off + 1 < sizeof(detail)) {
+                (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, completed,
+                                            /*non_blocking=*/true);
+            }
+            bbx::platform::LogMirroredBlock(detail);
+        }
+    } else if (sample.health == GpuHealth::kOk || sample.health == GpuHealth::kIdle) {
+        stall_dumped_.store(false, std::memory_order_release);
+    }
     if (sample.health == GpuHealth::kHung && !watch_hung_.exchange(true, std::memory_order_acq_rel)) {
         device_lost_.store(true, std::memory_order_release);
         removed_reason_ = kDeviceHung;

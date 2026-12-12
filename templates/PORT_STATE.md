@@ -565,3 +565,15 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    `code 1` exit with the full dump flushed even when the GPU wedges. The
    gate experiment (`skip_gpu_untile=1`) remains the split: freeze gone =
    untile dispatch convicted.
+   Run B result (gate=1 confirmed: `skip_gpu_untile=1` + `Dispatch()
+   suppressed` at t=72.9): wall MOVED — death at presents ≥1700 / t=96.4 s
+   (previous max 1652 / 85.5 s) — but the freeze PERSISTED (same terminal
+   pattern: flip stutter + cp zeros → silence, 0 latch lines, last heartbeat
+   `gpu=ok out=5`). Verdict: the untile dispatch **contributed** (wall +48
+   presents) but is **not the sole cause**; the upload/present neighborhood
+   stands. Recorder still lost the race (console died <700 ms in) →
+   **stall-time ring dump shipped**: one-shot 64-entry submit-window dump at
+   the 250 ms stall transition in both SampleHealth samplers (shared
+   `stall_dumped_`, reset on recovery) — the stall flag demonstrably reaches
+   disk right up to death (log-5/6 heartbeats), so the next freeze names the
+   wedge window even when the latch never fires.
