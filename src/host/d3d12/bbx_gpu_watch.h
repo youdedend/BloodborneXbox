@@ -26,14 +26,17 @@
 // fence. `submitted` is a monotonic count of submissions the CPU has handed to
 // the queue, `completed` the value the GPU has signalled. If `submitted` is
 // ahead of `completed` and `completed` has not moved for `hang_ms`, the queue is
-// wedged: not "slow", not "a big upload" - a submission older than a second and
-// a half that has produced no completion at all.
+// wedged: not "slow", not "a big upload" - a submission older than 700 ms
+// that has produced no completion at all.
 //
 // The thresholds are deliberately far apart (default 250 ms to *report* a stall,
-// 1500 ms to declare a hang) because the two answers are different: a stall is
+// 700 ms to declare a hang) because the two answers are different: a stall is
 // a diagnostic line ("this frame waited 380 ms on the GPU"), a hang latches the
 // device out and the process exits to protect the console. A legitimate
-// 300 ms GPU hitch is therefore a log line, not an exit.
+// 300 ms GPU hitch is therefore a log line, not an exit. 700 ms and not the
+// old 1500 ms: on-console the whole console dies ~1-1.5 s after a wedge begins
+// (two runs lost that race and died unflushed; one run won at 1500 ms) - the
+// latch has to flush the logs first.
 //
 // Device-free on purpose: `tests/gpu_watch_test.cpp` pins every transition on
 // the build machine with an injected clock, so the state machine that decides
@@ -79,7 +82,7 @@ struct GpuHealthConfig {
     // Outstanding work with no completion at all for this long is a hang. The
     // callers latch the device out on it (DXGI_ERROR_DEVICE_HUNG) and stop
     // submitting, which is what lets the watchdog exit cleanly.
-    std::uint64_t hang_ms = 1500;
+    std::uint64_t hang_ms = 700;
 };
 
 struct GpuHealthSample {
@@ -164,7 +167,7 @@ private:
     // Lock-free atomic shadow mirrored on every locked update and consulted by
     // SampleNonBlocking() / FormatDescribeTo(..., true) if `mutex_` is busy.
     std::atomic<std::uint64_t> atomic_stall_ms_{250};
-    std::atomic<std::uint64_t> atomic_hang_ms_{1500};
+    std::atomic<std::uint64_t> atomic_hang_ms_{700};
     std::atomic<bool> atomic_latched_{false};
     std::atomic<bool> atomic_have_sample_{false};
     std::atomic<std::uint64_t> atomic_quiet_since_ms_{0};

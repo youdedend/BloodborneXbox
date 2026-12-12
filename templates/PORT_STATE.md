@@ -554,3 +554,14 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    convicted → next split. NOTE: these logs are bbxbox (grep-proven strings in
    `xbox/platform/*`), not the reference — the reference-with-XStation-patch
    cycle (item 4) still awaits its own logs.
+   Update (run with `bbabff7`, gate=0 = protocol run 1): build confirmed
+   (`xbox caps: … skip_gpu_untile=0`), same wedge class — `gpu=stalled out=7,
+   ph=WaitGpuMutex`, logs stop t=85.516 / presents=1652, watchdog **never
+   fired** (0 hang lines): the console again died before the 1500 ms latch
+   could flush, so the 64-entry dump was never captured. Counter-move
+   shipped: **hang latch 1500→700 ms** (observed wedge→console-death windows
+   are ≤~1.5 s; 700 sits under them and above every benign stall — stall stays
+   250, present tripwire unchanged). Next run should end like run B: clean
+   `code 1` exit with the full dump flushed even when the GPU wedges. The
+   gate experiment (`skip_gpu_untile=1`) remains the split: freeze gone =
+   untile dispatch convicted.

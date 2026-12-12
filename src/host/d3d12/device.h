@@ -43,8 +43,9 @@ struct DeviceDesc {
     std::uint64_t limit_bytes = kGameModeLimit;
     // When an outstanding submission becomes a stall (a log line) and a hang (the
     // device is latched out and the process exits). The defaults are the
-    // console's: 250 ms is a hitch worth reporting, 1500 ms with no completion at
-    // all is a wedged queue.
+    // console's: 250 ms is a hitch worth reporting, 700 ms with no completion at
+    // all is a wedged queue (the console itself dies ~1-1.5 s into a wedge, so
+    // the latch must fire before that to flush logs and exit cleanly).
     GpuHealthConfig health{};
 };
 

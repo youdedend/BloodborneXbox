@@ -25,7 +25,7 @@ using bbx::d3d12::PresentGate;
 namespace {
 
 // The defaults the console runs with: a stall is a log line at 250 ms, a hang
-// latches at 1500 ms.
+// latches at 700 ms (before the console dies ~1-1.5 s into a wedge).
 GpuProgressWatch DefaultWatch() { return GpuProgressWatch{}; }
 
 }  // namespace
@@ -100,7 +100,9 @@ TEST(GpuWatchProgressRestartsTheSilenceClock) {
 }
 
 TEST(GpuWatchABackwardsClockDoesNotEraseAStall) {
-    GpuProgressWatch watch = DefaultWatch();
+    // Explicit 1500 ms hang: this test is about clock arithmetic, and with the
+    // 700 ms default a 1000 ms silence would already be a hang.
+    GpuProgressWatch watch(GpuHealthConfig{/*stall_ms=*/250, /*hang_ms=*/1500});
     (void)watch.Sample(0, 5, 4);
     const auto stalled = watch.Sample(1000, 5, 4);
     CHECK(stalled.health == GpuHealth::kStalled);
@@ -176,7 +178,7 @@ TEST(GpuWatchDescribeQuotesTheFenceAndTheThresholds) {
     const std::string line = watch.Describe();
     CHECK(line.find("fence 39/40") != std::string::npos);
     CHECK(line.find("stall 250") != std::string::npos);
-    CHECK(line.find("hang 1500") != std::string::npos);
+    CHECK(line.find("hang 700") != std::string::npos);
 }
 
 TEST(GpuFrameDiagWantsTheFirstFramesAndEveryBadOne) {
@@ -340,10 +342,10 @@ TEST(GpuWatchACompletedFenceAheadOfTheSubmissionIsNotAHang) {
     CHECK(watch.Sample(9000, 3, 7).health == GpuHealth::kIdle);
 }
 
-TEST(GpuWatchDefaultHangThresholdStaysTightAt1500Ms) {
+TEST(GpuWatchDefaultHangThresholdStaysTightAt700Ms) {
     GpuProgressWatch watch;
     CHECK_EQ(watch.config().stall_ms, std::uint64_t{250});
-    CHECK_EQ(watch.config().hang_ms, std::uint64_t{1500});
+    CHECK_EQ(watch.config().hang_ms, std::uint64_t{700});
 }
 
 TEST(GpuSubmitRingKeepsLast64InOrderAndMarksInFlight) {
