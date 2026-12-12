@@ -1177,8 +1177,13 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     }
     const bool frame_presented = impl.replay.LastFramePresented();
     const bool frame_paced = impl.replay.LastFramePaced();
+    // Breadcrumbs across the one window a freeze has died in with an idle GPU
+    // (log-7: ph=Present_OnFrame >=1.9 s, fence complete, no stall, no latch):
+    // the next heartbeat's ph must name WHICH step blocked, not the whole window.
+    impl.present_phase.store("Present_OnFrameDone", std::memory_order_relaxed);
     impl.gpu_mutex_owner.store("none", std::memory_order_relaxed);
     glk.unlock();
+    impl.present_phase.store("Present_Unlocked", std::memory_order_relaxed);
 
     // Three outcomes, not two: "the swapchain took it", "the swapchain still
     // owned every buffer" (pacing, normal at more than the refresh rate) and "the
@@ -1189,6 +1194,7 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
             ? (frame_paced ? d3d12::PresentOutcome::kPaced
                            : d3d12::PresentOutcome::kRefusedHung)
             : d3d12::PresentOutcome::kPresented;
+    impl.present_phase.store("Present_Diag", std::memory_order_relaxed);
     impl.LogFrameDiag(end_frame_ms, outcome);
     return presented;
 }

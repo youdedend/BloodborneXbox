@@ -724,7 +724,8 @@ public:
                       const int hb_n = std::snprintf(
                           hb_text, sizeof(hb_text),
                           "heartbeat: t=%llu ms presents=%llu ui_hb=%llu ms "
-                          "present_hb=%llu ms gpu=%s out=%llu lost=%d beat=%llu ph=%s",
+                          "present_hb=%llu ms gpu=%s out=%llu lost=%d beat=%llu "
+                          "ph=%s own=%s",
                           static_cast<unsigned long long>(bbx::platform::LogElapsedMs()),
                           static_cast<unsigned long long>(
                               g_present_count.load(std::memory_order_relaxed)),
@@ -735,7 +736,9 @@ public:
                           gpu_name, static_cast<unsigned long long>(gpu_out), gpu_lost,
                           static_cast<unsigned long long>(
                               g_deadman_beat.load(std::memory_order_relaxed)),
-                          g_session.gpu != nullptr ? g_session.gpu->PresentPhase() : "no-gpu");
+                          g_session.gpu != nullptr ? g_session.gpu->PresentPhase() : "no-gpu",
+                          g_session.gpu != nullptr ? g_session.gpu->GpuMutexOwner()
+                                                   : "no-gpu");
                       if (hb_n > 0) {
                           bbx::platform::LogHeartbeatDirect(hb_text);
                           bbx::platform::LogMessage(bbx::platform::Level::kInfo, "%s", hb_text);

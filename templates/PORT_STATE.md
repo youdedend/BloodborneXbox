@@ -577,3 +577,22 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    `stall_dumped_`, reset on recovery) — the stall flag demonstrably reaches
    disk right up to death (log-5/6 heartbeats), so the next freeze names the
    wedge window even when the latch never fires.
+   Run C result (log-7, gate still `skip_gpu_untile=1`, build with the
+   stall-time dump): the dump **proved itself** — one dump, at a benign boot
+   fence stall (fence 15/16, silent 253 ms, launcher nav), then reset
+   (exactly 1 in the log). Wall moved AGAIN: **presents 2906 / t=128 s**
+   (prior max 1700 / 96.4 s) — real game start (eboot t=90.035, menu steps
+   1–30, memory 1835 MiB, untile Dispatch still suppressed = gate held).
+   **Death signature is a different class:** `gpu=idle out=0`, fence
+   3344/3344 complete, zero stall/hang/latch lines — the UI thread stuck
+   ≥1.9 s at `ph=Present_OnFrame` (ui_hb=1876 ms at t=128.219), with
+   `Present skipped; gpu_mutex busy >25 ms (owner=MemWrite, skips=8)` at
+   t=126.188; last line = np poll t=129.891; logs mirror to USB
+   (`E:\XStation\…/bbxbox_logs/loader.log`). Verdict: **not the GPU-wedge
+   class** (the recorder correctly found no stall) — the terminal block is
+   CPU-side inside Present's post-EndFrame window `[Present_OnFrame →
+   LogFrameDiag]` with an idle GPU. Shipped: three breadcrumbs in that window
+   (`Present_OnFrameDone` after the OnFrame/Collect reclaims, `Present_Unlocked`
+   after the mutex release, `Present_Diag` before the frame-diag log write) +
+   heartbeat `own=<gpu_mutex_owner>` — the next run's last heartbeat names
+   the exact blocking step and the lock holder.
