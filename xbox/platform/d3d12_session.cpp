@@ -903,18 +903,20 @@ Hud D3d12Session::BuildReportHud() const {
 bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_upscale) {
     if (impl_ == nullptr || !impl_->ready) { return d3d12::Status::kUnavailable; }
     Impl& impl = *impl_;
-    if (impl.device.DeviceLost()) {
+    // Halted() = atomic latches only. DeviceLost() probes the fence (driver
+    // call) - under a wedged driver that froze ui-main on this very line in
+    // log-9; the gpu-sampler thread owns fence reads and sets the latches.
+    if (impl.device.Halted()) {
         // A removed device is reported once and never presented into again.
         LogDeviceRemoved(static_cast<long>(impl.device.RemovedReason()));
         impl.ready = false;
         impl.report.ready = false;
         impl.report.status = d3d12::Status::kDeviceLost;
-        // Mirrored and flushed: the caller terminates the process a few lines
-        // later (main.cpp's DrawFrame), and an unflushed line goes with it. The
-        // watch's own sentence is what says whether this was a hang or a driver
-        // fault, and how long the GPU had been quiet.
-        LogMirroredMessage(Level::kError, "d3d12: device removed; the HUD stops here (%s)",
-                           impl.device.DescribeHealth().c_str());
+        // Enqueued: the durable hang write already happened on the sampler
+        // thread (FireHangCallback flushes); a sync mirror write here would
+        // block ui-main on the exact line this path exists to report.
+        LogEnqueue(Level::kError, "d3d12: device removed; the HUD stops here (%s)",
+                   impl.device.DescribeHealth().c_str());
         return d3d12::Status::kDeviceLost;
     }
     impl.last_waitable_paced = false;
@@ -927,7 +929,9 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     if (!impl.swapchain.AcquireFrameSlot(16u)) {
         impl.last_waitable_paced = true;
         impl.present_phase.store("idle", std::memory_order_relaxed);
-        (void)impl.device.SampleHealth();
+        // No SampleHealth here: it reads the fence (driver call). Halted() is
+        // atomic; sampling lives on the gpu-sampler thread (log-9: the UI
+        // froze on this class of call after skip=4 at t=62.234).
         if (impl.device.Halted()) {
             return d3d12::Status::kDeviceLost;
         }
@@ -937,7 +941,7 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     if (!impl.device.WaitForFrameSlot(0u)) {
         impl.last_waitable_paced = true;
         impl.present_phase.store("idle", std::memory_order_relaxed);
-        (void)impl.device.SampleHealth();
+        // No fence-reading SampleHealth on this paced path either (see above).
         if (impl.device.Halted()) {
             return d3d12::Status::kDeviceLost;
         }
@@ -974,7 +978,12 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
                            static_cast<unsigned long long>(skips));
             }
             impl.present_phase.store("idle", std::memory_order_relaxed);
-            (void)impl.device.SampleHealth();
+            // NO SampleHealth on this line: it reads the fence (driver call),
+            // and log-9 froze ui-main here right after skip=4 (t=62.234) when
+            // the driver wedged - no further beats, no skips, no dump. The
+            // atomic Halted() check keeps this path driver-free so ui-main
+            // keeps looping (and the watchdog can still see it) while the
+            // gpu-sampler thread owns every fence read.
             if (impl.device.Halted()) {
                 return d3d12::Status::kDeviceLost;
             }
@@ -1314,7 +1323,11 @@ ConsoleCaps D3d12Session::Console() const {
 }
 
 bool D3d12Session::DeviceLost() const {
-    return impl_ != nullptr && (impl_->device.Halted() || impl_->device.DeviceLost());
+    // Atomic latch only: DeviceLost() also probes the fence (a driver call),
+    // and this funnels the heartbeat beat, the watchdog and the HUD - log-9
+    // froze the telemetry beat on that probe at t=62.3 (beats end 61.594).
+    // The sacrificial gpu-sampler thread owns every fence read.
+    return impl_ != nullptr && impl_->device.Halted();
 }
 
 bool D3d12Session::HasPendingGuestFrame() const {

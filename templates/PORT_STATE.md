@@ -643,3 +643,28 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    QueueMutex (blackout amplifier) and the storage-stack wedge origin —
    the mirror-off + dump-async changes remove OUR side; the never-run §7
    internal-storage experiment splits the rest.
+   Run F result (log files, build `9730dfa`): mirror gate confirmed
+   (`log mirror: runtime writes disabled` t=1.250) and the UI no longer
+   wedges in log writes — but a total freeze still landed at t≈62.3 with a
+   new, fully-mapped death: skips=2/3/4 at 62.078–62.234 (owner=MemWrite),
+   then **nothing from any protective thread** — heartbeat beats end at
+   61.594, the stall dump never fires, no watchdog kill line — while np
+   (pure userspace) still logs at 66.312. Root: **every protective thread
+   dies in the same driver call, `fence_->GetCompletedValue()`** — ui-main
+   in `SampleHealth()` right after skip=4 (session:977), the telemetry beat
+   in session `DeviceLost()` (line 721, before LogHeartbeatDirect), the
+   watchdog loop in item3's `PollHealthLockFree()` (so item4's atomic
+   check never ran → no kill), and telemetry's own poll. Under a wedged
+   D3D12 driver only driver-touching threads freeze; np survives — exactly
+   the log. Fix shipped: (a) session `DeviceLost()`/Present-entry checks →
+   atomic `Halted()` latches only (funnels heartbeat/watchdog/HUD at once);
+   (b) all three skip/paced Present paths drop `SampleHealth()` (fence
+   read) for the atomic `Halted()` check — ui-main stays driver-free and
+   keeps looping/beating through a wedge; (c) watchdog item3 and telemetry
+   polls → atomic latch checks only; (d) NEW sacrificial
+   `ScopedGpuSamplerThread` (250 ms) = the only non-submit thread allowed
+   to touch the fence — if the driver wedges it dies alone, beats + kill
+   + dead-man survive, and the kill line (or a resumed run after a
+   transient wedge) becomes reachable. The `OR` verdict in
+   `EvaluateUiPresentWatchdog` (ui OR present silent) guarantees the kill
+   still fires from pure GetTickCount state.

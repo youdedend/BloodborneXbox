@@ -768,14 +768,17 @@ public:
                       ::TerminateProcess(::GetCurrentProcess(), 1u);
                       std::_Exit(1);
                   }
-                  // Non-blocking fallback poll (primary polling lives in
-                  // ScopedWatchdogThread with zero mutex/WinRT/log calls).
-                  if (GuestActiveForWatchdog() && g_session.gpu != nullptr) {
-                      g_session.gpu->PollHealthLockFree();
-                      if (g_session.gpu->DeviceLost()) {
-                          EmergencyExitOnGpuHang(
-                              "watchdog: D3D12 GPU hung/lost while guest is running", nullptr);
-                      }
+                  // Fence polling lives ONLY on the sacrificial gpu-sampler
+                  // thread: PollHealthLockFree reads the fence (driver call)
+                  // and froze this thread mid-loop in log-9 - beats stopped at
+                  // 61.594 and the stall dump never fired. Halted()/DeviceLost()
+                  // are atomic latches now (d3d12_session.cpp), so this check
+                  // costs nothing and never touches the driver.
+                  if (GuestActiveForWatchdog() && g_session.gpu != nullptr &&
+                      g_session.gpu->DeviceLost()) {
+                      EmergencyExitOnGpuHang(
+                          "watchdog: GPU halt latch set (telemetry) while guest is running",
+                          nullptr);
                   }
                   if (telemetry_accum_ms >= telemetry_period_ms) {
                       telemetry_accum_ms = 0;
@@ -972,14 +975,16 @@ public:
                       EmergencyExitOnGpuHang(thrash_msg, nullptr);
                   }
 
-                  // 3. 100% lock-free gpu_watch fence progress poll (1,500 ms hang cap).
+                  // 3. Atomic halt-latch check ONLY. The old fence poll here
+                  // (PollHealthLockFree -> GetCompletedValue) is a driver call:
+                  // in log-9 it froze this very loop at t=62.3, so item 4 never
+                  // ran, no kill line was ever written, and the app sat frozen.
+                  // Fence sampling lives on the sacrificial gpu-sampler thread;
+                  // this loop must stay scheduler-and-driver-free forever.
                   if (guest_active && g_display_ready.load(std::memory_order_acquire) &&
-                      g_session.gpu != nullptr) {
-                      g_session.gpu->PollHealthLockFree();
-                      if (g_session.gpu->DeviceLost()) {
-                          EmergencyExitOnGpuHang(
-                              "watchdog: D3D12 GPU hung/lost while guest is running", nullptr);
-                      }
+                      g_session.gpu != nullptr && g_session.gpu->DeviceLost()) {
+                      EmergencyExitOnGpuHang(
+                          "watchdog: GPU halt latch set while guest is running", nullptr);
                   }
 
                   // 4. 100% lock-free UI heartbeat & present stall check.
@@ -1039,6 +1044,38 @@ public:
         stop_.store(true, std::memory_order_release);
         if (thread_.joinable()) thread_.join();
     }
+
+private:
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+// Sacrificial fence sampler: the ONLY thread that polls the D3D12 fence for
+// health (PollHealthLockFree -> GetCompletedValue, a driver call) and the
+// only non-submit thread that can fire the stall dump. If the driver wedges
+// (log-9, t~62.3), THIS thread freezes and nothing else does: heartbeat
+// beats, the watchdog kill check and the dead-man are driver-free by
+// construction (atomic latches only). While the system is healthy it keeps
+// the health caches fresh and fires stall dumps every 250 ms.
+class ScopedGpuSamplerThread {
+public:
+    ScopedGpuSamplerThread()
+        : thread_([this]() {
+              (void)pthread_setname_np(pthread_self(), "gpu-sampler");
+              while (!stop_.load(std::memory_order_acquire)) {
+                  if (g_session.gpu != nullptr) {
+                      g_session.gpu->PollHealthLockFree();
+                  }
+                  ::Sleep(250);
+              }
+          }) {}
+    ~ScopedGpuSamplerThread() { Stop(); }
+    void Stop() {
+        stop_.store(true, std::memory_order_release);
+        if (thread_.joinable()) thread_.join();
+    }
+    ScopedGpuSamplerThread(const ScopedGpuSamplerThread&) = delete;
+    ScopedGpuSamplerThread& operator=(const ScopedGpuSamplerThread&) = delete;
 
 private:
     std::atomic<bool> stop_{false};
@@ -4278,6 +4315,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         ScopedTelemetryThread telemetry;
         ScopedDeadManThread deadman_thread;
         ScopedWatchdogThread watchdog_thread;
+        ScopedGpuSamplerThread gpu_sampler;
         ScopedAcquireWatch acquire_watch;
 
         // Point 5: always use the CoreWindow stored in SetWindow, never re-fetching
@@ -5134,6 +5172,7 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         }
         LaunchReturnFrontendUri();
         acquire_watch.Stop();
+        gpu_sampler.Stop();
         watchdog_thread.Stop();
         deadman_thread.Stop();
         telemetry.Stop();
