@@ -589,12 +589,16 @@ TEST(GpuFrameDiagIncludesQueueMutexAndRawDxgiSplit) {
           std::string::npos);
 }
 
-TEST(EvaluateUiPresentWatchdogIdleCeiling3500Ms) {
+TEST(EvaluateUiPresentWatchdogIdleCeiling) {
     using bbx::d3d12::EvaluateUiPresentWatchdog;
 
-    // Hard 3,500 ms console-protection ceiling when GPU is idle:
-    // 3,500 ms is allowed; 3,501 ms (and the live 3,656 ms stall seen when
-    // PrewarmShaders held gpu_mutex across USB I/O) MUST trip cleanly.
+    // The evaluator is threshold-agnostic; the policy lives in main.cpp:
+    // busy GPU = 3,000 ms (fast-die wedge class), GPU idle = 6,000 ms
+    // (raised from 3,500 with run-D/G evidence: idle compositor stalls
+    // recover at 3.6-4.1 s and the old ceiling killed at the recovery
+    // edge). This test pins the boundary math at a 3,500 ms threshold:
+    // at the ceiling is allowed; one millisecond over MUST trip cleanly
+    // (the class first seen live as the 3,656 ms PrewarmShaders stall).
     const auto at_ceiling = EvaluateUiPresentWatchdog(46000, 46000, 42500, 10000, 3500);
     CHECK(!at_ceiling.stalled);
     CHECK(at_ceiling.present_silent_ms == 3500u);

@@ -1002,16 +1002,24 @@ public:
                           g_last_ui_heartbeat_ms.load(std::memory_order_acquire);
                       const std::uint64_t last_pres =
                           g_last_present_tick_ms.load(std::memory_order_acquire);
-                      // Hard 3,500 ms watchdog ceiling (never 10,000 ms): Present()
-                      // now returns immediately via try_lock_for(25ms) when a guest
-                      // thread holds gpu_mutex, so ui-main keeps ticking its heartbeat
-                      // during cold PSO compiles while any real hang terminates cleanly
-                      // with exit code 1 before freezing Xbox OS.
+                      // Ceiling policy, two tiers. Busy GPU (real wedge class,
+                      // runs A-C): 3,000 ms - those killed the console in
+                      // <=1.5 s, so die fast and flush. GPU IDLE: 6,000 ms -
+                      // the idle stalls are the compositor class (log-2:
+                      // raw DXGI Present blocked >=3.5 s with fence
+                      // 2857/2857 complete, DO_NOT_WAIT already set, no
+                      // timeout API exists for a kernel-stuck Present) and
+                      // they measurably RECOVER at 3.6-4.1 s (run D's system
+                      // logged at +4.1 s; log-2's storage was alive at 65.5)
+                      // - the old 3,500 ms killed exactly at the recovery
+                      // edge, turning a survivable console hiccup into an app
+                      // death. 6,000 covers the measured recovery with grace
+                      // and stays 4 s under the 10 s Dev-Mode danger (Q64).
                       std::uint64_t threshold_ms = bbx::d3d12::kUiPresentWatchdogMs;
                       if (g_session.gpu != nullptr &&
                           g_session.gpu->HealthLockFree() == bbx::d3d12::GpuHealth::kIdle &&
                           g_session.gpu->LastOutstandingLockFree() == 0) {
-                          threshold_ms = 3500;
+                          threshold_ms = 6000;
                       }
                       const bbx::d3d12::UiPresentWatchdogVerdict v =
                           bbx::d3d12::EvaluateUiPresentWatchdog(now_ms, last_hb, last_pres,

@@ -444,9 +444,15 @@ if "unlock_gpu_mutex(" not in gfx or "relock_gpu_mutex(" not in gfx:
     print("GuestGraphics::EnsureGraphicsPso must release gpu_mutex around CreateGraphicsPipelineState", file=sys.stderr)
     sys.exit(1)
 
-# 4. Hard 3,500 ms console-protection watchdog ceiling must stay intact.
-if "threshold_ms = 3500;" not in main or "threshold_ms = 10000" in main:
-    print("Watchdog ceiling in xbox/platform/main.cpp must remain 3,500 ms", file=sys.stderr)
+# 4. Console-protection watchdog ceiling, two tiers, never 10,000 ms:
+#    busy GPU = kUiPresentWatchdogMs (3,000, the fast-die wedge class);
+#    GPU idle = 6,000 ms (raised from 3,500 on 2026-12-12 with run-D/G
+#    evidence: idle compositor stalls measurably recover at 3.6-4.1 s and
+#    the old ceiling killed at the recovery edge - log-2 kill line at
+#    65.500 vs storage already alive at 65.5). Must stay under the 10 s
+#    Dev-Mode danger (Q64).
+if "threshold_ms = 6000;" not in main or "threshold_ms = 10000" in main:
+    print("Watchdog idle ceiling in xbox/platform/main.cpp must remain 6,000 ms (never 10,000)", file=sys.stderr)
     sys.exit(1)
 
 # 5. Landmine #62/#63 & ui_loop instrumentation invariants.

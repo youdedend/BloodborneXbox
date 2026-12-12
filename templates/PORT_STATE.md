@@ -668,3 +668,35 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    transient wedge) becomes reachable. The `OR` verdict in
    `EvaluateUiPresentWatchdog` (ui OR present silent) guarantees the kill
    still fires from pure GetTickCount state.
+   Run G result (log files `-2`, build `025d9ce`): **the protection chain
+   worked end-to-end** — driver-free watchdog fired at t=65.500 with a
+   COMPLETE kill record (`UI/present stalled >3500 ms, ui_silent=3530,
+   present_silent=3546, presents=2550, ui_loop=DrawFrame_Present,
+   present_phase=EndFrame_DxgiPresent, gpu_mutex=Present; terminating
+   (code 1)` + `gpu watch: idle, fence 2857/2857 (0 outstanding)` + ring),
+   landed via the heartbeat direct sink (loader's copy was lost to the
+   storage wedge — the double-sink saved the only full record). Freeze
+   point pinned to its final form: **the raw `swapchain_->Present()` kernel
+   call blocked >=3.5 s with the GPU 100% idle** — compositor/WDDM class
+   (Q90/#57), triggered at the game's video-load moment (AJM creates
+   60.844, flip gaps 110–463 ms, wedge ~61.96), DO_NOT_WAIT already set,
+   no timeout API exists for a kernel-stuck Present. Beats ran to 61.469
+   (storage-wedged at ~62.4, NOT driver-fenced — the run-F fix held), np
+   to 62.032, storage alive again by 65.5. Measured recovery of this
+   stall class = 3.6–4.1 s (run D logged at +4.1 s; this run's storage
+   alive at 65.5) → **the old 3,500 ms idle ceiling killed at the
+   recovery edge**. Fix shipped: idle-tier ceiling 3,500 → 6,000 ms (busy
+   GPU tier stays 3,000; 6 s covers measured recovery and sits 4 s under
+   the 10 s Dev-Mode danger, Q64). Non-fix framing: the console-side
+   compositor stall at the video-load moment remains the root event
+   (internal-storage split still never run); this change lets the
+   recoverable class recover so the run continues into gameplay.
+   Guard updated in the same commit: `local_precheck.sh` rule 4 now pins
+   the two-tier policy (`threshold_ms = 6000;`, never 10000) with the
+   evidence in-line; `gpu_watch_test` renamed to
+   `EvaluateUiPresentWatchdogIdleCeiling` (the evaluator is
+   threshold-agnostic — the test pins boundary math; the policy literal
+   lives in main.cpp). The guard's original citation (3,656 ms
+   PrewarmShaders USB-I/O stall) was a *different class* — our own I/O
+   under gpu_mutex — already fixed by moving the cache read outside the
+   lock (`d3d12_session.cpp` PrewarmShaders comment).
