@@ -384,7 +384,34 @@ Status Swapchain::Present(bool vsync) {
         // Never hold this lock across logging or Device::NoteDeviceLost().
         std::unique_lock<std::mutex> qlk;
         const auto t0 = std::chrono::steady_clock::now();
-        if (device_ != nullptr) { qlk = std::unique_lock<std::mutex>(device_->QueueMutex()); }
+        if (device_ != nullptr) {
+            // std::mutex has no timed lock: poll try_lock at 1 ms up to 5 s.
+            // Dirty bypass (log-8/9 class): a holder wedged inside a stalled
+            // driver call would block ui-main here unbounded - this lock is
+            // also held across the raw DXGI Present (the 946 ms blackout).
+            // Skip the flip after 5 s: paced semantics, counted, not an error
+            // - and never touch the queue unlocked.
+            bool queue_locked = false;
+            for (int waited_ms = 0; waited_ms <= 5000; ++waited_ms) {
+                if (device_->QueueMutex().try_lock()) {
+                    queue_locked = true;
+                    qlk = std::unique_lock<std::mutex>(device_->QueueMutex(),
+                                                       std::adopt_lock);
+                    break;
+                }
+                if (waited_ms == 5000) break;
+                ::Sleep(1);
+            }
+            if (!queue_locked) {
+                last_queue_mutex_wait_ms_ += 5000;
+                ++skipped_;
+                last_present_paced_ = true;
+                bbx::platform::LogMessage(
+                    bbx::platform::Level::kInfo,
+                    "d3d12: Present skipped; QueueMutex busy >5000 ms (this flip only)");
+                return kDxgiWasStillDrawing;
+            }
+        }
         const auto t1 = std::chrono::steady_clock::now();
         const HRESULT res = swapchain_->Present(si, fl);
         const auto t2 = std::chrono::steady_clock::now();

@@ -619,3 +619,27 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    USB/WDDM system stall at 64.5–68.7 s (946 ms raw DXGI call + hb beats
    64.500→67.188) — §7.5 internal-storage run is now the decisive split and
    has still never been executed.
+   Run E result (log-9, build `5e67b07`): `LogEnqueue` held (no watchdog
+   kill, frame path clean) but the freeze moved earlier and went total:
+   last lines = heartbeat `t=62313 ph=EndFrame_DxgiPresent own=Present` →
+   `Present skipped; gpu_mutex busy (owner=MemWrite, skips=8)` t=62.641 →
+   **stall dump header on disk, then silence on every thread** (hb direct
+   writes, np, and the 3 s watchdog's kill line never appeared). Cause
+   chain: fence silent from ~62.39 (`call_present_timed` holds QueueMutex
+   across the raw DXGI Present) → MemWrite blocked in its flush holding
+   gpu_mutex (the skips) → the UI's Present-skip path called the LOCKED
+   `SampleHealth()` → **dump fired on the UI thread** → `WriteRaw` reached
+   loader.log then died at the errors flush = the storage stack itself
+   wedged (the watchdog thread can equally block in the NonBlocking dump —
+   hence log-9 has no kill line at all). Fix shipped: (a) all stall/hang
+   dump sites + device-lost lines → `LogEnqueueBlock`/`LogEnqueue` (the
+   sync dump's durability is disproven — it died mid-write in log-9);
+   (b) runtime USB mirror OFF by default (`xbox.log_mirror=1` re-enables;
+   boot banners remain) so our writes stop sharing the game's USB device;
+   (c) `QueueMutex` wait in `call_present_timed` bounded at 5 s → skips the
+   flip as paced (never touches the queue unlocked) + ring log line;
+   (d) the emergency kill line now also lands in heartbeat.log (own handle)
+   before the halt flag is set. Still open: the 946 ms raw DXGI call under
+   QueueMutex (blackout amplifier) and the storage-stack wedge origin —
+   the mirror-off + dump-async changes remove OUR side; the never-run §7
+   internal-storage experiment splits the rest.

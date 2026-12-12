@@ -714,7 +714,12 @@ GpuHealthSample Device::SampleHealth() {
     if (sample.health == GpuHealth::kStalled) {
         // The console can die under ~1 s into a wedge (measured twice), before
         // the 700 ms latch's flush reaches disk: capture the submit window at
-        // the 250 ms stall transition, while ordinary logging still survives.
+        // the 250 ms stall transition. Enqueue-only: this locked sampler runs
+        // on ui-main and guest submit threads, and the synchronous mirror write
+        // behind LogMirroredBlock is what wedged the UI in log-8 (3 s watchdog
+        // kill at ph=Present_Diag) and died mid-write in log-9. The ring
+        // consumer flushes when storage breathes; a full ring drops instead of
+        // blocking the caller.
         if (!stall_dumped_.exchange(true, std::memory_order_acq_rel)) {
             char detail[7400];  // room for the 64-entry submit-ring dump
             char desc[256];
@@ -727,7 +732,7 @@ GpuHealthSample Device::SampleHealth() {
                 (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, completed,
                                             /*non_blocking=*/true);
             }
-            bbx::platform::LogMirroredBlock(detail);
+            bbx::platform::LogEnqueueBlock(detail);
         }
     } else if (sample.health == GpuHealth::kOk || sample.health == GpuHealth::kIdle) {
         stall_dumped_.store(false, std::memory_order_release);
@@ -753,8 +758,10 @@ GpuHealthSample Device::SampleHealth() {
         // without touching a wedged driver or waiting on guest threads).
         FireHangCallback(detail);
         // If the callback returned (e.g. launcher-only before guest launch),
-        // mirror the full hang description and 8-entry submit ring into errors.log.
-        bbx::platform::LogMirroredBlock(detail);
+        // enqueue the full hang description and submit ring: FireHangCallback
+        // already did the durable LocalState flush, and a sync mirror write
+        // here would block whichever thread detected the hang (log-9 class).
+        bbx::platform::LogEnqueueBlock(detail);
     }
     return sample;
 }
@@ -801,8 +808,11 @@ GpuHealthSample Device::SampleHealthNonBlocking() {
     const std::uint64_t completed = FenceForReclamation(raw_completed);
     const GpuHealthSample sample = watch_.SampleNonBlocking(SteadyMs(), submitted, completed);
     if (sample.health == GpuHealth::kStalled) {
-        // Same one-shot stall dump as the locked sampler (shared flag): the
-        // present thread is the sampler that reliably runs during a wedge.
+        // Same one-shot stall dump as the locked sampler (shared flag), fired
+        // from the background pollers (telemetry 250 ms, watchdog). Enqueue-only
+        // for the same reason as the locked site: this call runs on the
+        // watchdog thread too, and a sync write there suppresses the very kill
+        // line that explains the freeze (log-9: no watchdog line at all).
         if (!stall_dumped_.exchange(true, std::memory_order_acq_rel)) {
             char detail[7400];
             char desc[256];
@@ -815,7 +825,7 @@ GpuHealthSample Device::SampleHealthNonBlocking() {
                 (void)submit_ring_.FormatTo(detail + off, sizeof(detail) - off, completed,
                                             /*non_blocking=*/true);
             }
-            bbx::platform::LogMirroredBlock(detail);
+            bbx::platform::LogEnqueueBlock(detail);
         }
     } else if (sample.health == GpuHealth::kOk || sample.health == GpuHealth::kIdle) {
         stall_dumped_.store(false, std::memory_order_release);
@@ -872,11 +882,14 @@ void Device::NoteDeviceLost(HRESULT hr) {
     FireHangCallback(detail);
     HRESULT reason = S_OK;
     if (device_) { reason = device_->GetDeviceRemovedReason(); }
-    bbx::platform::LogMirroredMessage(
+    // Enqueue-only: FireHangCallback above already did the durable flush (and
+    // terminates when the guest is running); these lines only run launcher-side
+    // and must not block whichever thread observed the loss (log-9 class).
+    bbx::platform::LogEnqueue(
         bbx::platform::Level::kError,
         "device lost: 0x%08lX (removed reason 0x%08lX); the title must be restarted",
         static_cast<unsigned long>(hr), static_cast<unsigned long>(reason));
-    bbx::platform::LogMirroredBlock(detail);
+    bbx::platform::LogEnqueueBlock(detail);
 }
 
 std::string Device::DescribeMemory() const { return budget_->Describe(); }

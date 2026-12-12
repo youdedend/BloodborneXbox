@@ -62,6 +62,10 @@ std::atomic<bool> g_installed{false};
 // stream is a `CreateFileW` stream, which the AppContainer refuses there.
 std::atomic<int> g_mirror{-1};         // <dump>\bbxbox_logs\loader.log, appended
 std::atomic<int> g_mirror_errors{-1};  // <dump>\bbxbox_logs\errors.log, appended
+// Runtime mirror writes (xbox.log_mirror, default OFF): the mirror shares the
+// USB device the game streams its dump from; log-8's UI froze inside one of
+// these writes. Boot banners in LogOpen still run (t < 1 s, drive idle).
+std::atomic<bool> g_mirror_enabled{false};
 std::atomic<int> g_crash{-1};          // <dump>\bbxbox_logs\crash.log, appended
 std::mutex g_mirror_mu; // serialises the mirrors, never held across a fault path
 char g_crumb[160] = {}; // the last thing the backend was doing
@@ -187,7 +191,8 @@ void DrainAsyncRingToLocalOnce() {
 void WriteRaw(const char* text, bool also_errors = false, bool to_debugger = true) {
     WriteAndFlush(g_file, text);
     if (also_errors) WriteAndFlush(g_errors, text);
-    if (g_mirror >= 0 || (also_errors && g_mirror_errors >= 0)) {
+    if (g_mirror_enabled.load(std::memory_order_acquire) &&
+        (g_mirror >= 0 || (also_errors && g_mirror_errors >= 0))) {
         std::unique_lock<std::mutex> lock(g_mirror_mu, std::try_to_lock_t());
         if (lock.owns_lock()) {
             WriteAndFlush(g_mirror, text);
@@ -732,6 +737,10 @@ void LogSetGuestCoreMask(std::uint64_t mask) {
 
 std::uint64_t LogGuestCoreMask() {
     return g_guest_core_mask.load(std::memory_order_acquire);
+}
+
+void LogSetMirrorEnabled(bool enabled) {
+    g_mirror_enabled.store(enabled, std::memory_order_release);
 }
 
 void LogSetAsyncMode(bool enabled) {

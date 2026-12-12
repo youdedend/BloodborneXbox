@@ -295,8 +295,10 @@ void EmergencyExitOnGpuHang(const char* reason, const char* detail) {
         }
         return;
     }
-    bbx::platform::LogEmergencyHalt();
-
+    // LogEmergencyHalt() moves below: LogHeartbeatDirect refuses to write once
+    // the halt flag is set, and heartbeat.log (own handle, no mirror, no
+    // g_mutex) is the one sink that survived every freeze so far - log-9's
+    // kill line never reached ANY file.
     char block[4096];
     const unsigned long long ms = static_cast<unsigned long long>(bbx::platform::LogElapsedMs());
     const char* ui_loop = g_ui_loop_phase.load(std::memory_order_acquire);
@@ -335,6 +337,10 @@ void EmergencyExitOnGpuHang(const char* reason, const char* detail) {
         }
     }
     (void)off;
+    // Second sink first (own file handle, refuses nothing but the halt flag
+    // itself), then halt the rest of logging, then the emergency flushes.
+    bbx::platform::LogHeartbeatDirect(block);
+    bbx::platform::LogEmergencyHalt();
     // Always flush LocalState first; then mirror to USB (`loader.log`,
     // `errors.log`, and `crash.log`) under `try_to_lock(g_mirror_mu)`. Even if a
     // removable drive stalls inside `FlushFileBuffers`, the Core-0 TIME_CRITICAL
@@ -3742,6 +3748,15 @@ void LoadSettings() {
         bbx::platform::IniGet(g_session.ini, "xbox.io_read_mb_per_s", "0"), 0, 0, 400);
     g_session.model.skip_gpu_untile = ParseIntClamped(
         bbx::platform::IniGet(g_session.ini, "xbox.skip_gpu_untile", "0"), 0, 0, 1);
+    // Runtime USB mirror OFF by default: mirrored writes land on the same USB
+    // device the game streams its dump from (log-8's UI froze inside one).
+    // LocalState is the log home; xbox.log_mirror=1 restores the mirror.
+    const int log_mirror = ParseIntClamped(
+        bbx::platform::IniGet(g_session.ini, "xbox.log_mirror", "0"), 0, 0, 1);
+    bbx::platform::LogSetMirrorEnabled(log_mirror != 0);
+    LogMessage(bbx::platform::Level::kInfo, "log mirror: runtime writes %s (xbox.log_mirror=%d)",
+               log_mirror != 0 ? "ENABLED to <dump>\\bbxbox_logs" : "disabled (LocalState only)",
+               log_mirror);
     ApplyXboxResourceCaps(/*pin_caller_as_ui=*/true, /*log_result=*/true);
 
     // Honor per-launch protocol overrides (`bbxbox:?cmd=... --fps=60 --res=900p`).

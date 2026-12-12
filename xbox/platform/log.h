@@ -62,6 +62,12 @@ void LogMirroredBlock(const char* text);
 void LogEnqueue(Level level, const char* format, ...);
 void LogEnqueueBlock(const char* text);
 
+// Runtime USB-mirror gate (xbox.log_mirror, default 0 = OFF). Every mirrored
+// write lands in <dump>\bbxbox_logs on the same USB device the game reads its
+// dump from; log-8's UI wedge died inside one of those writes. LocalState is
+// the log home. Boot-time mirror banners in LogOpen are unaffected.
+void LogSetMirrorEnabled(bool enabled);
+
 // Emergency hang/watchdog exit helpers: zero `g_mutex`, zero heap allocation,
 // zero `OutputDebugStringA`, single `WriteFile` + `FlushFileBuffers` per handle.
 // `LogEmergencyHalt()` stops all non-emergency log writes from other threads so
