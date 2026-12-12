@@ -1459,6 +1459,11 @@ std::uint64_t D3d12Session::LastOutstandingLockFree() const {
     return impl_->device.LastOutstandingLockFree();
 }
 
+bool D3d12Session::DeviceLostLockFree() const {
+    if (impl_ == nullptr) { return false; }
+    return impl_->device.DeviceLostLockFree();
+}
+
 const char* D3d12Session::PresentPhase() const {
     if (impl_ == nullptr) { return "no-impl"; }
     return impl_->present_phase.load(std::memory_order_relaxed);

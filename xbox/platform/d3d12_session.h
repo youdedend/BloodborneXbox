@@ -130,6 +130,10 @@ public:
     // the HIGHEST-priority watchdog without touching any mutex.
     [[nodiscard]] bbx::d3d12::GpuHealth HealthLockFree() const;
     [[nodiscard]] std::uint64_t LastOutstandingLockFree() const;
+    // device_lost_ latch only - never probes the fence (DeviceLost() does,
+    // and blocks forever under a wedged driver; heartbeat/watchdog/health
+    // threads must use this instead).
+    [[nodiscard]] bool DeviceLostLockFree() const;
     [[nodiscard]] const char* PresentPhase() const;
     [[nodiscard]] const char* GpuMutexOwner() const;
     // Skip-spin diagnostics for the watchdog: when the current owner acquired
