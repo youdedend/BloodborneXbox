@@ -2381,10 +2381,13 @@ private:
         // cap lands exactly where `break` lands (the merge block) with the
         // phi variables at their last values: defined HLSL, no hang. The
         // counter name is keyed by the merge-block id, unique per function.
+        // `uint`, not bare `unsigned`: DXC 1.10 rejects `unsigned <ident>` in
+        // this position with "'unspecified' cannot be signed or unsigned",
+        // and `uint` is what the rest of the emitted dialect spells it.
         constexpr unsigned kLoopIterCap = 1u << 24;
         char loop_stmt[128];
         std::snprintf(loop_stmt, sizeof(loop_stmt),
-                      "[loop] for (unsigned _bbx_i%u = 0; _bbx_i%u < %uu; ++_bbx_i%u) {",
+                      "[loop] for (uint _bbx_i%u = 0; _bbx_i%u < %uu; ++_bbx_i%u) {",
                       m, m, kLoopIterCap, m);
         line(loop_stmt);
         open_scope();
