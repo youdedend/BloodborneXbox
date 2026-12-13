@@ -828,3 +828,16 @@ TUs / audit clean. No per-draw locks, no synchronous GPU flushes, no
 debug-only overhead added; the only new hot-path work is one relaxed
 atomic per log batch (size cap) and one pointer-keyed slot probe per
 warn/error line, both before formatting.
+
+**Gate outcome:** host precheck PASS locally (500 cases, syntax 21 TUs,
+audit clean). CI caught one real defect the local gate cannot see (no DXC
+on the sandbox): DXC 1.10 rejects bare `unsigned <ident>` in a for-init
+with `'unspecified' cannot be signed or unsigned` — the loop counter is
+now spelled `uint` (hlsl.cpp:2390), the dialect's own spelling; the
+prebake self-test's cloth fixture compiles under `-WX` again (30,836
+bytes, digest 8d1633dc…). The self-test also used to swallow Build's
+reason on an empty object — it now prints it and carries it as a
+`::error` annotation (bbx_bake_cache.cpp:1323-1331), which is how the
+DXC message became readable at all. CI 49072895047 GREEN; release
+`Xbox-Pre-release-20261213-345388a` (bbxbox-XboxSeriesXS-UWP.zip).
+Commits: 202549b (safeguards), 97e550d (annotation), 345388a (uint).
