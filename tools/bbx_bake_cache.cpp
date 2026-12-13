@@ -1321,7 +1321,15 @@ int SelfTest(const Options& options) {
         }
         if (have_compiler) {
             if (built.object.empty()) {
-                ++failures;  // Build already said why
+                // Build set `reason` but never printed it, and the job log is
+                // not always retrievable afterwards - carry the reason as an
+                // annotation so the failing compile names itself.
+                std::fprintf(stderr, "  FAIL %-8s %s\n", c.name, built.reason.c_str());
+                if (std::getenv("GITHUB_ACTIONS") != nullptr) {
+                    std::printf("::error title=prebake %s::%s\n", c.name,
+                                built.reason.c_str());
+                }
+                ++failures;
                 continue;
             }
             compiled.push_back(std::move(built));
