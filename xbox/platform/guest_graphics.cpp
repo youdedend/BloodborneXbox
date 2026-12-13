@@ -4562,4 +4562,27 @@ void GuestGraphics::OnFrame(std::uint64_t completed) {
     impl_->completed = completed;
 }
 
+std::size_t GuestGraphics::TrimPsoToFloor(std::uint64_t floor) {
+    if (impl_ == nullptr || impl_->psos == nullptr) return 0;
+    const std::uint64_t live = impl_->psos->Stats().live_bytes;
+    if (live <= floor) return 0;
+    const std::uint64_t retire_fence =
+        impl_->device != nullptr ? impl_->device->SubmittedValue() : 0;
+    std::size_t trimmed = 0;
+    for (const PsoKey& evicted : impl_->psos->Trim(live - floor)) {
+        const PsoMapKey key{evicted.lo, evicted.hi};
+        if (const auto it = impl_->pso_objects.find(key); it != impl_->pso_objects.end()) {
+            if (impl_->batch_open) {
+                impl_->batch_retired_psos.push_back(it->second);
+            } else {
+                impl_->retired_psos.push_back({it->second, retire_fence});
+            }
+            impl_->pso_objects.erase(it);
+            ++impl_->counts.evicted_psos;
+            ++trimmed;
+        }
+    }
+    return trimmed;
+}
+
 }  // namespace bbx::platform

@@ -1248,6 +1248,29 @@ bbx::d3d12::Status D3d12Session::Present(const Hud& hud, bool vsync, bool sharp_
     impl.guest_memory.OnFrame(completed);
     impl.guest_compute.OnFrame(completed);
     impl.guest_graphics.OnFrame(completed);
+    // Frame-boundary budget pressure response (the ~85% watermark, and the
+    // pager's first real caller): when ShouldPage()'s hysteresis fires, evict
+    // an LRU slice of each PSO cache this frame through the same fence-
+    // retirement path OnFrame uses - PSOs recompile on demand, so eviction is
+    // free of correctness cost, and the slice is bounded so this never waits.
+    // Allocations past the cap still fail fast with a reason (never an OOM
+    // hang); the alarm line is rate-limited to one per 5 s.
+    if (impl.device.Memory().ShouldPage()) {
+        // Floor at a quarter of the shader-tools budget: one pass converges
+        // there and later frames are no-ops, so pressure cannot thrash the
+        // cache into a rebuild storm.
+        const std::uint64_t pso_floor =
+            impl.device.Memory().cap(d3d12::Owner::kShaderTools) / 4;
+        const std::size_t pso_trimmed = impl.guest_compute.TrimPsoToFloor(pso_floor) +
+                                        impl.guest_graphics.TrimPsoToFloor(pso_floor);
+        static std::uint64_t last_pressure_ms = 0;
+        const std::uint64_t now_ms = ::GetTickCount64();
+        if (now_ms - last_pressure_ms >= 5000) {
+            last_pressure_ms = now_ms;
+            LogEnqueue(Level::kWarn, "budget pressure: %s, pso_trimmed=%zu",
+                       impl.device.Memory().Describe().c_str(), pso_trimmed);
+        }
+    }
     if (impl.guest_arena != nullptr) {
         (void)impl.guest_arena->Collect(completed);
     }

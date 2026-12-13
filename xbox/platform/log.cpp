@@ -84,8 +84,81 @@ char g_veh_source[64] = "not installed";
 
 int MirrorError() { return hostfs::LastError(); }
 
+// ---- console-freeze safeguards ------------------------------------------------
+// (1) Per-file size cap: the startup rotation only renames loader.log to
+// loader.prev.log, so one pathological run could grow a LocalState file
+// without bound. 32 MiB per runtime file (loader/errors/heartbeat); the
+// thread whose write crosses the limit writes one final notice, every later
+// write for that handle is dropped. Crash reports and kill lines are written
+// through the same handles, but the cap is only ever reached by a run that
+// outlives any diagnostic value.
+constexpr std::uint64_t kLogFileMaxBytes = 32ull << 20;
+std::atomic<std::uint64_t> g_file_bytes{0};
+std::atomic<std::uint64_t> g_errors_bytes{0};
+std::atomic<std::uint64_t> g_heartbeat_bytes{0};
+
+// Returns false once this handle has used its byte budget. Single relaxed
+// fetch_add per write batch (the async worker batches lines, so this is
+// effectively free).
+bool LogCapAdmit(int handle, std::size_t size) {
+    std::atomic<std::uint64_t>* counter = nullptr;
+    if (handle == g_file.load(std::memory_order_relaxed)) {
+        counter = &g_file_bytes;
+    } else if (handle == g_errors.load(std::memory_order_relaxed)) {
+        counter = &g_errors_bytes;
+    } else if (handle == g_heartbeat.load(std::memory_order_relaxed)) {
+        counter = &g_heartbeat_bytes;
+    }
+    if (counter == nullptr) return true;  // bake/mirror handles: bounded runs
+    const std::uint64_t prev =
+        counter->fetch_add(static_cast<std::uint64_t>(size), std::memory_order_relaxed);
+    if (prev >= kLogFileMaxBytes) return false;
+    if (prev + static_cast<std::uint64_t>(size) >= kLogFileMaxBytes) {
+        static const char kNote[] =
+            "[     cap I] log size cap reached (32 MiB); further lines dropped for this file\n";
+        (void)hostfs::Write(handle, kNote, sizeof(kNote) - 1);
+        return false;
+    }
+    return true;
+}
+
+// (2) Per-site repeat cap for plain warn/error lines (the "same line in a
+// hot loop" class that used to fill loader.log before a freeze). Keyed by
+// the format-string pointer - static literals, so one direct-mapped slot
+// lookup, no locks, no formatting on the suppressed path. 10 lines per
+// second per site. Milestones, mirrored lines and the emergency/kill
+// writers bypass this by construction (they never reach this check).
+constexpr unsigned kWarnSiteCap = 10;
+constexpr unsigned kWarnSiteWindowMs = 1000;
+struct WarnSite {
+    std::atomic<const char*> fmt{nullptr};
+    std::atomic<std::uint32_t> tick{0};
+    std::atomic<std::uint16_t> count{0};
+};
+WarnSite g_warn_sites[64];
+
+bool WarnSiteAllow(const char* format, std::uint32_t now_ms) {
+    WarnSite& site =
+        g_warn_sites[(reinterpret_cast<std::uintptr_t>(format) >> 4) & 63u];
+    const char* seen = site.fmt.load(std::memory_order_relaxed);
+    if (seen != format) {
+        site.fmt.store(format, std::memory_order_relaxed);
+        site.tick.store(now_ms, std::memory_order_relaxed);
+        site.count.store(1, std::memory_order_relaxed);
+        return true;
+    }
+    const std::uint32_t tick = site.tick.load(std::memory_order_relaxed);
+    if (static_cast<std::uint32_t>(now_ms - tick) >= kWarnSiteWindowMs) {
+        site.tick.store(now_ms, std::memory_order_relaxed);
+        site.count.store(1, std::memory_order_relaxed);
+        return true;
+    }
+    return site.count.fetch_add(1, std::memory_order_relaxed) < kWarnSiteCap;
+}
+
 void MirrorWriteBytes(int handle, const char* data, std::size_t size) {
     if (handle < 0 || data == nullptr || size == 0) return;
+    if (!LogCapAdmit(handle, size)) return;
     std::size_t put = 0;
     while (put < size) {
         const std::int64_t n = hostfs::Write(handle, data + put, size - put);
@@ -586,6 +659,14 @@ void FormatAndWrite(Level level, bool mirror_to_errors, bool immediate, bool for
                     const char* format, std::va_list args) {
     if (g_emergency_halted.load(std::memory_order_acquire)) return;
     if (level < g_level.load(std::memory_order_relaxed)) return;
+    // Per-site repeat cap for plain warn/error lines only: milestones
+    // (immediate), mirrored lines and emergency writers bypass it, and kInfo
+    // is already ring-bounded. Checked before formatting so the suppressed
+    // path costs one pointer-keyed slot probe.
+    if (level >= Level::kWarn && !mirror_to_errors && !immediate &&
+        !WarnSiteAllow(format, static_cast<std::uint32_t>(::GetTickCount64()))) {
+        return;
+    }
     thread_local bool in_log = false;
     if (in_log) return;
     struct LogGuard {

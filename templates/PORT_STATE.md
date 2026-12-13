@@ -743,3 +743,88 @@ the STOP? M4 (our heartbeat/log/health shell on their engine) is the remaining s
    ui-main under gpu_mutex) — covered by item 4 silence + item 4b
    held-time (owner=Present) rather than converted this patch.
    §7 item5 (internal-storage split) still never run.
+
+## 8. Console-Freeze Safeguards Audit (2026-12-12, audit-first then implement)
+
+**Already implemented (verified in tree, left alone):** GPU deferred
+deletion — fence-gated retirements everywhere they matter: guest buffers
+(`FenceRetirement` bbx_guest_mem.h:339, pending allocators
+`pending_allocators_`:358/`Collect`:672, `RetireGuestRegion` device.h:250),
+descriptor-table and staging-allocator retirement (device.h comments
+:21/:25), readback `Reset` only after `WaitFor(fence)` before the CPU copy
+(guest_graphics:923-930), upload-buffer reset only after the fence
+completed (device.cpp `Upload`/teardown), PSO retirement
+(`RetiredPso` guest_graphics:986-1012, `retired_present_targets`
+session.cpp:1237-1246), DXGI fence retirement of swapchain targets.
+Exact view sizes — SRV/UAV `NumElements = bytes/4` on the raw
+guest-memory views (replay:1130/1140/1328, guest_graphics:1635/1658/2064);
+IBV length `ib_bytes` bounds-checked against `kIndexStagingBytes`
+(guest_graphics:3311-3335); VBV staged at exact byte sizes
+(guest_graphics:3508/:3536); zero_vb 16-byte VBVs (:3388/:3435).
+Device-removed handling — Present `0x887A0005` → `NoteDeviceLost`
+(swapchain.cpp:467), `FAILED(hr)` → `NoteDeviceLost` on Execute and Signal
+(device.cpp:561/:595), `GetDeviceRemovedReason` logged on entry
+(device.cpp:693/:892). Memory budget — per-owner caps that fail fast with
+a reason (never cross-owner, bbx_budget.h:89-93), 640 MiB reserve ≥ the
+512 MiB headroom requirement, pager hysteresis start/stop at ~80%/~77% of
+the ceiling (bbx_budget.h:47-51), PSO-cache byte LRU (`EvictUntil`
+bbx_psocache.cpp:109), upload/descriptor/submit rings instead of
+per-resource CreateCommittedResource; placed pools deliberately avoided
+(landmine #62, bbx_guest_mem.cpp:641 comment). Threading — zero unbounded
+busy-wait spins (pacing is sleep-based bbx_present.cpp:94; try_lock+Sleep
+polls swapchain.cpp:395-410), worker caps `min(4, hw/2)` / `min(hw,2)`
+(guest_compute.cpp:973, shader_baker.cpp:1031), background threads
+LOWEST/BELOW_NORMAL (baker main:1681, log worker, acquire-watch:1158);
+TIME_CRITICAL only on watchdog:941 + deadman:874 (the safety threads).
+JIT fastmem — VEH retry cap: same (rip,addr) faulted twice →
+EXCEPTION_CONTINUE_SEARCH with a diagnostic (win_vm.cpp:211-233), a
+fault-storm breaker; no software-access fallback exists today. Logging —
+async 256 KiB ring with file-first ring-second ordering, kDebug/kInfo
+never block the hot path, fault lines are synchronous, per-site cooldowns
+on the fault/wedge lines (main.cpp:271), startup rotation only
+(log.h:5). Media — queue caps `kMaxQueuedVideo=16` / `kMaxQueuedAudio=256`
+(avplayer.cpp:293-294) plus AJM bounds (ajm.cpp:41/:151-160); packet
+contents validated by the ffmpeg demuxer before decode.
+
+**Gaps found and closed by this audit:**
+1. `DXGI_ERROR_DEVICE_RESET` (0x887A0007) was not in the Present
+   device-removed branch → now handled beside 0x887A0005
+   (swapchain.cpp:466-474): latch `NoteDeviceLost`, stop re-presenting.
+2. No runtime log size cap (rotation is startup-only) → 32 MiB per
+   runtime file in `LogCapAdmit` (log.cpp, before MirrorWriteBytes:87),
+   atomic per-handle byte counters, one final cap notice, later writes
+   dropped; covers loader/errors/heartbeat including `WriteAndFlush`.
+3. No per-site repeat cap on plain warn/error lines → 64-slot
+   direct-mapped table keyed by the format pointer, 10 lines/1000 ms
+   (`WarnSiteAllow`, log.cpp; called at the top of `FormatAndWrite:585`),
+   checked before formatting; milestones/mirror/emergency bypass it.
+4. Emitted guest-shader loops were unbounded `for (;;)` → bounded
+   `[loop] for (unsigned _bbx_i<m> = 0; … < 16777216u; ++…)` with
+   `kLoopIterCap = 1u<<24` (hlsl.cpp `loop()`, the only loop site;
+   counter keyed by merge-block id; fall-out lands on the merge block with
+   phis at last values — same as `break`). 16M iterations of a guest loop
+   is a corrupted back edge that would TDR the GPU; cap-fallout is defined
+   HLSL instead of a hang.
+5. Fastmem permission transitions issued one `VirtualProtectFromApp` per
+   page → consecutive equal-access pages coalesced into one call per run
+   (guest_memory.inc `Protect()`, common whole-range case = 1 syscall),
+   single `FlushInstructionCache` for the range unchanged.
+6. No packet size guard in the software movie path → packets with
+   `size < 0 || size > 64 MiB` are dropped before `avcodec_send_packet`
+   (avplayer.cpp DemuxThread loop, one compare per packet).
+7. Pager/pressure machinery existed and was tested but had NO runtime
+   caller → wired at the frame boundary: `Present_OnFrame` calls
+   `Budget::ShouldPage()` (session.cpp after the OnFrame trio) and, while
+   paging, trims each PSO cache to a 25% floor (`TrimPsoToFloor`,
+   guest_compute/guest_graphics — evicted objects fence-retired through
+   the exact OnFrame path, never Released against an in-flight list), with
+   a 1 s rate-limited `budget pressure:` alarm naming used/allocatable/
+   level. One pass converges to the floor, so pressure cannot cause a
+   rebuild storm; allocations past the cap still fail fast (never an OOM
+   wait).
+
+**Verification:** `tools/local_precheck.sh` PASS — 500 cases / syntax 21
+TUs / audit clean. No per-draw locks, no synchronous GPU flushes, no
+debug-only overhead added; the only new hot-path work is one relaxed
+atomic per log batch (size cap) and one pointer-keyed slot probe per
+warn/error line, both before formatting.

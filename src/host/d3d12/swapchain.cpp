@@ -464,7 +464,13 @@ Status Swapchain::Present(bool vsync) {
             "d3d12: Present exit (hr=0x%08lX, sync_interval=%u, flags=0x%X)",
             static_cast<unsigned long>(hr), sync_interval, flags);
     }
-    if (hr == static_cast<HRESULT>(0x887A0005L)) {  // DXGI_ERROR_DEVICE_REMOVED
+    // DXGI_ERROR_DEVICE_REMOVED (0x887A0005) and DXGI_ERROR_DEVICE_RESET
+    // (0x887A0007, the landmine #18 ALLOW_TEARING class): latch device-lost
+    // once, log GetDeviceRemovedReason via NoteDeviceLost, and let the gate
+    // stop every further submit - the app must degrade, never re-present into
+    // a removed device or keep feeding the driver.
+    if (hr == static_cast<HRESULT>(0x887A0005L) ||
+        hr == static_cast<HRESULT>(0x887A0007L)) {
         if (device_ != nullptr) { device_->NoteDeviceLost(hr); }
         return Status::kDeviceLost;
     }

@@ -144,16 +144,34 @@ inline bool Protect(Arena& arena, std::uint64_t va, std::size_t size, std::uint8
     if (!RangeIsGuest(arena, va, size)) return false;
     const std::uint64_t lo = detail::PageOf(va);
     const std::uint64_t hi = detail::PageOf(va + size - 1) + 0x1000;
+    if (hi <= lo) return true;
     if ((access & kX) != 0) detail::MarkExecutable(arena, lo, hi);
+    // Coalesce consecutive pages with the same effective protection into one
+    // VirtualProtectFromApp call: the common case (whole range equal) drops
+    // from N kernel transitions to 1, and the rare mixed case still issues
+    // one call per run instead of one per page. Never a per-draw path - this
+    // is the JIT/fastmem permission transition, batched.
     bool any_execute = false;
-    for (std::uint64_t page = lo; page < hi; page += 0x1000) {
-        const std::uint8_t effective = EffectiveAccess(arena, page, access);
+    std::uint64_t run_start = lo;
+    std::uint8_t run_eff = EffectiveAccess(arena, lo, access);
+    auto flush_run = [&](std::uint64_t run_end) -> bool {
         DWORD old = 0;
-        if (!VirtualProtectFromApp(Ptr(arena, page), 0x1000, detail::ToWin32(effective), &old)) {
+        if (!VirtualProtectFromApp(Ptr(arena, run_start),
+                                   static_cast<SIZE_T>(run_end - run_start),
+                                   detail::ToWin32(run_eff), &old)) {
             return false;
         }
-        if ((effective & kX) != 0) any_execute = true;
+        if ((run_eff & kX) != 0) any_execute = true;
+        return true;
+    };
+    for (std::uint64_t page = lo + 0x1000; page < hi; page += 0x1000) {
+        const std::uint8_t effective = EffectiveAccess(arena, page, access);
+        if (effective == run_eff) continue;
+        if (!flush_run(page)) return false;
+        run_start = page;
+        run_eff = effective;
     }
+    if (!flush_run(hi)) return false;
     // Strict W^X: a write that re-arms a code page leaves stale instructions in
     // the I-cache until the RX grant flushes it.
     if (any_execute) FlushInstructionCache(GetCurrentProcess(), Ptr(arena, lo), hi - lo);

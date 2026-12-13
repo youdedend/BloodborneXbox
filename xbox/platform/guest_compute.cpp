@@ -2100,4 +2100,27 @@ void GuestCompute::OnFrame(std::uint64_t completed) {
     impl_->completed = completed;
 }
 
+std::size_t GuestCompute::TrimPsoToFloor(std::uint64_t floor) {
+    if (impl_ == nullptr || impl_->psos == nullptr) return 0;
+    std::lock_guard<std::mutex> lk(impl_->pso_mutex);
+    const std::uint64_t live = impl_->psos->Stats().live_bytes;
+    if (live <= floor) return 0;
+    const std::uint64_t retire_fence =
+        impl_->device != nullptr ? impl_->device->SubmittedValue() : 0;
+    std::size_t trimmed = 0;
+    for (const PsoKey& evicted : impl_->psos->Trim(live - floor)) {
+        if (const auto it = impl_->pso_objects.find(evicted.lo); it != impl_->pso_objects.end()) {
+            if (impl_->pso_batch_open) {
+                impl_->batch_retired_psos.push_back(it->second);
+            } else {
+                impl_->retired_psos.push_back({it->second, retire_fence});
+            }
+            impl_->pso_objects.erase(it);
+            impl_->cold_pso_evicted.fetch_add(1, std::memory_order_relaxed);
+            ++trimmed;
+        }
+    }
+    return trimmed;
+}
+
 }  // namespace bbx::platform

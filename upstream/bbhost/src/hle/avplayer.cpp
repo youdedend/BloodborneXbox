@@ -393,6 +393,13 @@ void decode_thread(Player* p, std::string path) {
             }
             break;
         }
+        // Size guard before the decoder (one compare per packet): a corrupt
+        // or hostile container must not feed an absurd packet into the codec
+        // context. Software decode only - no hardware media block.
+        if (pkt->size < 0 || static_cast<std::uint64_t>(pkt->size) > (64ull << 20)) {
+            av_packet_unref(pkt);
+            continue;
+        }
         AVCodecContext* ctx = pkt->stream_index == vidx ? vctx : pkt->stream_index == aidx ? actx : nullptr;
         if (ctx && avcodec_send_packet(ctx, pkt) == 0) {
             while (avcodec_receive_frame(ctx, frame) == 0 && !p->quit.load()) {

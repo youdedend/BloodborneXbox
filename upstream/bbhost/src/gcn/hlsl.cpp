@@ -2373,7 +2373,20 @@ private:
         const std::uint32_t m = hb.merge->a.at(0), c = hb.merge->a.at(1);
         if (c == h) fail("a loop whose header is its continue target");
         if (fn->preds[c] != 1) fail("a continue block reached from more than one block");
-        line("[loop] for (;;) {");
+        // Safety cap on iterations per invocation (compile-time constant;
+        // raise or set to ~0u to disable): a guest-shader loop that reaches
+        // 16M iterations is a corrupted back edge, not real work - left
+        // unbounded it hangs the GPU until the console's TDR, which on Dev
+        // Mode is how a bad shader freezes the whole box. Falling out of the
+        // cap lands exactly where `break` lands (the merge block) with the
+        // phi variables at their last values: defined HLSL, no hang. The
+        // counter name is keyed by the merge-block id, unique per function.
+        constexpr unsigned kLoopIterCap = 1u << 24;
+        char loop_stmt[128];
+        std::snprintf(loop_stmt, sizeof(loop_stmt),
+                      "[loop] for (unsigned _bbx_i%u = 0; _bbx_i%u < %uu; ++_bbx_i%u) {",
+                      m, m, kLoopIterCap, m);
+        line(loop_stmt);
         open_scope();
         Ctx ctx;
         ctx.loop_merge = m;

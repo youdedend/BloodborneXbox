@@ -140,6 +140,11 @@ public:
     [[nodiscard]] std::uint64_t PsosCreated() const;
     // Retires evicted PSOs, evicted targets, and completed command allocators.
     void OnFrame(std::uint64_t completed);
+    // Budget-pressure trim: evicts LRU PSOs until the cache holds at most
+    // `floor` bytes (0 = drop everything) and fence-retires their objects
+    // through the same path as OnFrame (never Released while an in-flight
+    // list may reference them). Returns the count; no-op below the floor.
+    std::size_t TrimPsoToFloor(std::uint64_t floor);
 
 private:
     struct Impl;
