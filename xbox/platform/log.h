@@ -45,6 +45,13 @@ void LogVF(Level level, const char* format, std::va_list args);
 // so a subsequent OS/TDR kill can never hide the last frame/draw/PSO transition.
 void LogMilestone(Level level, const char* format, ...);
 
+// Drains the async ring to the local handles and FlushFileBuffers them (plus
+// the mirrors under try-lock) WITHOUT writing anything of its own. One-shot
+// transition markers in bbhost (`host_log(...); host_log_flush();`) use it so
+// the line is on disk before the next call can wedge - the 71.563 s freeze
+// lost everything enqueued behind the wedge.
+void LogFlushNow();
+
 // Writes one line at `level` to both `loader.log` and `errors.log` (plus their
 // USB mirrors when active) and flushes immediately.
 void LogMirroredMessage(Level level, const char* format, ...);

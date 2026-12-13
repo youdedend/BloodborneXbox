@@ -153,6 +153,9 @@ public:
     [[nodiscard]] std::uint64_t LastOutstandingLockFree() const {
         return watch_.LastOutstandingLockFree();
     }
+    [[nodiscard]] std::uint64_t LastSilentMsLockFree() const {
+        return watch_.LastSilentMsLockFree();
+    }
     // Latch-only device-lost read: never touches the fence. DeviceLost()
     // probes GetCompletedValue() (a driver call that blocks forever under a
     // wedged driver - the run-F freeze class) and must not run on the

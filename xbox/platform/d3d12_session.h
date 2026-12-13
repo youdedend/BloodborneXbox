@@ -130,6 +130,8 @@ public:
     // the HIGHEST-priority watchdog without touching any mutex.
     [[nodiscard]] bbx::d3d12::GpuHealth HealthLockFree() const;
     [[nodiscard]] std::uint64_t LastOutstandingLockFree() const;
+    // Completed-fence silence while work is outstanding (atomic shadow only).
+    [[nodiscard]] std::uint64_t LastSilentMsLockFree() const;
     // device_lost_ latch only - never probes the fence (DeviceLost() does,
     // and blocks forever under a wedged driver; heartbeat/watchdog/health
     // threads must use this instead).

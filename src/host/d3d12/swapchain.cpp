@@ -3,6 +3,7 @@
 // buffers, sized by the output plan and inverse-scaled onto the panel.
 #include "src/host/d3d12/swapchain.h"
 
+#include <atomic>
 #include <chrono>
 #include <mutex>
 
@@ -21,6 +22,13 @@ constexpr HRESULT kDxgiWasStillDrawing = static_cast<HRESULT>(0x887A000AL);
 // E_INVALIDARG; a swapchain in a state that refuses a flag answers
 // DXGI_ERROR_INVALID_CALL).
 constexpr HRESULT kDxgiInvalidCall = static_cast<HRESULT>(0x887A0001L);
+
+// Start timestamp (GetTickCount64() | 1, 0 = not in flight) of the raw
+// IDXGISwapChain3::Present call, if one is currently executing on any thread.
+// The in-thread max_present_ms_abort check after Present() can never run if
+// Present() itself never returns, so the Core-0 watchdog reads this atomic
+// from the outside and hard-aborts past kPresentInFlightAbortMs.
+std::atomic<std::uint64_t> g_dxgi_present_entered_ms{0};
 
 }  // namespace
 
@@ -413,7 +421,11 @@ Status Swapchain::Present(bool vsync) {
             }
         }
         const auto t1 = std::chrono::steady_clock::now();
+        g_dxgi_present_entered_ms.store(
+            static_cast<std::uint64_t>(::GetTickCount64()) | 1ull,
+            std::memory_order_release);
         const HRESULT res = swapchain_->Present(si, fl);
+        g_dxgi_present_entered_ms.store(0, std::memory_order_release);
         const auto t2 = std::chrono::steady_clock::now();
         last_queue_mutex_wait_ms_ += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
@@ -519,6 +531,17 @@ void Swapchain::Destroy() {
     last_gate_why_ = "ok";
     last_present_paced_ = false;
     waitable_timeout_logged_ = 0;
+}
+
+std::uint64_t DxgiPresentInFlightMs() {
+    const std::uint64_t entered =
+        g_dxgi_present_entered_ms.load(std::memory_order_acquire);
+    if (entered == 0) {
+        return 0;
+    }
+    const std::uint64_t at = entered & ~1ull;
+    const std::uint64_t now = static_cast<std::uint64_t>(::GetTickCount64());
+    return now > at ? now - at : 0;
 }
 
 }  // namespace bbx::d3d12

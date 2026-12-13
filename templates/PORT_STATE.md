@@ -893,3 +893,64 @@ compositor; `frame_mutex` holders are counter/flag copies only
    that led to a stall (the abort hid fence 962..966 behind a cut at
    submit[20]). The `xbox caps` abort (max_present_ms_abort=1800) stays
    as the backstop.
+
+## §10 - 71.563 s hard-freeze: independent 1500 ms watchdog abort, flushed
+   transition one-shots, unconditional `present mode:` log (2026-12-13)
+
+Evidence chain (uploaded loader.log-10 / heartbeat.log-8 / errors.log-10 +
+user-quoted lines; §0b): freeze at 71.563 s immediately after the 4th
+`sceAjmInstanceCreate ctx=1 codec=1 -> 1..4` - ZERO lines after it (no
+heartbeat at ~72.4, no submit-ring dump, console dead); `present mode:`
+count = 0 in loader.log; package `bbxbox.Bloodborne_0.1.340.0`;
+heartbeat 71.422 `ui_hb=140 present_hb=140 gpu=ok out=1 lost=0 ph=idle
+own=none`; presents=1176, flips #50, memory=1262/5120, guest draws=0.
+DECISIVE build forensics: 0.1.340.0 = CI run 340 = `4759aaf` (the
+safeguards release, PRE-present-mode); `554f266` = run 341 =
+0.1.341.0 was never installed - the tested package predates the pacing
+fix entirely, which is why `present mode:` is absent (the in-thread
+`max_present_ms_abort` also cannot fire if Present()/the first submit
+never returns - the user's diagnosis).
+
+Changes:
+1. Independent watchdog hard-abort, driver-free (Core-0
+   ScopedWatchdogThread, 250 ms cadence, atomic reads only), all three
+   paths -> EmergencyExitOnGpuHang (newest-16 ring + ph/own/stage +
+   health draw/dispatch counters, ring drained, FlushFileBuffers to
+   loader/errors/crash) -> TerminateProcess BEFORE the ~2 s Xbox TDR
+   can wedge the console (Q64 - the reason this freeze left nothing):
+   a. DXGI Present in-flight > kPresentInFlightAbortMs (1500):
+      start/stop marker around the raw `swapchain_->Present(si, fl)`
+      (swapchain.cpp, `g_dxgi_present_entered_ms`), read via
+      `DxgiPresentInFlightMs()` (declared bbx_gpu_watch.h).
+   b. Fence/submit silent > kFenceSilentAbortMs (1500) with
+      outstanding > 0: `LastSilentMsLockFree()` chain
+      (GpuWatch -> Device -> D3d12Session) - the backup for when the
+      sacrificial gpu-sampler is frozen inside a wedged
+      GetCompletedValue (the700 ms hang latch then never sets).
+   c. 4b: gpu_mutex owner == "Present" now uses the 1500 ms ceiling
+      (was 3000/6000 two-tier; the in-thread abort runs only after
+      Present() returns).
+2. Flushed transition one-shots (bbhost: `host_log(...)` +
+   `host_log_flush()` -> new `g_host_log_flush` hook in upstream
+   log.h wired to new `bbx::platform::LogFlushNow()` = drain ring +
+   FlushFileBuffers; ours: LogMilestone): 4th sceAjmInstanceCreate
+   marker (the exact freeze point), first sceAjmBatchStartBuffer
+   (jobs decode synchronously inside -> WriteGuest -> MemWrite ->
+   first GPU flush), first sceAvPlayerStart, first guest command
+   buffer (hle_gnm_submit / hle_gnm_submit_flip, shared one-shot),
+   first ExecuteCommandLists (device.cpp, kind/ops/tag/fence logged
+   BEFORE the call). First guest draw already milestone-logged
+   (guest_graphics.cpp first-20 LogMilestone).
+3. `present mode:` now evaluated EVERY loop iteration and logged
+   unconditionally on first use (boot/launcher line at loop start)
+   then on change; idle hysteresis enters >=150 ms flip silence,
+   exits <75 ms (no per-flip flap); has_pending_guest dropped from
+   the decision (gap-only). AppxManifest Identity Version
+   0.1.0.0 -> 0.1.342.0 (cosmetic - ci.yml run_number stamping
+   guarantees the packed version anyway; next run = 342 > installed
+   340/341, Device Portal clean replacement).
+
+Verification: tools/local_precheck.sh both-500 + syntax 21 TUs;
+CI UWP job compiles main.cpp; watch for `present mode:` as the FIRST
+present line, `first ...` markers before any wedge, and the watchdog
+1500 ms kill line with ring dump in any future freeze.

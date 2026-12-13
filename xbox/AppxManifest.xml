@@ -40,7 +40,7 @@
 
   <Identity Name="bbxbox.Bloodborne"
             Publisher="CN=bbxbox"
-            Version="0.1.0.0"
+            Version="0.1.342.0"
             ProcessorArchitecture="x64" />
 
   <!-- Required by the schema for the Windows.Universal family, which is what the

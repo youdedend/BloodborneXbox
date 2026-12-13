@@ -607,6 +607,15 @@ GUEST_ABI int hle_av_add_source(std::uintptr_t h, const char* path) {
 }
 GUEST_ABI int hle_av_start(std::uintptr_t h) {
     av_trace("start", h);
+    // BBX_UWP: one-shot, flushed before playback begins - the first decode
+    // frame is a freeze candidate (media -> guest memory -> GPU flush chain).
+    static std::atomic<int> first_start{0};
+    if (first_start.fetch_add(1, std::memory_order_relaxed) == 0) {
+        host_log("first sceAvPlayerStart: handle=0x%llx (video decode pipeline "
+                 "starts)",
+                 static_cast<unsigned long long>(h));
+        host_log_flush();
+    }
     std::unique_lock<std::mutex> lock(g_mu);
     Player* p = get(h);
     if (!p) {

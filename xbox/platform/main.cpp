@@ -1023,9 +1023,17 @@ public:
                       if (held_since != 0 && now_ms > held_since) {
                           const std::uint64_t held_ms = now_ms - held_since;
                           std::uint64_t hold_threshold_ms = bbx::d3d12::kUiPresentWatchdogMs;
-                          if (g_session.gpu->HealthLockFree() ==
-                                  bbx::d3d12::GpuHealth::kIdle &&
-                              g_session.gpu->LastOutstandingLockFree() == 0) {
+                          const char* owner = g_session.gpu->GpuMutexOwner();
+                          // own=Present is the never-returning Present class:
+                          // the in-thread max_present_ms_abort check runs only
+                          // AFTER Present() returns, so it gets the fast
+                          // 1500 ms ceiling (also under the TDR ~2 s line)
+                          // instead of the two-tier 3000/6000.
+                          if (owner != nullptr && std::strcmp(owner, "Present") == 0) {
+                              hold_threshold_ms = bbx::d3d12::kPresentInFlightAbortMs;
+                          } else if (g_session.gpu->HealthLockFree() ==
+                                         bbx::d3d12::GpuHealth::kIdle &&
+                                     g_session.gpu->LastOutstandingLockFree() == 0) {
                               hold_threshold_ms = 6000;
                           }
                           if (held_ms > hold_threshold_ms) {
@@ -1042,6 +1050,54 @@ public:
                                       g_session.gpu->GpuMutexPresentSkips()));
                               EmergencyExitOnGpuHang(hold_msg, nullptr);
                           }
+                      }
+                  }
+
+                  // 4c. 1500 ms independent hard-abort, driver-free (the
+                  //     71.563 s freeze: Present()/the first submit wedged and
+                  //     NOTHING after it - not even a heartbeat - ever reached
+                  //     disk, because every in-thread check runs only after the
+                  //     call returns and the sacrificial gpu-sampler dies with a
+                  //     wedged driver). Atomic reads only; the dump is
+                  //     EmergencyExitOnGpuHang (newest-16 submit ring +
+                  //     ph/own/stage + health with draw/dispatch counters,
+                  //     ring drained and FlushFileBuffers'd to loader.log /
+                  //     errors.log / crash.log) then TerminateProcess - all
+                  //     before the Xbox TDR (~2 s) can wedge the whole console
+                  //     (Q64) the way this run did.
+                  if (guest_active && g_session.gpu != nullptr) {
+                      const std::uint64_t present_in_ms =
+                          bbx::d3d12::DxgiPresentInFlightMs();
+                      if (present_in_ms > bbx::d3d12::kPresentInFlightAbortMs) {
+                          char pres_msg[224];
+                          std::snprintf(
+                              pres_msg, sizeof(pres_msg),
+                              "watchdog: DXGI Present in-flight >%llu ms "
+                              "(in=%llu ms, phase=%s)",
+                              static_cast<unsigned long long>(
+                                  bbx::d3d12::kPresentInFlightAbortMs),
+                              static_cast<unsigned long long>(present_in_ms),
+                              g_session.gpu->PresentPhase());
+                          EmergencyExitOnGpuHang(pres_msg, nullptr);
+                      }
+                      const std::uint64_t fence_silent_ms =
+                          g_session.gpu->LastSilentMsLockFree();
+                      if (fence_silent_ms > bbx::d3d12::kFenceSilentAbortMs &&
+                          g_session.gpu->LastOutstandingLockFree() > 0) {
+                          char fence_msg[256];
+                          std::snprintf(
+                              fence_msg, sizeof(fence_msg),
+                              "watchdog: GPU submit/fence silent >%llu ms with "
+                              "work outstanding (silent=%llu ms, out=%llu, "
+                              "owner=%s, stage=%s)",
+                              static_cast<unsigned long long>(
+                                  bbx::d3d12::kFenceSilentAbortMs),
+                              static_cast<unsigned long long>(fence_silent_ms),
+                              static_cast<unsigned long long>(
+                                  g_session.gpu->LastOutstandingLockFree()),
+                              g_session.gpu->GpuMutexOwner(),
+                              g_session.gpu->GpuMutexStage());
+                          EmergencyExitOnGpuHang(fence_msg, nullptr);
                       }
                   }
 
@@ -4563,11 +4619,13 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         bool force_redraw = true;
         // Guest-flow detector for the idle-vs-tearing present decision: flips
         // arrive from the guest's video HLE once per guest frame (bridge::
-        // Flips), so a gap of ~100 ms (3+ frames at 30 fps) means loading or
-        // idle rather than gameplay.
+        // Flips); a silent stream (>=150 ms, hysteresis out at <75 ms) means
+        // loading or idle rather than gameplay. Evaluated every iteration and
+        // logged unconditionally on first use (present mode: ...).
         std::uint64_t prev_guest_flips = 0;
         std::uint64_t last_guest_flip_ms = 0;
         bool prev_idle_vs = false;
+        bool present_mode_logged = false;
         while (!g_session.quit && !g_window_closed.load(std::memory_order_relaxed)) {
             g_last_ui_heartbeat_ms.store(
                 static_cast<std::uint64_t>(::GetTickCount64()) | 1ull,
@@ -5082,25 +5140,46 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                             : bbx::d3d12::HostPresentPacer::kDefaultFpsCap;
             present_pacer.SetFpsCap(target_cap);
 
-            const bool has_pending_guest =
-                running_now && g_session.gpu != nullptr && g_session.gpu->HasPendingGuestFrame();
             const std::uint64_t guest_flips = bbx::bridge::Flips();
+            const std::uint64_t loop_tick_ms =
+                static_cast<std::uint64_t>(::GetTickCount64());
             if (guest_flips != prev_guest_flips) {
                 prev_guest_flips = guest_flips;
-                last_guest_flip_ms = static_cast<std::uint64_t>(::GetTickCount64());
+                last_guest_flip_ms = loop_tick_ms;
             }
-            const bool guest_flowing =
-                has_pending_guest ||
-                (last_guest_flip_ms != 0 &&
-                 static_cast<std::uint64_t>(::GetTickCount64()) - last_guest_flip_ms < 100u);
-            const bool idle_vs = running_now && !guest_flowing;
-            g_present_idle_vsync.store(idle_vs, std::memory_order_relaxed);
-            if (idle_vs != prev_idle_vs) {
-                prev_idle_vs = idle_vs;
-                bbx::platform::LogMirroredMessage(
-                    bbx::platform::Level::kInfo, "present mode: %s",
-                    idle_vs ? "idle/loading - SyncInterval=1, tearing off (compositor-paced)"
-                            : "guest frames flowing - configured vsync/VRR restored");
+            // Present pacing mode, evaluated EVERY loop iteration and logged
+            // unconditionally on first use, then on every change (the 71.563 s
+            // run's loader.log had no `present mode:` line at all - a state
+            // logged only on a flip-change can stay silent forever). Idle
+            // enters when the guest flip stream is silent >=150 ms (menu and
+            // loading gaps run 100-500 ms) and exits below 75 ms (30 fps
+            // gameplay flips every ~33 ms), so the mode cannot flap once per
+            // flip inside the hysteresis band.
+            bool idle_now = prev_idle_vs;
+            if (running_now) {
+                const std::uint64_t flip_gap_ms =
+                    last_guest_flip_ms != 0 && loop_tick_ms >= last_guest_flip_ms
+                        ? loop_tick_ms - last_guest_flip_ms
+                        : ~0ull;
+                if (flip_gap_ms >= 150u) {
+                    idle_now = true;
+                } else if (flip_gap_ms < 75u) {
+                    idle_now = false;
+                }
+            } else {
+                idle_now = false;  // DrawFrame forces SyncInterval=1 via !Running
+            }
+            g_present_idle_vsync.store(idle_now, std::memory_order_relaxed);
+            if (!present_mode_logged || idle_now != prev_idle_vs) {
+                present_mode_logged = true;
+                prev_idle_vs = idle_now;
+                const char* mode =
+                    !running_now
+                        ? "boot/launcher - SyncInterval=1, tearing off (guest not running)"
+                        : (idle_now ? "idle/loading - SyncInterval=1, tearing off (compositor-paced)"
+                                    : "guest frames flowing - configured vsync/VRR restored");
+                bbx::platform::LogMirroredMessage(bbx::platform::Level::kInfo,
+                                                  "present mode: %s", mode);
             }
             const bool ctrl_lost_now = g_controller_lost.load(std::memory_order_relaxed);
             const std::string toast_now =

@@ -549,6 +549,21 @@ std::uint64_t Device::ExecuteAndSignal(ID3D12CommandList* const* lists, UINT cou
         // Publish `submitted_` before entering ExecuteCommandLists so the watchdog
         // thread sees an in-flight submit even if SraKmd_arden blocks inside KMD.
         submitted_.store(value, std::memory_order_release);
+        // One-shot, flushed BEFORE the call: if this first guest GPU submit is
+        // what wedges the console, the exact operation (kind/ops/tag/fence) is
+        // already on disk instead of dying inside an unflushed ring.
+        static std::atomic<std::uint32_t> first_ecl{0};
+        if (first_ecl.fetch_add(1, std::memory_order_relaxed) == 0) {
+            bbx::platform::LogMilestone(
+                bbx::platform::Level::kInfo,
+                "first ExecuteCommandLists: count=%u kind=%s ops=%llu dispatch=(%u,%u,%u) "
+                "tag=0x%llx fence=%llu (first guest GPU submit)",
+                count, GpuSubmitKindName(meta.kind),
+                static_cast<unsigned long long>(meta.ops),
+                meta.dispatch_x, meta.dispatch_y, meta.dispatch_z,
+                static_cast<unsigned long long>(meta.tag),
+                static_cast<unsigned long long>(value));
+        }
         if (lists != nullptr && count > 0) {
             graphics_->ExecuteCommandLists(count, lists);
         }

@@ -416,7 +416,21 @@ double tl_phase_ms(std::uint64_t t) {
     return static_cast<double>((t - tick) % 16666667ull) / 1e6;
 }
 
+// BBX_UWP: one-shot marker for the first guest command-buffer submit of the
+// run (either entry point), flushed to disk before the CP processes anything -
+// the 71.563 s freeze left nothing after `sceAjmInstanceCreate -> 4`, so the
+// next run must show whether the first CP submit / decode is what wedged.
+std::atomic<int> g_first_cp_submit{0};
+void BbxFirstCpSubmitMark(const char* which, unsigned count) {
+    if (g_first_cp_submit.fetch_add(1, std::memory_order_relaxed) == 0) {
+        host_log("first guest command buffer: %s count=%u (CP submit -> decode -> GPU)",
+                 which, count);
+        host_log_flush();
+    }
+}
+
 GUEST_ABI int hle_gnm_submit(unsigned count, void** dcb, unsigned* dcb_bytes, void** ccb, unsigned* ccb_bytes) {
+    BbxFirstCpSubmitMark("sceGnmSubmitCommandBuffers", count);
     if (g_flip_tl) {
         std::lock_guard<std::mutex> lk(g_tl_mu);
         g_tl_jobs.push_back(tl_now());
@@ -427,6 +441,7 @@ GUEST_ABI int hle_gnm_submit(unsigned count, void** dcb, unsigned* dcb_bytes, vo
 }
 GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_bytes, void** ccb, unsigned* ccb_bytes,
                                  int handle, int buffer, unsigned, std::int64_t arg) {
+    BbxFirstCpSubmitMark("sceGnmSubmitAndFlipCommandBuffers", count);
 #if defined(BBX_UWP)
     // Hard cross-queue flip backpressure on Xbox UWP: yield in 4 ms steps while
     // aggregate CP backlog is at/above [xbox] max_cp_backlog (bounded to 256 ms

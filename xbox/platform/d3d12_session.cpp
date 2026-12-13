@@ -1482,6 +1482,11 @@ std::uint64_t D3d12Session::LastOutstandingLockFree() const {
     return impl_->device.LastOutstandingLockFree();
 }
 
+std::uint64_t D3d12Session::LastSilentMsLockFree() const {
+    if (impl_ == nullptr) { return 0ull; }
+    return impl_->device.LastSilentMsLockFree();
+}
+
 bool D3d12Session::DeviceLostLockFree() const {
     if (impl_ == nullptr) { return false; }
     return impl_->device.DeviceLostLockFree();

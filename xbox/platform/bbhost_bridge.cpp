@@ -1359,6 +1359,9 @@ void InstallBbhostLogBridge() {
 #if defined(_WIN32)
         host_log_detail::g_console_write.store(&BbhostLogWrite, std::memory_order_release);
 #endif
+        // BBX_UWP: host_log_flush() in bbhost one-shot markers drains the
+        // async ring and FlushFileBuffers loader.log/errors.log.
+        g_host_log_flush.store(&bbx::platform::LogFlushNow, std::memory_order_release);
         host_log_decide(true);
     });
 }

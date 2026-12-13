@@ -131,6 +131,13 @@ public:
     [[nodiscard]] std::uint64_t LastOutstandingLockFree() const {
         return atomic_last_outstanding_.load(std::memory_order_acquire);
     }
+    // How long the completed fence has not moved while work is outstanding
+    // (0 = progress or empty queue). Driver-free atomic shadow: the watchdog's
+    // 1500 ms fence-stall hard-abort reads it even when the sacrificial
+    // gpu-sampler is frozen inside a wedged GetCompletedValue.
+    [[nodiscard]] std::uint64_t LastSilentMsLockFree() const {
+        return atomic_last_silent_ms_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] GpuHealth HealthLockFree() const {
         return static_cast<GpuHealth>(atomic_health_.load(std::memory_order_acquire));
     }
@@ -194,6 +201,21 @@ private:
 // hard-freezes. `armed_since_ms` floors both timestamps on guest start or
 // visibility resume so resuming from the Guide never false-fires.
 inline constexpr std::uint64_t kUiPresentWatchdogMs = 3000;
+
+// Independent 1500 ms hard-abort inputs for the Core-0 watchdog (the 71.563 s
+// freeze class): the in-thread max_present_ms_abort check runs only AFTER
+// Present() returns, so a Present stuck inside DXGI - or a fence with work
+// outstanding that stops advancing - must be caught from a driver-free thread
+// and dumped straight to disk BEFORE the Xbox TDR (~2 s) wedges the whole
+// console (Q64), which is exactly how the last freeze left zero kill lines.
+inline constexpr std::uint64_t kPresentInFlightAbortMs = 1500;
+inline constexpr std::uint64_t kFenceSilentAbortMs = 1500;
+
+// How long the raw IDXGISwapChain3::Present call has been in flight on any
+// thread right now (0 = none), measured around the call itself in
+// swapchain.cpp. Lock-free atomic; the watchdog thread reads it without ever
+// touching the driver or the swapchain.
+[[nodiscard]] std::uint64_t DxgiPresentInFlightMs();
 
 struct UiPresentWatchdogVerdict {
     bool stalled = false;

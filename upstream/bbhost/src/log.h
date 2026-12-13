@@ -26,6 +26,16 @@ enum : int { kHostLogUndecided = 0, kHostLogOn = 1, kHostLogOff = 2 };
 inline std::atomic<int> g_host_log_state{kHostLogUndecided};
 inline bool host_logging() { return g_host_log_state.load(std::memory_order_relaxed) != kHostLogOff; }
 
+// BBX_UWP: set by the Xbox host bridge to the host's ring-drain+FlushFileBuffers
+// function. One-shot transition markers (first AjmBatch, first AvPlayerStart,
+// first CP submit, ...) call host_log_flush() right after host_log() so the
+// line is on disk before the next guest call can wedge the console - the
+// 71.563 s freeze showed that an unflushed ring line dies with the freeze.
+inline std::atomic<void (*)(void)> g_host_log_flush{nullptr};
+inline void host_log_flush() {
+    if (auto fn = g_host_log_flush.load(std::memory_order_acquire)) fn();
+}
+
 namespace host_log_detail {
 constexpr std::size_t kHoldBytes = 32768;
 inline char g_hold[kHoldBytes];

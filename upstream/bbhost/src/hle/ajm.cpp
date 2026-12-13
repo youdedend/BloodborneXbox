@@ -592,9 +592,19 @@ GUEST_ABI int hle_ajm_inst_create(unsigned ctx, int codec, std::uint64_t flags, 
     c->inst[id] = i;
     *inst = static_cast<unsigned>(id);
     static std::atomic<int> logs{0};
-    if (logs.fetch_add(1) < 4) {
+    const int log_n = logs.fetch_add(1);
+    if (log_n < 4) {
         host_log("sceAjmInstanceCreate ctx=%u codec=%d flags=0x%llx -> %d", ctx, codec,
                  static_cast<unsigned long long>(flags), id);
+    }
+    if (log_n == 3) {
+        // BBX_UWP: the 71.563 s console freeze landed right after the 4th
+        // `sceAjmInstanceCreate -> 4` line with nothing else on disk - mark the
+        // exact transition (flushed) so the next run shows what came after it.
+        host_log("ajm: 4 instances created (ctx=%u); awaiting first batch/job or "
+                 "guest submit",
+                 ctx);
+        host_log_flush();
     }
     return 0;
 }
@@ -626,6 +636,17 @@ GUEST_ABI void* hle_ajm_job_run(void* batch, unsigned inst, std::uint64_t flags,
 }
 // int sceAjmBatchStartBuffer(ctx, const void* batch, size_t size, int priority, SceAjmBatchError* err, SceAjmBatchId* out)
 GUEST_ABI int hle_ajm_batch_start(unsigned ctx, void* batch, std::uint64_t size, int, void*, unsigned* out_id) {
+    // BBX_UWP: one-shot, flushed BEFORE the batch is decoded (jobs run
+    // synchronously below and may wedge the console inside WriteGuest ->
+    // MemWrite -> first GPU flush): if the freeze lands here, this line is the
+    // last thing on disk.
+    static std::atomic<int> first_batch{0};
+    if (first_batch.fetch_add(1, std::memory_order_relaxed) == 0) {
+        host_log("first sceAjmBatchStartBuffer: ctx=%u size=0x%llx (jobs decode "
+                 "synchronously inside this call)",
+                 ctx, static_cast<unsigned long long>(size));
+        host_log_flush();
+    }
     std::lock_guard<std::mutex> lock(g_ajm_mu);
     AjmCtx* c = ajm_ctx(ctx);
     if (!c) {
