@@ -5139,6 +5139,10 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
                 running_now ? static_cast<std::uint32_t>(std::max(1, bbx::bridge::TargetFps()))
                             : bbx::d3d12::HostPresentPacer::kDefaultFpsCap;
             present_pacer.SetFpsCap(target_cap);
+            // Drives content_dirty and the WaitForGuestFrame gate below (the
+            // present-mode decision itself uses the flip-gap hysteresis only).
+            const bool has_pending_guest =
+                running_now && g_session.gpu != nullptr && g_session.gpu->HasPendingGuestFrame();
 
             const std::uint64_t guest_flips = bbx::bridge::Flips();
             const std::uint64_t loop_tick_ms =

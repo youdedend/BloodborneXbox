@@ -260,29 +260,6 @@ void DrainAsyncRingToLocalOnce() {
     DrainAsyncRingNonBlocking(/*halt=*/true);
 }
 
-void LogFlushNow() {
-    if (g_emergency_halted.load(std::memory_order_acquire)) return;
-    // Best-effort drain (try-locks the drain mutex; the worker's own cadence is
-    // <=300 ms so a second attempt almost always lands), then flush every local
-    // handle explicitly: the marker line a caller just enqueued through LogF
-    // must be in loader.log before its next statement can wedge.
-    DrainAsyncRingNonBlocking(/*halt=*/false);
-    const int file = g_file.load(std::memory_order_relaxed);
-    if (file >= 0) (void)hostfs::Flush(file);
-    const int errs = g_errors.load(std::memory_order_relaxed);
-    if (errs >= 0) (void)hostfs::Flush(errs);
-    if (g_mirror.load(std::memory_order_relaxed) >= 0 ||
-        g_mirror_errors.load(std::memory_order_relaxed) >= 0) {
-        std::unique_lock<std::mutex> lock(g_mirror_mu, std::try_to_lock_t());
-        if (lock.owns_lock()) {
-            const int m = g_mirror.load(std::memory_order_relaxed);
-            const int me = g_mirror_errors.load(std::memory_order_relaxed);
-            if (m >= 0) (void)hostfs::Flush(m);
-            if (me >= 0) (void)hostfs::Flush(me);
-        }
-    }
-}
-
 // The handler must not allocate or lock: take the mutex only if it is free.
 void WriteRaw(const char* text, bool also_errors = false, bool to_debugger = true) {
     WriteAndFlush(g_file, text);
@@ -742,6 +719,29 @@ void FormatAndWrite(Level level, bool mirror_to_errors, bool immediate, bool for
 }
 
 }  // namespace
+
+void LogFlushNow() {
+    if (g_emergency_halted.load(std::memory_order_acquire)) return;
+    // Best-effort drain (try-locks the drain mutex; the worker's own cadence is
+    // <=300 ms so a second attempt almost always lands), then flush every local
+    // handle explicitly: the marker line a caller just enqueued through LogF
+    // must be in loader.log before its next statement can wedge.
+    DrainAsyncRingNonBlocking(/*halt=*/false);
+    const int file = g_file.load(std::memory_order_relaxed);
+    if (file >= 0) (void)hostfs::Flush(file);
+    const int errs = g_errors.load(std::memory_order_relaxed);
+    if (errs >= 0) (void)hostfs::Flush(errs);
+    if (g_mirror.load(std::memory_order_relaxed) >= 0 ||
+        g_mirror_errors.load(std::memory_order_relaxed) >= 0) {
+        std::unique_lock<std::mutex> lock(g_mirror_mu, std::try_to_lock_t());
+        if (lock.owns_lock()) {
+            const int m = g_mirror.load(std::memory_order_relaxed);
+            const int me = g_mirror_errors.load(std::memory_order_relaxed);
+            if (m >= 0) (void)hostfs::Flush(m);
+            if (me >= 0) (void)hostfs::Flush(me);
+        }
+    }
+}
 
 bool LogOpen(const std::string& local_state) {
     {
