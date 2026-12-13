@@ -355,19 +355,22 @@ TEST(GpuSubmitRingKeepsLast64InOrderAndMarksInFlight) {
     std::uint64_t first_seq = 0;
     for (std::uint64_t i = 1; i <= 70; ++i) {
         bbx::d3d12::GpuSubmitRecord meta{};
-        if (i == 9) {
+        // The distinctive entries live in the NEWEST window: the dump prints
+        // only the last 16 submits, newest first, so fixture data older than
+        // that is deliberately absent from Format()'s output.
+        if (i == 64) {
             meta.kind = bbx::d3d12::GpuSubmitKind::kUntile;
             meta.dispatch_x = 240;
             meta.dispatch_y = 135;
             meta.dispatch_z = 1;
             meta.bytes = 8294400;
             meta.ops = 1;
-        } else if (i == 10) {
+        } else if (i == 65) {
             meta.kind = bbx::d3d12::GpuSubmitKind::kUpload;
             meta.bytes = 2097152;
             meta.slab = 7;
             meta.ops = 4;
-        } else if (i == 11) {
+        } else if (i == 66) {
             meta.kind = bbx::d3d12::GpuSubmitKind::kPresent;
             meta.ops = 12;
         } else {
@@ -395,14 +398,25 @@ TEST(GpuSubmitRingKeepsLast64InOrderAndMarksInFlight) {
     CHECK_EQ(snap[2].submit_ms, std::uint32_t{27});  // seq 9 untouched by stale Complete(1)
     CHECK_EQ(snap[63].submit_ms, bbx::d3d12::GpuSubmitRecord::kInFlight);
 
-    const std::string text = ring.Format(/*completed_fence=*/6969);
+    const std::string text = ring.Format(/*completed_fence=*/7020);
     CHECK(text.find("type=untile dispatch=(240,135,1) bytes=8294400 slab=none") != std::string::npos);
-    CHECK(text.find("fence=6969") != std::string::npos);
+    CHECK(text.find("fence=7020") != std::string::npos);
     CHECK(text.find("[done]") != std::string::npos);
     CHECK(text.find("type=upload dispatch=(0,0,0) bytes=2097152 slab=7 ops=4") != std::string::npos);
-    CHECK(text.find("fence=6971 type=present") != std::string::npos);
+    CHECK(text.find("fence=7026 type=present") != std::string::npos);
     CHECK(text.find("cpu=IN_SUBMIT") != std::string::npos);
     CHECK(text.find("[PENDING]") != std::string::npos);
+    // Newest first, and only the newest 16: the entries that led to a stall
+    // must survive the fixed-size buffer no matter how full the ring is.
+    // Dump labels are snapshot positions: 64 kept, newest 16 = [63]..[48].
+    const std::size_t newest_line = text.find("submit[63]");
+    const std::size_t window_end = text.find("submit[48]");
+    const std::size_t dropped = text.find("submit[47]");
+    CHECK(newest_line != std::string::npos);
+    CHECK(window_end != std::string::npos);
+    CHECK(newest_line < window_end);
+    CHECK(dropped == std::string::npos);
+    CHECK(text.find("newest->oldest") != std::string::npos);
 }
 
 TEST(GpuSubmitRingDumpTriggersOnHangOrSlowPresentOver200Ms) {

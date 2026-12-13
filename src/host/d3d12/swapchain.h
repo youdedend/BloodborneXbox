@@ -33,6 +33,10 @@ public:
     // Bound flip-queue latency via DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
     // so Present() never blocks on an exhausted compositor queue.
     static constexpr std::uint32_t kMaxFrameLatency = 2;
+    // A raw DXGI Present at or above this is the compositor falling behind
+    // (normal is single-digit ms): Present() then marks the frame paced so the
+    // pacer backs off instead of escalating (the 281 -> 593 ms load burst).
+    static constexpr std::uint64_t kSlowPresentMs = 100;
     // The format the CoreWindow composite expects. R10G10B10A2 for HDR is a
     // later step; the backbuffer stays SDR-ranged for now and the present pass
     // applies the transfer.
@@ -135,6 +139,7 @@ private:
     bool last_present_paced_ = false;
     std::uint64_t last_queue_mutex_wait_ms_ = 0;
     std::uint64_t last_dxgi_call_ms_ = 0;
+    std::uint64_t last_slow_log_ms_ = 0;  // rate limit for the slow-present line
     // One line the first time a flip is paced, then nothing: see Present().
     int paced_logged_ = 0;
     // The gate's last refusal, so a hung device is one log line and not 60 a

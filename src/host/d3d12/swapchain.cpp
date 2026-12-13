@@ -478,6 +478,23 @@ Status Swapchain::Present(bool vsync) {
         Log("Present(%u, %u) failed: 0x%08lX", sync_interval, flags, static_cast<unsigned long>(hr));
         return FromHresult(hr);
     }
+    // A raw Present that took >= 100 ms means the compositor is draining more
+    // slowly than we are feeding it: this is the 281 -> 593 ms escalation from
+    // the .gfx load burst, and every millisecond of it was spent holding
+    // QueueMutex across the DXGI call (which then also silenced the fence
+    // behind it). Mark the frame paced so the pacer backs off a full period
+    // before the next flip instead of piling another one onto a queue that is
+    // already behind. Counted and logged (rate-limited), never an error.
+    if (SUCCEEDED(hr) && last_dxgi_call_ms_ >= kSlowPresentMs) {
+        last_present_paced_ = true;
+        const std::uint64_t now_ms = ::GetTickCount64();
+        if (now_ms - last_slow_log_ms_ >= 5000) {
+            last_slow_log_ms_ = now_ms;
+            Log("present slow: %llu ms inside DXGI Present (sync_interval=%u, flags=0x%X); "
+                "pacer backing off one frame period so the compositor can drain",
+                static_cast<unsigned long long>(last_dxgi_call_ms_), sync_interval, flags);
+        }
+    }
     // Present entered the DXGI flip queue, consuming the waitable latency slot.
     latency_slot_acquired_ = false;
     ++presents_;

@@ -160,6 +160,13 @@ std::atomic<const char*> g_ui_blocker{"none"};
 // std::string that ui-main is assigning.
 std::atomic<const char*> g_display_fault{""};
 std::atomic<std::uint64_t> g_present_count{0};
+// True while the guest has produced no frame for ~100 ms (boot and .gfx
+// loading, a hitch, the launcher): DrawFrame then presents host redraws with
+// SyncInterval=1 and no ALLOW_TEARING, so DXGI paces every flip to vblank and
+// the compositor can never be outrun. During the 39-41 s load burst tearing
+// presents backed up inside DXGI until the raw call itself reached 593 ms;
+// vsync-paced presents cannot queue faster than the display consumes them.
+std::atomic<bool> g_present_idle_vsync{false};
 std::atomic<bool> g_guest_launching{false};
 std::atomic<std::uint64_t> g_hang_exit_started_ms{0};
 // Lock-free monotonic GetTickCount64() stamps (low bit set when initialized)
@@ -3403,10 +3410,15 @@ void DrawFrame() {
                         1.80f * u);
         }
         AppendControllerLostCard(hud);
-        // Only unlock VSync / VRR tearing while Bloodborne is actually running;
-        // keeping the launcher and shader baker synced to display refresh avoids
-        // spinning at 110+ FPS in a static menu and frees CPU/GPU for DXC baking.
-        const bool vsync = bbx::bridge::Running() ? bbx::bridge::VsyncEnabled() : true;
+        // Only unlock VSync / VRR tearing while Bloodborne is actually running
+        // *and guest frames are flowing*; keeping the launcher, shader baker
+        // and the .gfx loading burst synced to display refresh avoids spinning
+        // past the compositor (and, with tearing off, makes Present's own
+        // vblank wait the backpressure the flip queue needs).
+        const bool vsync =
+            !bbx::bridge::Running() ||
+            g_present_idle_vsync.load(std::memory_order_relaxed) ||
+            bbx::bridge::VsyncEnabled();
         g_ui_loop_phase.store("DrawFrame_Present", std::memory_order_release);
         const auto present_begin = std::chrono::steady_clock::now();
         const bbx::d3d12::Status status =
@@ -4549,6 +4561,13 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
         bool prev_usb_sync = false;
         std::string prev_toast;
         bool force_redraw = true;
+        // Guest-flow detector for the idle-vs-tearing present decision: flips
+        // arrive from the guest's video HLE once per guest frame (bridge::
+        // Flips), so a gap of ~100 ms (3+ frames at 30 fps) means loading or
+        // idle rather than gameplay.
+        std::uint64_t prev_guest_flips = 0;
+        std::uint64_t last_guest_flip_ms = 0;
+        bool prev_idle_vs = false;
         while (!g_session.quit && !g_window_closed.load(std::memory_order_relaxed)) {
             g_last_ui_heartbeat_ms.store(
                 static_cast<std::uint64_t>(::GetTickCount64()) | 1ull,
@@ -5065,6 +5084,24 @@ struct LauncherView : winrt::implements<LauncherView, winrt::Windows::Applicatio
 
             const bool has_pending_guest =
                 running_now && g_session.gpu != nullptr && g_session.gpu->HasPendingGuestFrame();
+            const std::uint64_t guest_flips = bbx::bridge::Flips();
+            if (guest_flips != prev_guest_flips) {
+                prev_guest_flips = guest_flips;
+                last_guest_flip_ms = static_cast<std::uint64_t>(::GetTickCount64());
+            }
+            const bool guest_flowing =
+                has_pending_guest ||
+                (last_guest_flip_ms != 0 &&
+                 static_cast<std::uint64_t>(::GetTickCount64()) - last_guest_flip_ms < 100u);
+            const bool idle_vs = running_now && !guest_flowing;
+            g_present_idle_vsync.store(idle_vs, std::memory_order_relaxed);
+            if (idle_vs != prev_idle_vs) {
+                prev_idle_vs = idle_vs;
+                bbx::platform::LogMirroredMessage(
+                    bbx::platform::Level::kInfo, "present mode: %s",
+                    idle_vs ? "idle/loading - SyncInterval=1, tearing off (compositor-paced)"
+                            : "guest frames flowing - configured vsync/VRR restored");
+            }
             const bool ctrl_lost_now = g_controller_lost.load(std::memory_order_relaxed);
             const std::string toast_now =
                 running_now ? bbx::bridge::ActiveToastMessage() : std::string{};

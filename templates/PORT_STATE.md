@@ -841,3 +841,55 @@ reason on an empty object — it now prints it and carries it as a
 DXC message became readable at all. CI 49072895047 GREEN; release
 `Xbox-Pre-release-20261213-345388a` (bbxbox-XboxSeriesXS-UWP.zip).
 Commits: 202549b (safeguards), 97e550d (annotation), 345388a (uint).
+
+## 9. Present Backpressure / Load-Burst Hardening (2026-12-13, Run "xbox caps" abort at ~40 s)
+
+**Evidence (user's console run, safeguards build):** `xbox caps` aborted
+before a hard freeze: not OOM (1208/5120 Low), not guest 3D (draws 0,
+PSOs 0, removed 0x00000000), queue idle (qmu 0 ms) while the raw DXGI
+call escalated 281 -> 593 ms inside `IDXGISwapChain::Present`
+(frame 960: present 329 ms, frame 961: present 631 ms); heartbeat stuck
+`ph=EndFrame_Submit own=Present stage=enter`; `gpu stalled: fence
+962/964 (2 outstanding), silent 294 ms` (the stall is the symptom: the
+slow Present holds QueueMutex, so Signal cannot advance the fence);
+presents=960 in ~40 s against guest frames=19 (+6 dropped) - the host
+was flipping at the fps cap through the whole Scaleform .gfx load with
+ALLOW_TEARING, and ui_hb/present_hb jumped 0-1 -> 31/109 ms at the same
+instant (the loop inside the escalating call, not thread starvation).
+
+**Already in place (verified, left alone):** swapchain = 3 buffers,
+FLIP_DISCARD, created with ALLOW_TEARING + FRAME_LATENCY_WAITABLE_OBJECT
+(swapchain.cpp:75-125, retries logged), `SetMaximumFrameLatency(2)` +
+`GetFrameLatencyWaitableObject` (:145-159); `AcquireFrameSlot(16 ms)`
+bounded wait on that handle BEFORE gpu_mutex and the present submit
+(d3d12_session.cpp:993) with skip-on-timeout; `DXGI_PRESENT_DO_NOT_WAIT`
+while the watch gate is healthy/hung-aware (swapchain.cpp:369,
+bbx_gpu_watch.cpp:22-46); gpu_mutex try-lock 25 ms skip; ProcessEvents
+and Present are sequential on ui-main (same thread - they cannot contend
+with each other, only serialize); ui-main is ABOVE_NORMAL + ui affinity
+(main.cpp:226-228), the guest thread BELOW_NORMAL (bbhost_bridge.cpp:1615),
+the E:/ hostfs reader BELOW_NORMAL (host_fs_uwp.cpp:238), log worker
+BELOW_NORMAL (log.cpp:186) - guest I/O cannot starve the UI or the
+compositor; `frame_mutex` holders are counter/flag copies only
+(d3d12_session.cpp:584-589/:1080-1095) - no I/O or driver calls under it.
+
+**Changed this run:**
+1. Guest-flow present mode (main.cpp): `bridge::Flips()` comes from the
+   guest's video HLE once per guest frame; a gap >= 100 ms (3+ frames at
+   30 fps) means loading/idle, and `g_present_idle_vsync` then forces
+   `SyncInterval=1` with no ALLOW_TEARING for host redraws (DrawFrame,
+   main.cpp:3415-3421) - vblank-paced by DXGI itself, so the flip queue
+   cannot outrun the compositor during the .gfx burst. Gameplay with
+   fresh frames keeps the configured VRR/tearing path unchanged. Mode
+   changes log one `present mode:` line.
+2. Slow-present circuit breaker (swapchain.cpp Present): a raw DXGI call
+   >= `kSlowPresentMs` (100 ms, swapchain.h:36-39) marks the frame paced,
+   so HostPresentPacer backs off a full period instead of escalating
+   281 -> 593 -> abort (rate-limited `present slow:` line carrying
+   sync_interval/flags/call ms).
+3. Submit-ring dumps print only the NEWEST 16 entries, newest->oldest
+   (bbx_gpu_watch.cpp FormatTo), so the fixed 8 KiB Format() buffer and
+   the ~3 KiB device-lost detail buffer can never truncate the submits
+   that led to a stall (the abort hid fence 962..966 behind a cut at
+   submit[20]). The `xbox caps` abort (max_present_ms_abort=1800) stays
+   as the backstop.

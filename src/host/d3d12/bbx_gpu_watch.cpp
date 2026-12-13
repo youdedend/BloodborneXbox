@@ -564,11 +564,20 @@ std::size_t GpuSubmitRing::FormatTo(char* out, std::size_t cap, std::uint64_t co
         append(header);
         return pos;
     }
+    // Only the newest entries, newest first: a stall report is about the
+    // submits that led to it, and every consumer of this dump (the 8 KiB
+    // Format() string and the ~3 KiB device-lost detail buffer) truncates the
+    // tail - which in an oldest-first dump is exactly where the newest, most
+    // relevant submits live (the load-burst abort hid fence 962..966 behind a
+    // cut at submit[20]).
+    constexpr std::size_t kMaxLines = 16;
+    const std::size_t newest = count > kMaxLines ? count - kMaxLines : 0;
     std::snprintf(header, sizeof(header),
-                  "gpu submit ring: last %zu submit(s) (completed fence=%llu, oldest->newest):\n",
-                  count, static_cast<unsigned long long>(completed_fence));
+                  "gpu submit ring: %zu newest submit(s) of %zu (completed fence=%llu, "
+                  "newest->oldest):\n",
+                  count - newest, count, static_cast<unsigned long long>(completed_fence));
     append(header);
-    for (std::size_t i = 0; i < count; ++i) {
+    for (std::size_t i = count; i-- > newest;) {
         char line[280];
         FormatSubmitLine(line, sizeof(line), snap[i], true, completed_fence);
         append("  submit[");
