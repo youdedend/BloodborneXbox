@@ -1,4 +1,9 @@
 #include "host/window.h"
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#include "uwp_host.h"
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL_main.h>
+#endif
 #include "host/plugin_panel.h"
 #include "core/host_clock.h"
 #include "core/portable.h"
@@ -11,6 +16,9 @@
 #include "engine/option_menu.h"
 #include "hle/modules.h"
 #include "host/bindings.h"
+#if defined(_WIN32) && defined(BBHOST_BLOODBORNE_X_NATIVE_RENDERER) && !defined(BBHOST_BLOODBORNE_X_UWP)
+#include "native_menu_seam.h"
+#endif
 #include "host/framegen.h"
 #include "host/options.h"
 #include "host/settings.h"
@@ -34,6 +42,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -52,6 +61,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <vulkan/vulkan_win32.h>
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#include <libloaderapi2.h>
+#endif
 #endif
 #endif
 
@@ -196,6 +208,79 @@ std::string g_text_label = "Enter name";  // what the box over the game asks for
 #if defined(BBHOST_HAVE_SDL3)
 
 SDL_Window* g_window = nullptr;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+BbUwpHost g_uwp_host{};
+BbUwpHost2 g_uwp_text{};
+bool g_uwp_text_pending = false; // under g_text_mu
+HMODULE g_uwp_driver = nullptr;
+std::atomic<bool> g_uwp_quit{false};
+
+struct UwpTouch {
+    enum class Phase { Idle, Contact, Click, Release };
+    Phase phase = Phase::Idle;
+    std::uint64_t expiry = 0;
+    std::array<std::uint8_t, 4> pending{};
+    std::size_t first = 0, count = 0;
+    std::uint8_t id = 0, side = BB_UWP_TOUCH_LEFT;
+    bool held = false;
+
+    void update(PadState& pad, std::uint8_t request) {
+        constexpr std::uint32_t touch_click = 0x100000;
+        const bool pressed = (pad.buttons & touch_click) != 0;
+        pad.buttons &= ~touch_click;
+        if (!pad.connected || request == BB_UWP_TOUCH_CANCEL) {
+            first = count = 0;
+            held = false;
+            phase = Phase::Release;
+            expiry = pad.timestamp + 55000;
+            return;
+        }
+        if (request == BB_UWP_TOUCH_NONE && pressed && !held) request = BB_UWP_TOUCH_LEFT;
+        held = pressed;
+        if ((request == BB_UWP_TOUCH_LEFT || request == BB_UWP_TOUCH_RIGHT) && count < pending.size()) {
+            pending[(first + count) % pending.size()] = request;
+            ++count;
+        }
+        if (pad.timestamp >= expiry) {
+            switch (phase) {
+            case Phase::Contact:
+                phase = Phase::Click;
+                expiry = pad.timestamp + 65000;
+                break;
+            case Phase::Click:
+                phase = Phase::Release;
+                expiry = pad.timestamp + 55000;
+                break;
+            case Phase::Release:
+                phase = Phase::Idle;
+                [[fallthrough]];
+            case Phase::Idle:
+                if (!count) break;
+                side = pending[first];
+                first = (first + 1) % pending.size();
+                --count;
+                id = (id + 1) & 0x7f;
+                phase = Phase::Contact;
+                expiry = pad.timestamp + 40000;
+                break;
+            }
+        }
+        if (phase == Phase::Contact || phase == Phase::Click) {
+            pad.touch_count = 1;
+            pad.touch[0] = {static_cast<std::uint16_t>(side == BB_UWP_TOUCH_RIGHT ? 1440 : 480), 471, id, true};
+            if (phase == Phase::Click) pad.buttons |= touch_click;
+        }
+    }
+};
+UwpTouch g_uwp_touch;
+
+void uwp_pixel_size(int& w, int& h) {
+    std::uint32_t width = 0, height = 0;
+    g_uwp_host.extent(g_uwp_host.context, &width, &height);
+    w = static_cast<int>(width);
+    h = static_cast<int>(height);
+}
+#endif
 
 // When the pointer last moved or clicked. DS3's CSMouseMan hides the cursor
 // after five seconds without either (its +0x08, 5.0f), so a player who has
@@ -635,7 +720,11 @@ bool surface_size_changed() {
     VkExtent2D now = caps.currentExtent;
     if (now.width == 0xFFFFFFFFu) {
         int w = 0, h = 0;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        uwp_pixel_size(w, h);
+#else
         SDL_GetWindowSizeInPixels(g_window, &w, &h);
+#endif
         now = {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h)};
     }
     const bool changed = now.width != g_vk.extent.width || now.height != g_vk.extent.height;
@@ -695,7 +784,11 @@ bool vk_create_swapchain() {
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == 0xFFFFFFFFu) {
         int w = 0, h = 0;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        uwp_pixel_size(w, h);
+#else
         SDL_GetWindowSizeInPixels(g_window, &w, &h);
+#endif
         extent = {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h)};
     }
     // A minimized window's surface is 0x0 on Windows, and no swapchain can be
@@ -879,12 +972,17 @@ bool vk_create_swapchain() {
 }
 
 bool vk_start() {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    constexpr const char* ext[]{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+    constexpr std::uint32_t next = 2;
+#else
     std::uint32_t next = 0;
     const char* const* ext = SDL_Vulkan_GetInstanceExtensions(&next);
     if (!ext) {
         host_log("vulkan: SDL has no instance extensions (%s)", SDL_GetError());
         return false;
     }
+#endif
     if (!host_gpu_init(ext, next, true)) {
         host_log("vulkan: shared GPU device unavailable");
         return false;
@@ -905,12 +1003,29 @@ bool vk_start() {
             vkGetInstanceProcAddr(g_vk.instance, "vkGetPhysicalDeviceSurfacePresentModes2EXT"));
     }
 #endif
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    // The configured Dozen presenter uses the launcher's SwapChainPanel for this null HWND.
+    VkWin32SurfaceCreateInfoKHR surface{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+    const auto create_surface = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(
+        vkGetInstanceProcAddr(g_vk.instance, "vkCreateWin32SurfaceKHR"));
+    if (!create_surface || create_surface(g_vk.instance, &surface, nullptr, &g_vk.surface) != VK_SUCCESS) {
+        host_log("vulkan: Xbox composition surface creation failed");
+        return false;
+    }
+#else
     if (!SDL_Vulkan_CreateSurface(g_window, g_vk.instance, nullptr, &g_vk.surface)) {
         host_log("vulkan: surface creation failed: %s", SDL_GetError());
         return false;
     }
+#endif
+    const auto checked = [](VkResult result, const char* operation) {
+        if (result == VK_SUCCESS) return true;
+        host_log("vulkan: %s during startup failed: %d", operation, static_cast<int>(result));
+        return false;
+    };
     VkBool32 present = VK_FALSE;
-    vkGetPhysicalDeviceSurfaceSupportKHR(g_vk.phys, g_vk.family, g_vk.surface, &present);
+    if (!checked(vkGetPhysicalDeviceSurfaceSupportKHR(g_vk.phys, g_vk.family, g_vk.surface, &present),
+                 "checking presentation support")) return false;
     if (!present) {
         host_log("vulkan: the GPU queue family cannot present to this surface");
         return false;
@@ -927,18 +1042,23 @@ bool vk_start() {
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = g_vk.family;
-    vkCreateCommandPool(g_vk.device, &pci, nullptr, &g_vk.pool);
+    if (!checked(vkCreateCommandPool(g_vk.device, &pci, nullptr, &g_vk.pool),
+                 "creating the presentation command pool")) return false;
     VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cai.commandPool = g_vk.pool;
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = 1;
-    vkAllocateCommandBuffers(g_vk.device, &cai, &g_vk.cmd);
+    if (!checked(vkAllocateCommandBuffers(g_vk.device, &cai, &g_vk.cmd),
+                 "allocating the presentation command buffer")) return false;
     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    vkCreateSemaphore(g_vk.device, &sci, nullptr, &g_vk.acquire_sem);
-    vkCreateSemaphore(g_vk.device, &sci, nullptr, &g_vk.render_sem);
+    if (!checked(vkCreateSemaphore(g_vk.device, &sci, nullptr, &g_vk.acquire_sem),
+                 "creating the image-acquire semaphore") ||
+        !checked(vkCreateSemaphore(g_vk.device, &sci, nullptr, &g_vk.render_sem),
+                 "creating the frame-complete semaphore")) return false;
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    vkCreateFence(g_vk.device, &fci, nullptr, &g_vk.fence);
+    if (!checked(vkCreateFence(g_vk.device, &fci, nullptr, &g_vk.fence),
+                 "creating the presentation fence")) return false;
     VkFenceCreateInfo afci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vkCreateFence(g_vk.device, &afci, nullptr, &g_vk.acquire_fence) != VK_SUCCESS) g_vk.acquire_fence = VK_NULL_HANDLE;
     g_vk.ok = true;
@@ -2336,9 +2456,64 @@ bool window_start_impl(int width, int height, const char* title);
 // thread exits. Made on the helper, it showed for a moment and was gone (a
 // Windows 11 laptop, every run), while the game ran on without it; the
 // caller is the thread that pumps it (run_guest_start).
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+extern "C" __declspec(dllexport) int bbhost_uwp_set_host(const BbUwpHost* host) {
+    if (!host || host->size < sizeof(BbUwpHost) || host->version < 1 ||
+        !host->extent || !host->attach_swapchain || !host->read_input || !host->closed) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (g_active) return ERROR_BUSY;
+    const HMODULE driver = LoadPackagedLibrary(L"Engines\\CUSA00900\\vulkan_dzn.dll", 0);
+    if (!driver) return static_cast<int>(GetLastError());
+    using Presenter = HRESULT (*)(uint32_t, void*, void (*)(void*, uint32_t*, uint32_t*), int32_t (*)(void*, void*));
+    const auto set_presenter = reinterpret_cast<Presenter>(GetProcAddress(driver, "dzn_uwp_set_presenter"));
+    if (!set_presenter) {
+        FreeLibrary(driver);
+        return ERROR_PROC_NOT_FOUND;
+    }
+    const HRESULT result = set_presenter(1, host->context, host->extent, host->attach_swapchain);
+    if (FAILED(result)) {
+        FreeLibrary(driver);
+        return static_cast<int>(result);
+    }
+    if (g_uwp_driver) FreeLibrary(g_uwp_driver);
+    g_uwp_driver = driver;
+    g_uwp_host = *host;
+    g_uwp_text = {};
+    if (host->version >= 2 && host->size >= sizeof(BbUwpHost2)) {
+        const auto* with_text = reinterpret_cast<const BbUwpHost2*>(host);
+        if (with_text->text_begin && with_text->text_poll && with_text->text_cancel) g_uwp_text = *with_text;
+    }
+    g_uwp_touch = {};
+    g_uwp_quit.store(false, std::memory_order_relaxed);
+    return 0;
+}
+#endif
+
 bool host_window_start(int width, int height, const char* title) {
     g_shell_started.store(true, std::memory_order_release);  // host_display_refresh_hz
-#if defined(BBHOST_HAVE_SDL3) && defined(_WIN32)
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    (void)width;
+    (void)height;
+    (void)title;
+    if (!g_uwp_host.extent) {
+        host_log("Xbox composition: UWP host callbacks are unavailable");
+        return false;
+    }
+    // The UWP launcher owns the entry point and does not go through SDL_main.
+    SDL_SetMainReady();
+    if (!SDL_Init(0)) {
+        host_log("Xbox composition: SDL initialization failed: %s", SDL_GetError());
+        return false;
+    }
+    if (!vk_start()) {
+        SDL_Quit();
+        return false;
+    }
+    note_input(InputDevice::Pad);
+    g_active = true;
+    return true;
+#elif defined(BBHOST_HAVE_SDL3) && defined(_WIN32)
     return window_start_impl(width, height, title);
 #elif defined(BBHOST_HAVE_SDL3)
     // The shared state lives past a return from here (the thread may not
@@ -2399,8 +2574,25 @@ bool window_start_impl(int width, int height, const char* title) {
     // or Fullscreen is only a wish until here (host_window_set_mode). Both
     // start as the desktop's fullscreen; Fullscreen then takes its own mode.
     const int mode = g_want_mode.load();
-    g_window = SDL_CreateWindow(title, width, height,
-                                SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | (mode != 0 ? SDL_WINDOW_FULLSCREEN : 0));
+#if defined(_WIN32) && defined(BBHOST_BLOODBORNE_X_NATIVE_RENDERER) && !defined(BBHOST_BLOODBORNE_X_UWP)
+    const bool native_draw_window = bloodborne::d3d12::native_live_window_requested();
+#else
+    constexpr bool native_draw_window = false;
+#endif
+    g_window = SDL_CreateWindow(native_draw_window ? "Bloodborne X - D3D12 draw validation" : title,
+                                width, height, (native_draw_window ? 0 : SDL_WINDOW_VULKAN) |
+                                SDL_WINDOW_RESIZABLE | (mode != 0 ? SDL_WINDOW_FULLSCREEN : 0));
+    if (g_window && native_draw_window) {
+#if defined(_WIN32) && defined(BBHOST_BLOODBORNE_X_NATIVE_RENDERER) && !defined(BBHOST_BLOODBORNE_X_UWP)
+        auto* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+        if (!bloodborne::d3d12::native_live_window_start(hwnd)) {
+            SDL_DestroyWindow(g_window);
+            g_window = nullptr;
+            SDL_Quit();
+            return false;
+        }
+#endif
+    }
     if (g_window && mode != 0) apply_window_mode(mode);
     if (!g_window) {
         host_log("SDL_CreateWindow failed: %s", SDL_GetError());
@@ -2420,7 +2612,7 @@ bool window_start_impl(int width, int height, const char* title) {
     // A pad in at the start is what the player is holding until they touch
     // something else - the prompts start as its glyphs, as they always did.
     if (!g_pads.empty()) note_input(InputDevice::Pad);
-    if (!vk_start()) {
+    if (!native_draw_window && !vk_start()) {
         host_log("vulkan presenter unavailable; window without presentation");
     }
     g_active = true;
@@ -2433,7 +2625,47 @@ bool window_start_impl(int width, int height, const char* title) {
 MouseState host_mouse_state();
 
 bool host_window_pump() {
-#if defined(BBHOST_HAVE_SDL3)
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (!g_active || g_uwp_quit.load(std::memory_order_relaxed) || g_uwp_host.closed(g_uwp_host.context)) return false;
+    BbUwpPad input{};
+    g_uwp_host.read_input(g_uwp_host.context, &input);
+    PadState next{};
+    next.timestamp = host_clock_monotonic_ns() / 1000;
+    next.connected = input.connected != 0;
+    if (next.connected) {
+        const auto& settings = host_settings_ref();
+        const auto axis = [](std::uint8_t value) {
+            return static_cast<std::int16_t>(std::clamp((static_cast<int>(value) - 128) * 258, -32767, 32767));
+        };
+        stick_deadzone(axis(input.left_x), axis(input.left_y), settings.stick_inner[0], settings.stick_outer[0],
+                       &next.lx, &next.ly);
+        stick_deadzone(axis(input.right_x), axis(input.right_y), settings.stick_inner[1], settings.stick_outer[1],
+                       &next.rx, &next.ry);
+        for (int i = 0; i < kPadInputs; ++i) {
+            if (!(input.buttons & host_pad_input_bit(i))) continue;
+            const auto play = host_pad_play_bit(i), menu = host_pad_menu_bit(i);
+            next.buttons |= play;
+            if (play != menu) {
+                next.play_buttons |= play;
+                next.menu_buttons |= menu;
+            }
+            if (play == kL2 && i != kPadL2) next.l2 = 255;
+            if (play == kR2 && i != kPadR2) next.r2 = 255;
+        }
+        if (host_pad_play_bit(kPadL2) == kL2) next.l2 = std::max(next.l2, input.l2);
+        if (host_pad_play_bit(kPadR2) == kR2) next.r2 = std::max(next.r2, input.r2);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_pad_mu);
+        g_uwp_touch.update(next, input.touch_request);
+        g_pad = next;
+    }
+    option_menu_poll();
+    int width = 0, height = 0;
+    uwp_pixel_size(width, height);
+    host_options_frame(static_cast<float>(width), static_cast<float>(height));
+    return true;
+#elif defined(BBHOST_HAVE_SDL3)
     if (!g_active) {
         return true;
     }
@@ -3149,17 +3381,45 @@ void host_text_entry_begin(const char* initial_utf8, unsigned max_chars, bool hi
     g_text_hidden = hidden;
     g_text_result = 0;
     g_text_want = true;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (g_uwp_text_pending) g_uwp_text.text_cancel(g_uwp_host.context);
+    g_uwp_text_pending = false;
+    if (g_uwp_text.text_begin) {
+        const auto flags = std::min(max_chars, 256u) | (hidden ? BB_UWP_TEXT_PASSWORD : 0) |
+                           (select_initial ? BB_UWP_TEXT_SELECT : 0);
+        g_uwp_text_pending = g_uwp_text.text_begin(g_uwp_host.context, g_entry.text.c_str(), g_text_label.c_str(), flags) == 1;
+    }
+    if (!g_uwp_text_pending) g_text_result = 2;
+#endif
 }
 
 int host_text_entry_poll(std::string& text_utf8) {
     std::lock_guard<std::mutex> lock(g_text_mu);
-    text_utf8 = g_entry.text;
     if (!g_active) return 2;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (g_uwp_text_pending) {
+        std::array<char, 4 * 256 + 1> input{};
+        const auto result = g_uwp_text.text_poll(g_uwp_host.context, input.data(), input.size());
+        if (result != 0) {
+            g_uwp_text_pending = false;
+            g_text_result = result == 1 ? 1 : 2;
+            if (result == 1) {
+                input.back() = '\0';
+                g_entry.begin(input.data(), g_entry.max_chars, g_entry.charset, false);
+            }
+        }
+    }
+#endif
+    text_utf8 = g_entry.text;
     return g_text_result;
 }
 
 void host_text_entry_end() {
     std::lock_guard<std::mutex> lock(g_text_mu);
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (g_uwp_text_pending) g_uwp_text.text_cancel(g_uwp_host.context);
+    g_uwp_text_pending = false;
+#endif
     g_text_want = false;
     g_text_result = 0;
 }
@@ -3241,7 +3501,9 @@ const char* host_present_step(double& seconds) {
 }
 
 void host_window_error_box(const char* title, const char* text) {
-#if defined(BBHOST_HAVE_SDL3)
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    host_log("%s: %s", title, text);
+#elif defined(BBHOST_HAVE_SDL3)
     if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, text, nullptr)) host_log("window: the message box failed: %s", SDL_GetError());
 #else
     (void)title;
@@ -3255,6 +3517,9 @@ void host_window_stop() {
         return;
     }
     g_active = false;
+#if defined(_WIN32) && defined(BBHOST_BLOODBORNE_X_NATIVE_RENDERER) && !defined(BBHOST_BLOODBORNE_X_UWP)
+    bloodborne::d3d12::native_live_window_stop();
+#endif
     {
         std::lock_guard<std::mutex> lk(g_present_mu);
         g_present_quit = true;
@@ -3279,7 +3544,7 @@ void host_window_stop() {
     // The guest's audio threads are still running: SDL_Quit would destroy the
     // streams under their writes.
     host_audio_shutdown();
-    SDL_DestroyWindow(g_window);
+    if (g_window) SDL_DestroyWindow(g_window);
     SDL_Quit();
 #endif
 }
@@ -3533,7 +3798,9 @@ std::uint64_t host_input_serial() {
 }
 
 bool host_pad_present() {
-#if defined(BBHOST_HAVE_SDL3)
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    return host_pad_state().connected;
+#elif defined(BBHOST_HAVE_SDL3)
     std::lock_guard<std::mutex> lock(g_pads_mu);
     return !g_pads.empty();
 #else
@@ -3609,7 +3876,11 @@ bool host_window_display_now(int* w, int* h) {
 }
 
 bool host_window_desktop_size(int* w, int* h) {
-#if defined(BBHOST_HAVE_SDL3)
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (!g_uwp_host.extent) return false;
+    uwp_pixel_size(*w, *h);
+    return *w > 0 && *h > 0;
+#elif defined(BBHOST_HAVE_SDL3)
     if (!g_window_made.load() || !g_window) return false;
     const SDL_DisplayID d = SDL_GetDisplayForWindow(g_window);
     const SDL_DisplayMode* m = d ? SDL_GetDesktopDisplayMode(d) : nullptr;
@@ -3634,7 +3905,9 @@ bool host_window_pixels(int* w, int* h) {
 }
 
 void host_window_request_quit() {
-#if defined(BBHOST_HAVE_SDL3)
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    g_uwp_quit.store(true, std::memory_order_relaxed);
+#elif defined(BBHOST_HAVE_SDL3)
     // The event closing the window sends: the pump returns false and the
     // run ends the way it does then.
     SDL_Event e{};

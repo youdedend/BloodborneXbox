@@ -205,6 +205,52 @@ LONG CALLBACK crash_veh(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+void report_native_pipeline_trace() {
+    wchar_t xbox[2]{};
+    if (GetEnvironmentVariableW(L"BBHOST_UWP_XBOX_OPTIONS", xbox, 2) != 1 || xbox[0] != L'1') return;
+
+    // The Dozen trace is flushed before each call into the native compiler.
+    // Carry a bounded tail into bbhost.log even when the caller has no second
+    // log file, without taking any of the driver's own locks.
+    wchar_t path[1024];
+    constexpr wchar_t suffix[] = L"\\dzn-pipelines.log";
+    const DWORD len = GetEnvironmentVariableW(L"BB_GPU_USER_DIR", path, 1024);
+    if (!len || len + sizeof(suffix) / sizeof(*suffix) > 1024) return;
+    std::memcpy(path + len, suffix, sizeof(suffix));
+    const HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+
+    char data[4096];
+    LARGE_INTEGER size{}, start{};
+    DWORD count = 0;
+    bool read = false;
+    if (GetFileSizeEx(file, &size)) {
+        start.QuadPart = size.QuadPart > sizeof(data) ? size.QuadPart - sizeof(data) : 0;
+        if (SetFilePointerEx(file, start, nullptr, FILE_BEGIN))
+            read = ReadFile(file, data, sizeof(data), &count, nullptr) != FALSE;
+    }
+    CloseHandle(file);
+    if (!read || !count) return;
+
+    const char* recent[12]{};
+    unsigned events = 0;
+    char* line = data;
+    for (DWORD i = 0; i < count; ++i) {
+        if (data[i] != '\n') continue;
+        data[i] = '\0';
+        if (std::strncmp(line, "tick=", 5) == 0 && std::strstr(line, " native PSO "))
+            recent[events++ % 12] = line;
+        line = data + i + 1;
+    }
+    if (!events) return;
+    host_log("crash: recent Dozen pipeline calls (fault thread %u)", static_cast<unsigned>(GetCurrentThreadId()));
+    for (unsigned i = events > 12 ? events - 12 : 0; i < events; ++i)
+        host_log("crash: dzn %s", recent[i % 12]);
+}
+#endif
+
 LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     host_log_force_on();
@@ -213,6 +259,9 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
     // faults (every thrown exception passes it first), so the report of
     // where it was thrown is made here.
     if (!reportable(code) && t_reporting++ == 0) report(ep);
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (code != EXCEPTION_STACK_OVERFLOW) report_native_pipeline_trace();
+#endif
     hle_fs_log_recent_opens();
     host_log("crash: unhandled exception 0x%lx%s at 0x%llx; exiting 139", static_cast<unsigned long>(code),
              code == 0x20474343 ? " (a C++ exception nothing caught)" : "", static_cast<unsigned long long>(ep->ContextRecord->Rip));

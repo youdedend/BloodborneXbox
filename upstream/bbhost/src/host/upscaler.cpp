@@ -373,7 +373,7 @@ static bool layer_test() {
     }();
     return on;
 }
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(BBHOST_BLOODBORNE_X_UWP)
 bool bbsuite_layer_present() {
     if (layer_test()) return true;
     static const bool present = [] {

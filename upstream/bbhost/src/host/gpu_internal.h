@@ -187,6 +187,10 @@ struct Chunk {
     VkDeviceAddress address = 0;  // of byte `lo` of the chunk
     std::uint64_t size = 0;
     std::uint64_t lo = 0;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    void* host_view = nullptr;  // released only after the Vulkan buffer and memory
+    std::uint64_t mapping_id = 0;  // flexible memory allocation, even if its VA was reused
+#endif
     std::vector<VkDeviceMemory> pieces;  // dma-buf imports bound into a sparse `buffer` (gpu.cpp, dmabuf_span)
     // The idle census (BBHOST_IMPORT_IDLE_CENSUS=1, gpu.cpp): when it was made
     // and last found by dmem_import (steady ms, flip).
@@ -880,6 +884,7 @@ enum HeapClass : int { kHeapTargets = 0, kHeapTextures = 1 };
 bool image_memory_alloc(const VkMemoryRequirements& req, ImageMemory& out, bool texture = false, int cls = -1);
 // The class of the block `m` was placed in (-1: none, -2: memory of its own).
 int image_memory_class_locked(const ImageMemory& m);
+std::uint64_t image_heap_block_bytes();
 bool image_heap_classes_on();  // BBHOST_HEAP_CLASSES
 // The textures' block in video memory with the least in use, not one in
 // `skip` (-1: none, or only one texture block), what it has in use, and the
@@ -2543,7 +2548,7 @@ std::uint64_t textures_replacements();
 // A T#'s base address in bytes (word0 plus word1[7:0], << 8). BASE_ADDRESS_HI
 // is documented as address bits but this title writes 0x40 there on some
 // descriptors whose real base is in word0; those fall back to word0 << 8.
-// A mapped unshifted word0 is a V#, not a T# — do not use it as an image base.
+// A mapped unshifted word0 is a V#, not a T# â€” do not use it as an image base.
 std::uint64_t tsharp_base(const std::uint32_t* w);
 // A prefetched image's T# base: its view entry's (stage 2), else decoded from its words.
 inline std::uint64_t image_base(const StageImages::Image& im) { return im.base ? im.base : tsharp_base(im.w); }

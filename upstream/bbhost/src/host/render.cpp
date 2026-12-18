@@ -4,6 +4,7 @@
 // translator (the vertex shader with its fetch shader inlined); index buffers
 // come straight from the imported guest memory.
 #include "core/image_file.h"
+#include "host/vulkan_rendering.h"
 #include "core/portable.h"
 #include "core/host_clock.h"
 #include "engine/gx_resources.h"
@@ -15,6 +16,7 @@
 #include "host/clip_control.h"
 #include "host/copy_census.h"
 #include "host/full_write.h"
+#include "host/gamma_fullscreen_spv.h"
 #include "host/gpu_internal.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
@@ -53,6 +55,7 @@
 #include "host/draw_capture.h"
 #include "host/shaders/particleargs.spv.h"
 #include "host/shaders/gbuffer_flat_frag.spv.h"
+#include "host/shaders/depth_position.spv.h"
 #include "gcn/container.h"
 #include "gcn/gs_vertex.h"
 #include "gcn/lift.h"
@@ -11369,6 +11372,62 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     const PipelineBuildScope build_scope(pl, "created");
     const RunOnlyCache run_only(pl.hlsl_salted);  // an edited shader's: its libraries and pipeline the run's own
     if (pl.hlsl_salted) override_note_pipeline();
+    const GfxFixedState f = fixed_state(s);
+    struct ScopedShader {
+        VkShaderModule handle = VK_NULL_HANDLE;
+        ~ScopedShader() { if (handle) vkDestroyShaderModule(g.device, handle, nullptr); }
+    } gamma_vertex, depth_vertex;
+    const VkVertexInputAttributeDescription* depth_position = nullptr;
+#ifdef BBHOST_BLOODBORNE_X_UWP
+    // This exact gamma draw covers the full viewport and its fragment shader
+    // reads pixel coordinates and the three original LUT layers. The guest's
+    // fourth corner is unnecessary when an oversized triangle is clipped.
+    if (s.rect && !pl.tess_hw && !pl.gs_native && !pl.hlsl_salted &&
+        f.cull_mode == VK_CULL_MODE_NONE && pl.name == "89cda9e4+38d65b32") {
+        VkShaderModuleCreateInfo shader{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        shader.codeSize = sizeof(kGammaFullscreenSpirv);
+        shader.pCode = kGammaFullscreenSpirv;
+        if (vkCreateShaderModule(g.device, &shader, nullptr, &gamma_vertex.handle) != VK_SUCCESS) {
+            pl.failed = true;
+            return false;
+        }
+        host_log("render: gamma pass uses a clipped full-screen triangle");
+    }
+#endif
+    bool include_fragment = pl.ps.module != VK_NULL_HANDLE;
+#ifdef BBHOST_BLOODBORNE_X_UWP
+    // GXSimple_Color_F only exports colour. In this title-screen draw there
+    // are no colour targets, and the shader has no depth export, discard or
+    // writes to storage. The depth and stencil state still runs as requested.
+    if (include_fragment && !pl.hlsl_salted && !pl.clip_discard && !pl.tess_hw && !pl.gs_native &&
+        !s.host_gbuffer && !s.rect && f.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
+        f.color_formats.empty() && f.depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+        pl.name == "34e8a281+9837d1c8") {
+        include_fragment = false;
+        host_log("render: GXSimple depth/stencil pipeline omits unused colour export");
+        // On the ordinary lifted vertex-input path, this shader bitcasts
+        // attribute 0 to clip-space XYZ (W = 1). Its colour varying has no
+        // consumer and its synthetic LDS store only runs when LDS is bound.
+        if (pl.vs.lifted && !pl.vs_formats_from_params && !pl.gs.module && !s.domain_level &&
+            !(s.vs_out_cntl & 0xffffu) && !g.oob.address && vertex_input) {
+            const auto position = std::find_if(vertex_input->attributes.begin(), vertex_input->attributes.end(),
+                [](const VkVertexInputAttributeDescription& a) { return a.location == 0; });
+            if (position != vertex_input->attributes.end() &&
+                (position->format == VK_FORMAT_R32G32B32_UINT || position->format == VK_FORMAT_R32G32B32A32_UINT)) {
+                VkShaderModuleCreateInfo shader{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                shader.codeSize = sizeof(kDepthPositionSpirv);
+                shader.pCode = kDepthPositionSpirv;
+                if (vkCreateShaderModule(g.device, &shader, nullptr, &depth_vertex.handle) != VK_SUCCESS) {
+                    pl.failed = true;
+                    return false;
+                }
+                depth_position = &*position;
+                host_log("render: GXSimple depth/stencil uses a position-only vertex shader (attribute format %u)",
+                         static_cast<unsigned>(position->format));
+            }
+        }
+    }
+#endif
     std::vector<VkPipelineShaderStageCreateInfo> stages;
     auto stage = [&](VkShaderStageFlagBits bit, VkShaderModule m) {
         VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -11407,10 +11466,11 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
             stage(VK_SHADER_STAGE_VERTEX_BIT, pl.gs_es.module);
             stage(VK_SHADER_STAGE_GEOMETRY_BIT, pl.vs.module);
         } else {
-            stage(VK_SHADER_STAGE_VERTEX_BIT, pl.vs.module);
+            const VkShaderModule vertex = gamma_vertex.handle ? gamma_vertex.handle : depth_vertex.handle;
+            stage(VK_SHADER_STAGE_VERTEX_BIT, vertex ? vertex : pl.vs.module);
         }
-        if (pl.gs.module && !pl.gs_native) stage(VK_SHADER_STAGE_GEOMETRY_BIT, pl.gs.module);
-        if (pl.ps.module) stage(VK_SHADER_STAGE_FRAGMENT_BIT, pl.ps.module);
+        if (pl.gs.module && !pl.gs_native && !gamma_vertex.handle) stage(VK_SHADER_STAGE_GEOMETRY_BIT, pl.gs.module);
+        if (include_fragment) stage(VK_SHADER_STAGE_FRAGMENT_BIT, pl.ps.module);
     };
     collect_stages();
     // Pixel shaders at wave32: built whole, the fragment stage is given its
@@ -11418,21 +11478,21 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     // A pipeline with set 4 (a native hull pipeline, a particle LS's constant
     // buffers) is built whole: its layout has a set past the shared ones,
     // which the fragment library a pixel shader shares does not.
-    const bool linked = use_pipeline_library() && pl.layout && !pl.tess_set_layout && !pl.gs_native;
+    const bool linked = (!pl.ps.module || include_fragment) && !gamma_vertex.handle &&
+                        use_pipeline_library() && pl.layout && !pl.tess_set_layout && !pl.gs_native;
     const char* const owner = t_library_owner;
     t_library_owner = pl.name.c_str();
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ps_wave{};
-    const bool ps_sized = !linked && pl.ps.module && fragment_stage_wave(pl.ps.meta(), stages.back(), ps_wave);
+    const bool ps_sized = !linked && include_fragment && fragment_stage_wave(pl.ps.meta(), stages.back(), ps_wave);
 
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     if (vertex_input && (!pl.gs_native || pl.gs_es_input)) {  // Vulkan vertex input (a particle GS's ES reads its buffers itself)
         vi.vertexBindingDescriptionCount = static_cast<std::uint32_t>(vertex_input->bindings.size());
         vi.pVertexBindingDescriptions = vertex_input->bindings.data();
-        vi.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(vertex_input->attributes.size());
-        vi.pVertexAttributeDescriptions = vertex_input->attributes.data();
+        vi.vertexAttributeDescriptionCount = depth_position ? 1 : static_cast<std::uint32_t>(vertex_input->attributes.size());
+        vi.pVertexAttributeDescriptions = depth_position ? depth_position : vertex_input->attributes.data();
     }
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    const GfxFixedState f = fixed_state(s);
     // The pipeline manifest: a pipeline the start built from a recipe is
     // taken as it is; one built here goes into the manifest for the next.
     const std::uint64_t content_key = g_pmanifest.recording.load(std::memory_order_relaxed) && recipe_recordable(s)
@@ -11449,7 +11509,8 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         if (t_masked_blend_blending) g_masked_blend_blending.fetch_add(1, std::memory_order_relaxed);
     }
     // A geometry-shader draw as one vertex stage draws the quad list's triangles.
-    ia.topology = pl.tess_hw ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : pl.gs_as_vs ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : f.topology;
+    ia.topology = pl.tess_hw ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST :
+                  (pl.gs_as_vs || gamma_vertex.handle) ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : f.topology;
     ia.primitiveRestartEnable = VK_FALSE;
     VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
     ts.patchControlPoints = std::max<std::uint32_t>(1, pl.tess_control_points);
@@ -11546,7 +11607,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
                 gpci.stageCount = static_cast<std::uint32_t>(stages.size());
                 gpci.pStages = stages.data();
                 ps_wave = {};
-                const bool sized = pl.ps.module && fragment_stage_wave(pl.ps.meta(), stages.back(), ps_wave);
+                const bool sized = include_fragment && fragment_stage_wave(pl.ps.meta(), stages.back(), ps_wave);
                 created = create_whole();
                 if (!created && sized) {
                     fragment_stage_unsized(stages.back());
@@ -12679,7 +12740,7 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
         profile_begin_locked(&*names.insert(*g_pass_profile_name + tail).first);
         g_pass.profiled = true;
     }
-    if (DrawCmds* c = DrawCmds::open(); !c || !c->begin_rendering(ri)) vkCmdBeginRendering(g_cmd(), &ri);
+    if (DrawCmds* c = DrawCmds::open(); !c || !c->begin_rendering(ri)) gpu::cmd_begin_rendering(g_cmd(), &ri);
     g_pass.active = true;
     g_pass.key = key;
     g_pass.extent = extent;
@@ -13530,7 +13591,7 @@ void render_end_pass_locked() {
 }
 
 void record_end_rendering(VkCommandBuffer cmd, bool barrier) {
-    vkCmdEndRendering(cmd);
+    gpu::cmd_end_rendering(cmd);
     if (barrier) record_pass_barrier(cmd);
 }
 

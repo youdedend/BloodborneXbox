@@ -59,6 +59,7 @@
 // second target, RGBA16F at the scene's size, of a draw that writes the
 // scene (render.cpp). BBHOST_EMBERS=0 off.
 #include "hle/modules.h"
+#include "host/vulkan_rendering.h"
 #include "host/framegen.h"
 #include "engine/render_scale.h"
 #include "host/gpu_internal.h"
@@ -752,7 +753,7 @@ void record_capture(VkCommandBuffer cb, std::uint32_t w, std::uint32_t h) {
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
     ri.pDepthAttachment = &za;
-    vkCmdBeginRendering(cb, &ri);
+    gpu::cmd_begin_rendering(cb, &ri);
     if (n) {
         const VkDescriptorSet set = alloc_set_locked(g_cap.set_layout);
         if (set) {
@@ -776,7 +777,7 @@ void record_capture(VkCommandBuffer cb, std::uint32_t w, std::uint32_t h) {
             }
         }
     }
-    vkCmdEndRendering(cb);
+    gpu::cmd_end_rendering(cb);
     ib[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     ib[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     ib[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;

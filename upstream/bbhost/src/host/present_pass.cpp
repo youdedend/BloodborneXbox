@@ -3,6 +3,7 @@
 // so nothing has to follow the swapchain's images but their views.
 
 #include "host/present_pass.h"
+#include "host/vulkan_rendering.h"
 
 #include "host/present_spv.h"
 #include "log.h"
@@ -245,7 +246,7 @@ bool present_pass_begin(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, 
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &att;
-    vkCmdBeginRendering(cmd, &ri);
+    gpu::cmd_begin_rendering(cmd, &ri);
     if (src) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &g_set, 0, nullptr);
@@ -263,7 +264,7 @@ bool present_pass_begin(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, 
 }
 
 void present_pass_end(VkCommandBuffer cmd, VkImage dst) {
-    vkCmdEndRendering(cmd);
+    gpu::cmd_end_rendering(cmd);
     VkImageMemoryBarrier to_present{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     to_present.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;

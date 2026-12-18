@@ -53,6 +53,11 @@ std::uint32_t menu_region_confirm_button();
 // Counts list updates that had input - a menu with focus.
 std::uint64_t menu_pointer_tick();
 
+// BBHOST_FRONT_DIAG: log the game's front-end menu-flow state (the two input
+// blockers, the open menu, the started byte, the list tick, the confirm button).
+// Called throttled from the pad read; see engine/menu_pointer.cpp.
+void menu_pointer_front_diag();
+
 // Is the player in a menu? True while some list has input focus. DS3's
 // CSMouseMan switches the same way - a pointer while UI owns the input,
 // mouse-look otherwise - and the camera and the pointer both key off this.

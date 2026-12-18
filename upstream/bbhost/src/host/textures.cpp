@@ -5917,7 +5917,7 @@ void drain_texture_blocks_locked() {
     // The lean thresholds once the world has settled (the area being entered
     // keeps its textures until then).
     const bool lean = world_settled() && (heap_lean_on() || cache_over_budget());
-    const apu_memory::DrainLimits lim = apu_memory::drain_limits(pressed || lean);
+    const apu_memory::DrainLimits lim = apu_memory::drain_limits(pressed || lean, image_heap_block_bytes());
     const std::uint64_t holes_at = lim.holes_at, most_used = lim.most_used, hot_per_turn = lim.hot_per_turn;
     std::vector<int> skip;
     for (int tries = 0; tries < 4; ++tries) {

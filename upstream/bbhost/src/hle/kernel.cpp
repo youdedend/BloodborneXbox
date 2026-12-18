@@ -158,6 +158,7 @@ int dmem_alloc_locked(std::uint64_t start, std::uint64_t end, std::uint64_t len,
     if (!pow2(align) || len == 0 || (len & (kPage - 1)) != 0) {
         return EINVAL;
     }
+    if (start >= end || len > end - start || align > g_dmem_size) return EAGAIN;
     std::uint64_t cand = align_up(start, align);
     std::size_t i = 0;
     for (; i < g_dmem_allocs.size(); ++i) {
@@ -165,19 +166,17 @@ int dmem_alloc_locked(std::uint64_t start, std::uint64_t end, std::uint64_t len,
         if (a.phys + a.len <= cand) {
             continue;
         }
-        if (cand + len <= a.phys) {
+        if (cand <= a.phys && len <= a.phys - cand) {
             break;
         }
         cand = align_up(a.phys + a.len, align);
     }
-    if (cand + len > end) {
+    if (cand > end || len > end - cand) {
         return EAGAIN;
     }
     g_dmem_allocs.insert(g_dmem_allocs.begin() + static_cast<std::ptrdiff_t>(i), DmemAlloc{cand, len, type});
     g_dmem_used += len;
-    if (g_dmem_used > g_dmem_high) {
-        g_dmem_high = g_dmem_used;
-    }
+    g_dmem_high = std::max(g_dmem_high, cand + len);
     *out = cand;
     return 0;
 }

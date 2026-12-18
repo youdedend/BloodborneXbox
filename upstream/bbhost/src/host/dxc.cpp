@@ -9,6 +9,10 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#if defined(BBHOST_BLOODBORNE_X_UWP) || !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+#include <libloaderapi2.h>
+#define BBHOST_PACKAGED_DXC 1
+#endif
 #else
 #include <dlfcn.h>
 #include <unistd.h>
@@ -93,6 +97,7 @@ struct Ref {
 
 std::wstring wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
+#ifndef BBHOST_PACKAGED_DXC
 // The directory of the running executable ("" when unknown).
 std::string exe_dir() {
 #ifdef _WIN32
@@ -107,6 +112,7 @@ std::string exe_dir() {
     return std::filesystem::path(std::string(buf, static_cast<std::size_t>(n))).parent_path().string();
 #endif
 }
+#endif
 
 #ifdef _WIN32
 constexpr const char* kLibName = "dxcompiler.dll";
@@ -153,6 +159,9 @@ void close_library(void* h) {
 void* open_library(const std::string& t, void*& create, std::string& why) {
     create = nullptr;
 #ifdef _WIN32
+#ifdef BBHOST_PACKAGED_DXC
+    HMODULE h = LoadPackagedLibrary(wide(t).c_str(), 0);
+#else
     const bool has_dir = t.find_first_of("\\/") != std::string::npos;
     if (has_dir && !std::filesystem::exists(std::filesystem::path(t))) {
         why = t + ": no such file";
@@ -162,6 +171,7 @@ void* open_library(const std::string& t, void*& create, std::string& why) {
     // Windows' search (the executable's directory, System32, PATH).
     HMODULE h = has_dir ? LoadLibraryExW(std::filesystem::path(t).wstring().c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)
                         : LoadLibraryW(std::filesystem::path(t).wstring().c_str());
+#endif
     if (!h) {
         why = t + ": error " + std::to_string(GetLastError());
         return nullptr;
@@ -273,6 +283,11 @@ bool probe(void* create_fn, std::string& version, std::string& why) {
 bool Dxc::load(const std::string& path) {
     std::call_once(once_, [&] {
         tried_ = true;
+#ifdef BBHOST_PACKAGED_DXC
+        (void)path;
+        const std::string wanted = kLibName;
+        const std::vector<std::string> tries{wanted};
+#else
         // `path`, else BBHOST_HLSL_DXC, and only that library when either
         // names one; else the one beside the executable (the packages carry
         // it there), then the system's by name.
@@ -288,6 +303,7 @@ bool Dxc::load(const std::string& path) {
             if (!dir.empty()) tries.push_back((std::filesystem::path(dir) / kLibName).string());
             tries.push_back(kLibName);
         }
+#endif
         std::string why;
         for (const std::string& t : tries) {
             void* create = nullptr;

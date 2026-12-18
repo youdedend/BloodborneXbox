@@ -44,6 +44,17 @@
 #include "hle/fs.h"
 #include "hle/modules.h"
 #include "log.h"
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#include "bbhost_startup_contract.h"
+#include "host/guest_gpu_pages.h"
+#include "host/owned_guest_memory.h"
+#include "core/win_vm.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef far
+#endif
 
 #include <algorithm>
 #include <sys/stat.h>
@@ -76,6 +87,10 @@
 #endif
 
 namespace gpu {
+PFN_vkCmdBeginRendering cmd_begin_rendering = vkCmdBeginRendering;
+PFN_vkCmdEndRendering cmd_end_rendering = vkCmdEndRendering;
+std::uint32_t rendering_api_version = VK_API_VERSION_1_3;
+
 
 Gpu g;
 std::atomic<std::uint64_t> g_validation_messages{0};  // warnings and errors the validation layer reported
@@ -104,6 +119,19 @@ const bool g_render_min = [] {
 
 std::vector<std::string> g_instance_exts;
 bool g_want_present = false;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+std::atomic<bool> g_guest_memory_import_failed{false};
+
+bool xbox_owned_guest_memory() {
+    static const bool xbox = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"BBHOST_UWP_XBOX_OPTIONS", value, 2) == 1 && value[0] == L'1';
+    }();
+    return xbox;
+}
+
+owned_guest_memory::Transfers g_owned_transfers;
+#endif
 
 // The validation census (BBHOST_VK_VALIDATE=1): every message id counted, with
 // its first message, when it came first and last, and what it was about - the
@@ -307,6 +335,10 @@ struct TimelineSignal {
     VkSemaphore sems[2] = {};
     std::uint64_t values[2] = {}, wait_values[2] = {};
     void add(VkSubmitInfo& si, std::uint64_t serial) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        // An Xbox submission is complete only when the CPU can see its GPU writes.
+        if (xbox_owned_guest_memory()) return;
+#endif
         if (!g.timeline || serial == ~0ull || si.signalSemaphoreCount > 1 || si.waitSemaphoreCount > 2) return;
         const std::uint32_t n = si.signalSemaphoreCount;
         for (std::uint32_t i = 0; i < n; ++i) sems[i] = si.pSignalSemaphores[i];
@@ -546,25 +578,71 @@ constexpr VkBufferUsageFlags kImportUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 
 void free_import(Chunk& c) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (g_owned_transfers.remove(c.buffer)) vkUnmapMemory(g.device, c.memory);
+#endif
     if (c.buffer) vkDestroyBuffer(g.device, c.buffer, nullptr);
     if (c.memory) vkFreeMemory(g.device, c.memory, nullptr);
     for (VkDeviceMemory m : c.pieces) vkFreeMemory(g.device, m, nullptr);
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    hle_kernel_close_dmem_view(c.host_view);
+#endif
     c = Chunk{};
 }
 
 
-// [ptr, ptr + size) of the mirror into c as one host-pointer import.
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+VkResult owned_span(Chunk& c, void* ptr, std::uint64_t size) {
+    if (!ptr || !size) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer.size = size;
+    buffer.usage = kImportUsage;
+    buffer.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (const VkResult r = vkCreateBuffer(g.device, &buffer, nullptr, &c.buffer); r != VK_SUCCESS) return r;
+
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(g.device, c.buffer, &req);
+    if (!g_owned_transfers.fits(req.size)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    constexpr auto mapped = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const auto type = find_memory_type(req.memoryTypeBits, mapped | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (type == UINT32_MAX) return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocation.pNext = &flags;
+    allocation.allocationSize = req.size;
+    allocation.memoryTypeIndex = type;
+    MemOwner owner("Xbox GPU-owned guest buffers");
+    if (const VkResult r = vkAllocateMemory(g.device, &allocation, nullptr, &c.memory); r != VK_SUCCESS) return r;
+    if (const VkResult r = vkBindBufferMemory(g.device, c.buffer, c.memory, 0); r != VK_SUCCESS) return r;
+    VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    address.buffer = c.buffer;
+    c.address = vkGetBufferDeviceAddress(g.device, &address);
+    if (!c.address) return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    void* gpu = nullptr;
+    if (const VkResult r = vkMapMemory(g.device, c.memory, 0, size, 0, &gpu); r != VK_SUCCESS) return r;
+    if (!g_owned_transfers.add(c.buffer, ptr, gpu, size, req.size)) {
+        vkUnmapMemory(g.device, c.memory);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    return VK_SUCCESS;
+}
+#endif
+
+// [ptr, ptr + size) of a guest mapping, backed by a GPU buffer.
 VkResult host_span(Chunk& c, void* ptr, std::uint64_t size) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (xbox_owned_guest_memory()) return owned_span(c, ptr, size);
+#endif
+    if (!ptr || !size || (g.host_pointer_align &&
+        (reinterpret_cast<std::uintptr_t>(ptr) & (g.host_pointer_align - 1)))) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (const VkResult r = g.get_host_pointer_props(g.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &hp);
         r != VK_SUCCESS) {
         host_log("gpu: host pointer properties failed for %p: %d", ptr, r);
         return r;
-    }
-    const std::uint32_t type = find_memory_type(hp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (type == UINT32_MAX) {
-        host_log("gpu: no host-coherent memory type for a host pointer (bits 0x%x)", hp.memoryTypeBits);
-        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
     VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
     ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -574,6 +652,16 @@ VkResult host_span(Chunk& c, void* ptr, std::uint64_t size) {
     bci.usage = kImportUsage;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (const VkResult r = vkCreateBuffer(g.device, &bci, nullptr, &c.buffer); r != VK_SUCCESS) return r;
+    VkMemoryRequirements requirements{};
+    vkGetBufferMemoryRequirements(g.device, c.buffer, &requirements);
+    const auto type = find_memory_type(hp.memoryTypeBits & requirements.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == UINT32_MAX || requirements.size > size) {
+        host_log("gpu: host pointer cannot meet buffer requirements (pointer types 0x%x, buffer types 0x%x; size %llu of %llu)",
+                 hp.memoryTypeBits, requirements.memoryTypeBits, static_cast<unsigned long long>(size),
+                 static_cast<unsigned long long>(requirements.size));
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
     VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     imp.pHostPointer = ptr;
@@ -586,7 +674,20 @@ VkResult host_span(Chunk& c, void* ptr, std::uint64_t size) {
     mai.memoryTypeIndex = type;
     MemOwner own_mem("guest memory imports");
     if (const VkResult r = vkAllocateMemory(g.device, &mai, nullptr, &c.memory); r != VK_SUCCESS) return r;
-    return vkBindBufferMemory(g.device, c.buffer, c.memory, 0);
+    if (const auto result = vkBindBufferMemory(g.device, c.buffer, c.memory, 0); result != VK_SUCCESS) return result;
+    VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    address.buffer = c.buffer;
+    c.address = vkGetBufferDeviceAddress(g.device, &address);
+    return c.address ? VK_SUCCESS : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+}
+
+VkResult host_dmem_span(Chunk& c, std::uint64_t offset, std::uint64_t size) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    c.host_view = hle_kernel_open_dmem_view(offset, size);
+    return c.host_view ? host_span(c, c.host_view, size) : VK_ERROR_OUT_OF_HOST_MEMORY;
+#else
+    return host_span(c, static_cast<std::uint8_t*>(g.mirror) + offset, size);
+#endif
 }
 
 #if !defined(_WIN32)
@@ -1155,7 +1256,6 @@ std::unique_ptr<Chunk> make_import(std::uint32_t index, std::uint64_t lo, std::u
         return nullptr;
     }
     const std::uint64_t size = std::min(hi - lo, g.mirror_size - offset);
-    void* ptr = static_cast<std::uint8_t*>(g.mirror) + offset;
     // The driver locks the pages in RAM; a whole-span import of ~3 GiB has
     // stopped a Windows laptop run silently here, so a big one is said first.
     if (size > (256ull << 20)) {
@@ -1166,9 +1266,10 @@ std::unique_ptr<Chunk> make_import(std::uint32_t index, std::uint64_t lo, std::u
     const auto t0 = std::chrono::steady_clock::now();
     const bool forced = import_fail_forced(size);
 #if defined(_WIN32)
-    const VkResult r = forced ? VK_ERROR_OUT_OF_DEVICE_MEMORY : host_span(*c, ptr, size);
+    const VkResult r = forced ? VK_ERROR_OUT_OF_DEVICE_MEMORY : host_dmem_span(*c, offset, size);
 #else
-    const VkResult r = forced ? VK_ERROR_OUT_OF_DEVICE_MEMORY : g.dmem_dmabuf ? dmabuf_span(*c, offset, size) : host_span(*c, ptr, size);
+    const VkResult r = forced ? VK_ERROR_OUT_OF_DEVICE_MEMORY :
+        g.dmem_dmabuf ? dmabuf_span(*c, offset, size) : host_dmem_span(*c, offset, size);
 #endif
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     if (r != VK_SUCCESS) {
@@ -1231,7 +1332,7 @@ Chunk* import_span(std::uint32_t index, std::uint64_t lo, std::uint64_t hi) {
 // memfd's pages (AMD's, on Linux).
 void choose_dmem_import() {
     Chunk c;
-    const VkResult r = host_span(c, g.mirror, 1ull << gcn::kPageShift);
+    const VkResult r = host_dmem_span(c, 0, 1ull << gcn::kPageShift);
     free_import(c);
     if (r == VK_SUCCESS) return;
 #if !defined(_WIN32)
@@ -1630,7 +1731,12 @@ void let_go_idle_import_locked(std::uint32_t index, Chunk* c, std::uint64_t now)
 // page-table view still moves over, or a copy version names, waits for a later
 // check.
 void retire_idle_imports_locked() {
-    if (!g_retire_mode.load(std::memory_order_relaxed) || imports_whole()) return;
+    const int mode = g_retire_mode.load(std::memory_order_relaxed);
+    if (!mode || imports_whole()) return;
+    std::uint64_t after_ms = g_retire.after_ms;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (xbox_owned_guest_memory()) after_ms = std::min<std::uint64_t>(after_ms, 5000);
+#endif
     const std::uint64_t now = static_cast<std::uint64_t>(std::max<std::int64_t>(steady_ms(), 1));
     g_import_now_ms.store(now, std::memory_order_relaxed);
     static std::uint64_t last = 0;
@@ -1646,7 +1752,7 @@ void retire_idle_imports_locked() {
             Chunk* c = up.get();
             std::uint32_t a = 0, b = 0;
             if (!import_windows_of(*c, a, b)) continue;
-            if (!import_retire::idle(d.window, d.table, d.used_ms, a, b, c, now, g_retire.after_ms)) continue;
+            if (!import_retire::idle(d.window, d.table, d.used_ms, a, b, c, now, after_ms)) continue;
             if (copy_versions_name_buffer_locked(c->buffer)) {
                 ++g_retire_skipped;
                 continue;
@@ -2133,6 +2239,31 @@ const Chunk* dmem_import(std::uint32_t index, std::uint64_t in, std::uint64_t by
     if (index >= gcn::kDmemChunks) return nullptr;
     DmemChunk& d = g.dmem[index];
     if (!bytes) bytes = 1;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (xbox_owned_guest_memory()) {
+        // The same physical page must have one GPU owner. Enlarging an
+        // existing buffer would leave two copies addressed by a recording.
+        constexpr std::uint64_t window_size = 1ull << kImportWindowShift;
+        if (in >= kChunkBytes || in < d.span_lo || in >= d.span_hi ||
+            bytes > window_size - (in % window_size) || bytes > d.span_hi - in) return nullptr;
+        const auto w = static_cast<std::uint32_t>(in >> kImportWindowShift);
+        Chunk* c = d.window[w];
+        if (!c) {
+            if (run_part_stop(kRunStopIndex) || import_backing_off(d, w, w)) return nullptr;
+            const std::uint64_t lo = in & ~(window_size - 1);
+            c = import_span(index, lo, lo + window_size);
+            if (!c) {
+                import_failed_at(d, w, w);
+                return nullptr;
+            }
+            install_import_locked(index, c);
+        }
+        if (!chunk_covers(*c, in, bytes)) return nullptr;
+        g_owned_transfers.reference(c->buffer, in - c->lo, bytes);
+        note_windows_used(d, index, in, bytes);
+        return c;
+    }
+#endif
     if (imports_whole()) {
         // The whole spans (imported when the mappings are made): a range their
         // windows do not cover lies outside every GPU-visible mapping.
@@ -2239,13 +2370,27 @@ void import_windows(std::uint64_t va, std::uint64_t bytes) {
     t_import_who = kIwWalk;
     const std::uint64_t end = va + bytes;
     for (const GuestMapInfo& mi : g.maps) {
-        if (!mi.dmem) continue;
         const std::uint64_t lo = std::max(va, mi.va), hi = std::min(end, mi.va + mi.len);
+        if (lo >= hi) continue;
+        if (!mi.dmem) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+            if (xbox_owned_guest_memory()) {
+                const auto it = g.anon_imports.find(mi.va);
+                if (it != g.anon_imports.end()) g_owned_transfers.reference(it->second.buffer, lo - mi.va, hi - lo);
+            }
+#endif
+            continue;
+        }
         for (std::uint64_t at = lo; at < hi;) {
             const std::uint64_t phys = static_cast<std::uint64_t>(mi.phys) + (at - mi.va);
             t_import_va = at;
-            dmem_import(static_cast<std::uint32_t>(phys >> gcn::kDmemChunkShift), phys & (kChunkBytes - 1), 1);
-            at += (1ull << kImportWindowShift) - (phys & ((1ull << kImportWindowShift) - 1));  // the next window
+            const std::uint64_t step = (1ull << kImportWindowShift) - (phys & ((1ull << kImportWindowShift) - 1));
+            std::uint64_t accessed = 1;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+            if (xbox_owned_guest_memory()) accessed = std::min(step, hi - at);
+#endif
+            dmem_import(static_cast<std::uint32_t>(phys >> gcn::kDmemChunkShift), phys & (kChunkBytes - 1), accessed);
+            at += step;
         }
     }
     t_import_va = asked;
@@ -2262,6 +2407,11 @@ std::atomic<bool> g_policy_known{false};  // host_gpu_memory_policy decided
 // whole spans without deciding (nothing is imported before the device is
 // made, whose choice decides the policy at the latest).
 bool imports_whole_decide() {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    // Do not commit and pin whole heap spans when the Xbox imports guest memory.
+    g_imports_whole.store(0, std::memory_order_relaxed);
+    return false;
+#else
 #if defined(_WIN32)
     constexpr bool kWindowsHost = true;
 #else
@@ -2278,6 +2428,7 @@ bool imports_whole_decide() {
     }
     g_imports_whole.store(whole ? 1 : 0, std::memory_order_relaxed);
     return whole;
+#endif
 }
 
 // ---- import prefetch (window imports) ----
@@ -2404,7 +2555,11 @@ void prefetch_thread() {
                         continue;
                     }
                     if (d.window[w]) continue;  // partly imported: the binding that needs the rest widens over it
-                    if (!runs.empty() && runs.back().chunk == k && runs.back().hi == wlo) {
+                    if (!runs.empty() && runs.back().chunk == k && runs.back().hi == wlo
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+                        && whi - runs.back().lo <= (64ull << 20)
+#endif
+                        ) {
                         runs.back().hi = whi;
                     } else {
                         runs.push_back({static_cast<std::uint32_t>(k), wlo, whi});
@@ -2466,61 +2621,24 @@ bool gpu_span(const std::vector<GuestMapInfo>& maps, std::uint32_t index, std::u
 }
 
 // Import one anonymous (flexible memory) guest mapping.
-const Chunk* import_anon(std::uint64_t va, std::uint64_t len) {
-    auto it = g.anon_imports.find(va);
-    if (it != g.anon_imports.end()) {
-        return &it->second;
-    }
+const Chunk* import_anon(const GuestMapInfo& map) {
+    const auto it = g.anon_imports.find(map.va);
+    if (it != g.anon_imports.end()) return &it->second;
     Chunk c;
-    void* ptr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(va));
-    VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-    if (g.get_host_pointer_props(g.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &hp) != VK_SUCCESS) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    c.host_view = hle_kernel_open_flexible_view(map.va, map.len, map.mapping_id);
+    if (!c.host_view) return nullptr;
+    c.mapping_id = map.mapping_id;
+    void* ptr = c.host_view;
+#else
+    void* ptr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(map.va));
+#endif
+    if (host_span(c, ptr, map.len) != VK_SUCCESS) {
+        free_import(c);
         return nullptr;
     }
-    const std::uint32_t type = find_memory_type(hp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (type == UINT32_MAX) return nullptr;
-    VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bci.pNext = &ext;
-    bci.size = len;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    if (vkCreateBuffer(g.device, &bci, nullptr, &c.buffer) != VK_SUCCESS) return nullptr;
-    VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
-    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    imp.pHostPointer = ptr;
-    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
-    flags.pNext = &imp;
-    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.pNext = &flags;
-    mai.allocationSize = len;
-    mai.memoryTypeIndex = type;
-    static std::atomic<int> said{0};
-    const bool say = len >= (256ull << 20) || said.fetch_add(1) < 4;  // as the dmem chunks: before, in case it never returns
-    if (say) host_log("gpu: importing flexible mapping 0x%llx (%llu KiB)", static_cast<unsigned long long>(va), static_cast<unsigned long long>(len >> 10));
-    const auto t0 = std::chrono::steady_clock::now();
-    MemOwner own_mem("guest memory imports");
-    const VkResult r = vkAllocateMemory(g.device, &mai, nullptr, &c.memory);
-    const double import_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (say || import_ms >= 50) host_log("gpu: flexible mapping 0x%llx: %s in %.0f ms", static_cast<unsigned long long>(va), r == VK_SUCCESS ? "imported" : "failed", import_ms);
-    if (r != VK_SUCCESS) {
-        vkDestroyBuffer(g.device, c.buffer, nullptr);
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 4) {
-            host_log("gpu: importing flexible mapping 0x%llx (%llu KiB) failed", static_cast<unsigned long long>(va),
-                     static_cast<unsigned long long>(len >> 10));
-        }
-        return nullptr;
-    }
-    vkBindBufferMemory(g.device, c.buffer, c.memory, 0);
-    VkBufferDeviceAddressInfo bai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-    bai.buffer = c.buffer;
-    c.address = vkGetBufferDeviceAddress(g.device, &bai);
-    c.size = len;
-    return &(g.anon_imports[va] = c);
+    c.size = map.len;
+    return &g.anon_imports.emplace(map.va, std::move(c)).first->second;
 }
 
 // BBHOST_DUMMY_CLEAR (on unless 0): the shaped dummies below hold opaque black,
@@ -2977,6 +3095,12 @@ bool create_dev_buffer(DevBuffer& b, std::uint64_t size, bool host_visible, bool
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     if (vkCreateBuffer(g.device, &bci, nullptr, &b.buffer) != VK_SUCCESS) return false;
+    const auto discard = [&] {
+        vkDestroyBuffer(g.device, b.buffer, nullptr);
+        if (b.memory) vkFreeMemory(g.device, b.memory, nullptr);
+        b = DevBuffer{};
+        return false;
+    };
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(g.device, b.buffer, &req);
     VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
@@ -2994,28 +3118,23 @@ bool create_dev_buffer(DevBuffer& b, std::uint64_t size, bool host_visible, bool
             req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         if (c != UINT32_MAX) mai.memoryTypeIndex = c;
     }
-    if (mai.memoryTypeIndex == UINT32_MAX) return false;
+    if (mai.memoryTypeIndex == UINT32_MAX) return discard();
     if (vkAllocateMemory(g.device, &mai, nullptr, &b.memory) != VK_SUCCESS) {
         // Video memory is full: the buffer in host memory, read across the
         // bus but there (and the buffer shadow gives its mirrors back).
         const std::uint32_t host = host_visible || !vram_fallback_on() ? UINT32_MAX : host_memory_type(req.memoryTypeBits);
         mai.memoryTypeIndex = host;
-        if (host == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &b.memory) != VK_SUCCESS) {
-            vkDestroyBuffer(g.device, b.buffer, nullptr);
-            b.buffer = VK_NULL_HANDLE;
-            return false;
-        }
+        if (host == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &b.memory) != VK_SUCCESS) return discard();
         b.in_host = true;
         g.vram_short.store(true, std::memory_order_relaxed);
     }
-    vkBindBufferMemory(g.device, b.buffer, b.memory, 0);
+    if (vkBindBufferMemory(g.device, b.buffer, b.memory, 0) != VK_SUCCESS) return discard();
     VkBufferDeviceAddressInfo bai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     bai.buffer = b.buffer;
     b.address = vkGetBufferDeviceAddress(g.device, &bai);
+    if (!b.address) return discard();
+    if (host_visible && vkMapMemory(g.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.map) != VK_SUCCESS) return discard();
     b.size = size;
-    if (host_visible) {
-        vkMapMemory(g.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.map);
-    }
     if (g_va_trace) {
         const char* owner = bb_memory_owner_now();
         va_note("buffer made", b.address, b.size, host_visible ? 1 : 0, b.in_host ? 1 : 0, owner ? owner : "(no owner)");
@@ -3159,8 +3278,12 @@ std::string pipeline_cache_path() {
         return !(e && e[0] == '0');
     }();
     const char* root = hle_fs_data_root();
-    if (!enabled || !root || !*root) return {};
-    return std::string(root) + "/bbhost/vulkan-pipeline-cache.bin";
+    if (!enabled) return {};
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (const char* shared = std::getenv("BBHOST_UWP_SHADER_CACHE"); shared && *shared)
+        return std::string(shared) + "/vulkan-pipeline-cache.bin";
+#endif
+    return root && *root ? std::string(root) + "/bbhost/vulkan-pipeline-cache.bin" : std::string{};
 }
 
 // <data root>/bbhost/stage-manifest.bin, beside the pipeline cache and off with it.
@@ -3231,6 +3354,10 @@ static void shader_caches_check_build() {
 
 // Rebuild the guest page tables when the mapping list changed.
 bool rebuild_page_tables() {
+    // The backend never initialized (BBHOST_GPU=0, or device creation failed):
+    // the import hooks are null. Refuse the rebuild - every caller already
+    // rejects the work on a false return - instead of calling through them.
+    if (!g.ok) return false;
     static std::atomic<std::uint64_t> seen_gen{0};  // (atomic: stage 4b.1b's pool asks it beside the command processor)
     const std::uint64_t gen = hle_kernel_maps_generation();
     if (gen == seen_gen.load(std::memory_order_acquire)) {
@@ -3239,7 +3366,6 @@ bool rebuild_page_tables() {
     // A run part's draw (BBHOST_RUN_COMMIT): rebuilt in order, by the command
     // processor's commit of it.
     if (run_part_stop(kRunStopTables)) return false;
-    seen_gen.store(gen, std::memory_order_release);
     std::vector<GuestMapInfo> maps;
     hle_kernel_snapshot_maps(maps);
     std::uint64_t h = 1469598103934665603ull;
@@ -3249,11 +3375,34 @@ bool rebuild_page_tables() {
         h = fnv1a(&mi.phys, 8, h);
         h = fnv1a(&mi.prot, 4, h);
         h = fnv1a(&mi.dmem, 1, h);
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        h = fnv1a(&mi.mapping_id, sizeof(mi.mapping_id), h);
+#endif
     }
     if (h == g.maps_hash) {
+        seen_gen.store(gen, std::memory_order_release);
         return true;
     }
-    g.maps_hash = h;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    // An old import pins its own CPU view until the GPU finishes using it.
+    // Evict by allocation identity as well as by guest address.
+    for (auto it = g.anon_imports.begin(); it != g.anon_imports.end();) {
+        const auto& [va, chunk] = *it;
+        const bool live = std::any_of(maps.begin(), maps.end(), [&](const GuestMapInfo& map) {
+            return !map.dmem && (map.prot & 1) && (map.prot & kGuestProtGpu) &&
+                map.va == va && map.len == chunk.size && map.mapping_id == chunk.mapping_id;
+        });
+        if (live) {
+            ++it;
+            continue;
+        }
+        if (copy_versions_name_buffer_locked(chunk.buffer)) copy_versions_put_in_place_locked(kCvRetired);
+        if (!cb_push_on()) set_cache_drop_all_locked();
+        g.slots[g.slot].dead_imports.push_back(std::move(it->second));
+        it = g.anon_imports.erase(it);
+    }
+#endif
+    g.maps_hash = 0;
     g.maps = maps;
     for (auto& kv : g.l2) fill_sink(kv.second);
     const std::uint64_t high = hle_kernel_dmem_high();
@@ -3309,10 +3458,16 @@ bool rebuild_page_tables() {
         }
         std::uint64_t anon_base = 0;
         if (!mi.dmem) {
-            const Chunk* c = import_anon(mi.va, mi.len);
+            const Chunk* c = import_anon(mi);
             if (!c) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+                // A concurrent remap can invalidate a snapshot. Allow the
+                // next request to rebuild instead of caching these entries.
+                return false;
+#else
                 ++skipped;
                 continue;
+#endif
             }
             anon_base = c->address;
         }
@@ -3347,6 +3502,8 @@ bool rebuild_page_tables() {
         host_log("gpu: page tables rebuilt: %zu mappings, %zu pages of 64 KiB, %zu skipped, %zu L2 tables", maps.size(),
                  pages, skipped, g.l2.size());
     }
+    g.maps_hash = h;
+    seen_gen.store(gen, std::memory_order_release);
     return true;
 }
 
@@ -3613,7 +3770,12 @@ Located located_in(const GuestMapInfo& mi, std::uint64_t va, std::uint64_t bytes
         // Window imports may run on across the seam into the next chunk (span_reach).
         const std::uint64_t reach = imports_whole() ? kChunkBytes : span_reach(chunk);
         t_import_va = va;
-        const Chunk* c = dmem_import(chunk, in, std::min<std::uint64_t>({bytes, mi.len - off, reach > in ? reach - in : 1}), true);
+        auto available = std::min<std::uint64_t>({bytes, mi.len - off, reach > in ? reach - in : 1});
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        constexpr std::uint64_t window_size = 1ull << kImportWindowShift;
+        if (xbox_owned_guest_memory()) available = std::min(available, window_size - in % window_size);
+#endif
+        const Chunk* c = dmem_import(chunk, in, available, true);
         t_import_va = 0;
         if (!c) return out;
         note_site_use_locked(bytes);
@@ -3626,6 +3788,9 @@ Located located_in(const GuestMapInfo& mi, std::uint64_t va, std::uint64_t bytes
         out.buffer = it->second.buffer;
         out.offset = off;
         out.avail = mi.len - off;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        if (xbox_owned_guest_memory()) g_owned_transfers.reference(out.buffer, off, std::min(bytes, out.avail));
+#endif
     }
     return out;
 }
@@ -3751,6 +3916,7 @@ struct Candidate {
     std::uint32_t family = 0, queues = 0;
     bool sparse = false, maint8 = false, maint7 = false, swapchain = false, push = false, fault = false, checkpoints = false, buffer_marker = false;
     bool memory_fd = false, dma_buf = false;
+    bool rendering_extensions = false;
     bool address_report = false;  // VK_EXT_device_address_binding_report (BBHOST_VA_TRACE=2)
     int type_rank = 0;
     VkDeviceSize local = 0;
@@ -3762,22 +3928,51 @@ struct Candidate {
     std::uint32_t vendor = 0;  // its PCI vendor (the memory policy: NVIDIA's driver stalls a frame at a staging chunk's free)
 };
 
-// The usable devices of `instance` and the index of the one to run on in
-// `usable` (-1: none); each device is logged when `say`.
-int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable) {
+struct DeviceScan {
+    VkResult result = VK_SUCCESS;
+    std::uint32_t adapters = 0, max_api = 0, host_import = 0, modern_api = 0, modern_host_import = 0;
+    std::uint32_t feature_queries = 0, dual_src_blend = 0, buffer_device_address = 0;
+    std::uint32_t dynamic_rendering = 0, synchronization2 = 0;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    int hardware_requirement_error = BBHOST_VK_READY;
+#endif
+};
+
+// The usable devices of instance and the index of the one to run on in
+// usable (-1: none); each device is logged when say is true.
+int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable, DeviceScan* scan = nullptr) {
     usable.clear();
     std::uint32_t ndev = 0;
-    vkEnumeratePhysicalDevices(instance, &ndev, nullptr);
+    const VkResult counted = vkEnumeratePhysicalDevices(instance, &ndev, nullptr);
+    if (counted != VK_SUCCESS || ndev == 0) {
+        if (scan) scan->result = counted;
+        return -1;
+    }
     std::vector<VkPhysicalDevice> devs(ndev);
-    vkEnumeratePhysicalDevices(instance, &ndev, devs.data());
+    const VkResult enumerated = vkEnumeratePhysicalDevices(instance, &ndev, devs.data());
+    if (enumerated != VK_SUCCESS) {
+        if (scan) scan->result = enumerated;
+        return -1;
+    }
+    devs.resize(ndev);
+    if (scan) scan->adapters = ndev;
     const char* want = std::getenv("BBHOST_GPU_DEVICE");
     int chosen = -1;
     for (std::uint32_t index = 0; index < devs.size(); ++index) {
         VkPhysicalDevice d = devs[index];
         std::uint32_t next = 0;
-        vkEnumerateDeviceExtensionProperties(d, nullptr, &next, nullptr);
+        VkResult extensions = vkEnumerateDeviceExtensionProperties(d, nullptr, &next, nullptr);
+        if (extensions != VK_SUCCESS) {
+            if (scan) scan->result = extensions;
+            continue;
+        }
         std::vector<VkExtensionProperties> exts(next);
-        vkEnumerateDeviceExtensionProperties(d, nullptr, &next, exts.data());
+        if (next) extensions = vkEnumerateDeviceExtensionProperties(d, nullptr, &next, exts.data());
+        if (extensions != VK_SUCCESS) {
+            if (scan) scan->result = extensions;
+            continue;
+        }
+        exts.resize(next);
         Candidate c;
         c.device = d;
         bool host_import = false, memory_budget = false;
@@ -3798,6 +3993,47 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
         VkPhysicalDeviceProperties dp{};
         vkGetPhysicalDeviceProperties(d, &dp);
         c.vendor = dp.vendorID;
+        const bool modern_api = dp.apiVersion >= VK_API_VERSION_1_3;
+        const auto exposes = [&](const char* name) {
+            return modern_api || std::any_of(exts.begin(), exts.end(), [name](const auto& e) {
+                return std::strcmp(e.extensionName, name) == 0;
+            });
+        };
+        bool rendering_ready = false;
+        bool address_ready = false;
+        bool blend_ready = false;
+        bool int64_ready = false;
+        if (dp.apiVersion >= VK_API_VERSION_1_2) {
+            VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+            VkPhysicalDeviceDynamicRenderingFeatures rendering{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+            VkPhysicalDeviceSynchronization2Features synchronization{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+            if (exposes(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) features12.pNext = &rendering;
+            if (exposes(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
+                synchronization.pNext = features12.pNext;
+                features12.pNext = &synchronization;
+            }
+            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            features.pNext = &features12;
+            vkGetPhysicalDeviceFeatures2(d, &features);
+            rendering_ready = rendering.dynamicRendering && synchronization.synchronization2;
+            address_ready = features12.bufferDeviceAddress == VK_TRUE;
+            blend_ready = features.features.dualSrcBlend == VK_TRUE;
+            int64_ready = features.features.shaderInt64 == VK_TRUE;
+            if (scan) {
+                ++scan->feature_queries;
+                scan->dual_src_blend += features.features.dualSrcBlend == VK_TRUE;
+                scan->buffer_device_address += features12.bufferDeviceAddress == VK_TRUE;
+                scan->dynamic_rendering += rendering.dynamicRendering == VK_TRUE;
+                scan->synchronization2 += synchronization.synchronization2 == VK_TRUE;
+            }
+        }
+        c.rendering_extensions = !modern_api && rendering_ready;
+        if (scan) {
+            scan->max_api = std::max(scan->max_api, dp.apiVersion);
+            scan->host_import += host_import;
+            scan->modern_api += rendering_ready;
+            scan->modern_host_import += rendering_ready && host_import;
+        }
         VkPhysicalDeviceMemoryProperties mp{};
         vkGetPhysicalDeviceMemoryProperties(d, &mp);
         for (std::uint32_t h = 0; h < mp.memoryHeapCount; ++h) {
@@ -3824,8 +4060,24 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
                                                                                   : 0;
         static const char* const kType[5] = {"other", "CPU", "virtual", "integrated", "discrete"};
         const char* missing = nullptr;
-        if (!host_import) missing = "no VK_EXT_external_memory_host";
-        else if (dp.apiVersion < VK_API_VERSION_1_3) missing = "Vulkan below 1.3";
+        bool needs_import = true;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        needs_import = !xbox_owned_guest_memory();
+#endif
+        if (needs_import && !host_import) missing = "no VK_EXT_external_memory_host";
+        else if (!rendering_ready) missing = "no Vulkan dynamic rendering or synchronization2";
+        else if (!address_ready) missing = "no buffer device address";
+        else if (!blend_ready) missing = "no dual-source blending";
+        else if (!int64_ready) missing = "no shader int64";
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        if (dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+            missing = "CPU software renderer";
+        } else if (scan && host_import && rendering_ready) {
+            if (!address_ready) scan->hardware_requirement_error = BBHOST_VK_HARDWARE_BUFFER_ADDRESS_UNAVAILABLE;
+            else if (!blend_ready) scan->hardware_requirement_error = BBHOST_VK_HARDWARE_BLEND_UNAVAILABLE;
+            else if (!int64_ready) scan->hardware_requirement_error = BBHOST_VK_HARDWARE_INT64_UNAVAILABLE;
+        }
+#endif
         if (!missing) {
             std::uint32_t nq = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(d, &nq, nullptr);
@@ -3833,7 +4085,7 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             vkGetPhysicalDeviceQueueFamilyProperties(d, &nq, qs.data());
             missing = "no graphics+compute queue";
             for (std::uint32_t i = 0; i < nq; ++i) {
-                if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && (qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                if (qs[i].queueCount && (qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && (qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
                     c.family = i;
                     c.queues = qs[i].queueCount;
                     c.sparse = (qs[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
@@ -4084,7 +4336,7 @@ bool init_locked() {
     std::vector<Candidate> usable;
     const int chosen = choose_device(g.instance, true, usable);
     if (chosen < 0) {
-        host_log("gpu: no Vulkan 1.3 device with VK_EXT_external_memory_host and a graphics+compute queue");
+        host_log("gpu: no Vulkan device with bbhost rendering features, host memory import and a graphics+compute queue");
         return false;
     }
     {
@@ -4463,7 +4715,16 @@ bool init_locked() {
              : qci.queueCount == 2 ? "s - the second the presenter's"
                                    : ", the presents on it too",
              one_queue && one_queue[0] == '1' ? " (BBHOST_VK_QUEUES=1)" : "");
-    std::vector<const char*> dext = {"VK_EXT_external_memory_host"};
+    std::vector<const char*> dext;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (!xbox_owned_guest_memory())
+#endif
+        dext.push_back("VK_EXT_external_memory_host");
+    const bool rendering_extensions = usable[static_cast<std::size_t>(chosen)].rendering_extensions;
+    if (rendering_extensions) {
+        dext.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+        dext.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+    }
     if (g.has_maint8) dext.push_back("VK_KHR_maintenance8");
     if (g.has_maint7 && !segments_secondary()) g.has_maint7 = false;  // (asked only for stage 4b.2's secondaries)
     if (g.has_maint7) dext.push_back("VK_KHR_maintenance7");
@@ -4590,7 +4851,7 @@ bool init_locked() {
         VkPhysicalDeviceFeatures2 qf{};
         qf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         qf.pNext = &q13;
-        vkGetPhysicalDeviceFeatures2(g.phys, &qf);
+        if (!rendering_extensions) vkGetPhysicalDeviceFeatures2(g.phys, &qf);
         VkPhysicalDeviceSubgroupSizeControlProperties sc{};
         sc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
         VkPhysicalDeviceProperties2 pp{};
@@ -4656,7 +4917,7 @@ bool init_locked() {
         VkPhysicalDeviceFeatures2 qf{};
         qf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         qf.pNext = &q13;
-        vkGetPhysicalDeviceFeatures2(g.phys, &qf);
+        if (!rendering_extensions) vkGetPhysicalDeviceFeatures2(g.phys, &qf);
         g.cache_control = q13.pipelineCreationCacheControl == VK_TRUE;
         f13.pipelineCreationCacheControl = q13.pipelineCreationCacheControl;
         // Also required by Vulkan 1.3: a pixel the clip distances cut out
@@ -4697,6 +4958,11 @@ bool init_locked() {
     f2.features.shaderClipDistance = VK_TRUE;
     f2.features.shaderCullDistance = VK_TRUE;
     f2.features.samplerAnisotropy = VK_TRUE;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    const char* owned_probe_setting = std::getenv("BBHOST_TEST_OWNED_GUEST_PAGES");
+    const bool run_owned_probe = owned_probe_setting && std::strcmp(owned_probe_setting, "1") == 0;
+    bool owned_sparse_features = false;
+#endif
     // The buffer shadow's mirrors are sparse buffers with a 64 KiB device page
     // bound per guest page actually copied (buffer_shadow.cpp): a full 1 GiB
     // block per guest chunk cost 4-5 GiB of VRAM an instance.
@@ -4705,6 +4971,9 @@ bool init_locked() {
         vkGetPhysicalDeviceFeatures(g.phys, &sp);
         g.dmabuf_sparse = g.can_dmabuf && g.has_sparse && sp.sparseBinding;  // a queue with SPARSE_BINDING so far
         g.has_sparse = g.has_sparse && sp.sparseBinding && sp.sparseResidencyBuffer;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        owned_sparse_features = run_owned_probe && g.has_sparse;
+#endif
         // Only where they have been run: an AMD Radeon 8060S on AMD's Windows
         // driver lost the device at the first binds, ~9 frames in, and the
         // title played on behind a white window (2026-09-28). Elsewhere the
@@ -4719,6 +4988,12 @@ bool init_locked() {
         else if (!(e && e[0] == '1') && !tested) g.has_sparse = false;
         f2.features.sparseBinding = g.has_sparse || g.dmabuf_sparse ? VK_TRUE : VK_FALSE;
         f2.features.sparseResidencyBuffer = g.has_sparse ? VK_TRUE : VK_FALSE;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        if (owned_sparse_features) {
+            f2.features.sparseBinding = VK_TRUE;
+            f2.features.sparseResidencyBuffer = VK_TRUE;
+        }
+#endif
         if (!buffer_shadow_on())
             host_log("gpu: buffer shadow off (%s): draws read vertex and index data from the imports",
                      std::getenv("BBHOST_BUFFER_SHADOW") ? "BBHOST_BUFFER_SHADOW=0"
@@ -4879,6 +5154,15 @@ bool init_locked() {
             host_log("gpu: bindless asked for, but the device lacks descriptor indexing or push descriptors; off");
         }
     }
+    VkPhysicalDeviceDynamicRenderingFeatures rendering{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+    VkPhysicalDeviceSynchronization2Features synchronization{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+    if (rendering_extensions) {
+        synchronization.pNext = f13.pNext;
+        synchronization.synchronization2 = VK_TRUE;
+        rendering.pNext = &synchronization;
+        rendering.dynamicRendering = VK_TRUE;
+        f12.pNext = &rendering;
+    }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
@@ -4889,6 +5173,22 @@ bool init_locked() {
     VkResult dr = vkCreateDevice(g.phys, dci_use, nullptr, &g.device);
     upscaler_device_done(dr);
     if (dr != VK_SUCCESS && dci_use != &dci) dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    if (dr != VK_SUCCESS) host_log("gpu: vkCreateDevice returned %d", static_cast<int>(dr));
+    if (dr == VK_SUCCESS) {
+        const char* begin = rendering_extensions ? "vkCmdBeginRenderingKHR" : "vkCmdBeginRendering";
+        const char* end = rendering_extensions ? "vkCmdEndRenderingKHR" : "vkCmdEndRendering";
+        const auto begin_function = reinterpret_cast<PFN_vkCmdBeginRendering>(vkGetDeviceProcAddr(g.device, begin));
+        const auto end_function = reinterpret_cast<PFN_vkCmdEndRendering>(vkGetDeviceProcAddr(g.device, end));
+        if (!begin_function || !end_function) {
+            host_log("gpu: selected device is missing its dynamic rendering entry points");
+            vkDestroyDevice(g.device, nullptr);
+            g.device = VK_NULL_HANDLE;
+            return false;
+        }
+        cmd_begin_rendering = begin_function;
+        cmd_end_rendering = end_function;
+        rendering_api_version = rendering_extensions ? VK_API_VERSION_1_2 : VK_API_VERSION_1_3;
+    }
     if (dr == VK_SUCCESS) upscaler_attach(g.instance, g.phys, g.device, kSlots + 2);
     if (dr == VK_SUCCESS && g.has_push_descriptor) {
         g.cmd_push_descriptor_set =
@@ -4946,15 +5246,48 @@ bool init_locked() {
         host_log("gpu: depth clamp %s", g.dynamic_depth_clamp ? "dynamic (VK_EXT_extended_dynamic_state3)" : "in the pipeline");
     }
     if (g.device == VK_NULL_HANDLE) {
-        host_log("gpu: device creation failed (needs Vulkan 1.3 dynamic rendering, bufferDeviceAddress, shaderInt64, geometry shaders, host memory import)");
+        host_log("gpu: device creation failed (requires dynamic rendering, bufferDeviceAddress, shaderInt64, geometry shaders and host memory import)");
         return false;
     }
     g.get_host_pointer_props = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
         vkGetDeviceProcAddr(g.device, "vkGetMemoryHostPointerPropertiesEXT"));
-    if (!g.get_host_pointer_props) {
+    bool needs_host_pointer_import = true;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    needs_host_pointer_import = !xbox_owned_guest_memory();
+#endif
+    if (needs_host_pointer_import && !g.get_host_pointer_props) {
         host_log("gpu: vkGetMemoryHostPointerPropertiesEXT missing");
         return false;
     }
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    const auto probe_direct_memory = [] {
+        Chunk test_import;
+        const auto result = host_dmem_span(test_import, 0, 1ull << gcn::kPageShift);
+        free_import(test_import);
+        return result;
+    };
+    VkResult import_result = probe_direct_memory();
+    if (needs_host_pointer_import && import_result == VK_ERROR_INVALID_EXTERNAL_HANDLE && hle_kernel_select_pagefile_dmem()) {
+        import_result = probe_direct_memory();
+        if (import_result == VK_SUCCESS) host_log("gpu: paging-file-backed direct memory bound through Dozen");
+    }
+    if (import_result != VK_SUCCESS) {
+        if (run_owned_probe) {
+            const auto owned_result = owned_sparse_features
+                ? probe_guest_gpu_pages(g.device, vkGetDeviceProcAddr, g.family, g.mem_props)
+                : VK_ERROR_FEATURE_NOT_PRESENT;
+            host_log("gpu: device-owned guest page probe %d", owned_result);
+        }
+        g_guest_memory_import_failed.store(true, std::memory_order_release);
+        host_log("gpu: guest memory %s cannot be bound to a Dozen buffer (%d); startup stopped before the game entry point",
+                 needs_host_pointer_import ? "import" : "GPU-owned mirror", import_result);
+        return false;
+    }
+    if (!needs_host_pointer_import) {
+        host_log("gpu: Xbox GPU-owned guest memory ready (16 MiB windows, coherent write-back, %llu MiB buffer limit)",
+                 static_cast<unsigned long long>(owned_guest_memory::Transfers::budget >> 20));
+    }
+#endif
     if (g.can_dmabuf) {
         g.get_memory_fd_props = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(vkGetDeviceProcAddr(g.device, "vkGetMemoryFdPropertiesKHR"));
         g.can_dmabuf = g.get_memory_fd_props != nullptr;
@@ -5234,12 +5567,14 @@ bool init_locked() {
 
     // Mirror-map the whole direct memory so it can be imported in chunks.
     g.mirror_size = hle_kernel_dmem_size();
+#if !defined(BBHOST_BLOODBORNE_X_UWP)
     g.mirror = hle_kernel_dmem_mirror();
     if (!g.mirror) {
         host_log("gpu: mirror mapping of dmem failed");
         return false;
     }
     choose_dmem_import();
+#endif
     host_log("gpu: %s (Vulkan %u.%u), subgroup size %u (stages 0x%x: %s%s%s), host pointer alignment %u%s%s%s", props.deviceName,
              VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion), subp.subgroupSize,
              g.subgroup_stages, (g.subgroup_stages & VK_SHADER_STAGE_VERTEX_BIT) ? "vertex " : "",
@@ -7832,6 +8167,21 @@ void retire_slot_locked(int k) {
     const bool done = fence_wait_locked(k, fence_us);
     g.gpu_us.fetch_add(fence_us);
     bump(g_stream_stats.fence_ns, fence_us * 1000);
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (xbox_owned_guest_memory()) {
+        if (done) {
+            g_owned_transfers.publish();
+            if (g.timeline) {
+                VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+                signal.semaphore = g.timeline;
+                signal.value = sl.serial + 1;
+                if (vkSignalSemaphore(g.device, &signal) != VK_SUCCESS) device_lost_locked("publishing guest memory");
+            }
+        } else {
+            g_owned_transfers.discard();
+        }
+    }
+#endif
     if (!done) {
         // The GPU is lost, or taken for stuck: what the submission holds stays
         // as it is (the GPU may still read it), nothing more goes to the GPU
@@ -7915,7 +8265,11 @@ std::atomic<std::uint64_t> g_staging_created{0}, g_staging_placed{0};
 std::uint64_t staging_chunk_bytes() {
     static const std::uint64_t bytes = [] {
         const char* e = std::getenv("BBHOST_STAGING_CHUNK_MB");
-        const std::uint64_t mib = e && *e ? std::strtoull(e, nullptr, 10) : 64;
+        std::uint64_t default_mib = 64;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        if (xbox_owned_guest_memory()) default_mib = 32;
+#endif
+        const std::uint64_t mib = e && *e ? std::strtoull(e, nullptr, 10) : default_mib;
         return std::clamp<std::uint64_t>(mib, 4, 64) << 20;
     }();
     return bytes;
@@ -7990,8 +8344,18 @@ void staging_hold_end_locked(const DevBuffer& chunk, bool recorded) {
 }
 
 namespace {
-constexpr std::uint64_t kScratchChunkBytes = 64ull << 20;
-constexpr std::uint64_t kScratchKeepBytes = 256ull << 20;
+std::uint64_t scratch_chunk_bytes() {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (xbox_owned_guest_memory()) return 32ull << 20;
+#endif
+    return 64ull << 20;
+}
+std::uint64_t scratch_keep_bytes() {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (xbox_owned_guest_memory()) return 64ull << 20;
+#endif
+    return 256ull << 20;
+}
 std::atomic<std::uint64_t> g_scratch_created{0}, g_scratch_placed{0};
 std::atomic<std::int64_t> g_scratch_used_ms{0};      // when a chunk was last taken (steady ms)
 std::atomic<std::uint64_t> g_scratch_returned{0};  // chunks the memory keeper gave back in play
@@ -8001,7 +8365,7 @@ void scratch_let_go_locked(const DevBuffer& b) {
     // memory (made while video memory was full): the next chunk is made in
     // video memory if there is room by then (vram_return_on). With small
     // video memory (small_vram) one chunk is kept, not four.
-    const std::uint64_t keep = g.small_vram ? kScratchChunkBytes : kScratchKeepBytes;
+    const std::uint64_t keep = g.small_vram ? scratch_chunk_bytes() : scratch_keep_bytes();
     if (g.scratch_free_bytes + b.size <= keep && !vram_within_reserve() && !(b.in_host && vram_return_on())) {
         g.scratch_free.push_back(b);
         g.scratch_free_bytes += b.size;
@@ -8020,7 +8384,7 @@ bool acquire_scratch_locked(DevBuffer& b, std::uint64_t size, VkDeviceSize& offs
     const std::uint64_t need = (size + 255) & ~255ull;
     if (g.scratch_cur.buffer && !g.scratch_users.count(g.scratch_cur.buffer)) g.scratch_cur_used = 0;
     if (!g.scratch_cur.buffer || g.scratch_cur_used + need > g.scratch_cur.size) {
-        const std::uint64_t want = std::max(need, kScratchChunkBytes);
+        const std::uint64_t want = std::max(need, scratch_chunk_bytes());
         DevBuffer chunk;
         auto it = std::find_if(g.scratch_free.begin(), g.scratch_free.end(), [&](const DevBuffer& c) { return c.size >= want; });
         if (it != g.scratch_free.end()) {
@@ -8066,8 +8430,15 @@ std::string staging_pool_stats() {
     return buf;
 }
 
+// Keep the layout and formats of the same images. A smaller slab stops
+// the first texture and render target from charging half a GiB on Xbox.
+std::uint64_t image_heap_block_bytes() {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (xbox_owned_guest_memory()) return 64ull << 20;
+#endif
+    return 256ull << 20;
+}
 namespace {
-constexpr VkDeviceSize kHeapBlock = 256ull << 20;
 constexpr VkDeviceSize kHeapLargest = 64ull << 20;  // larger images get their own memory
 struct HeapBlock {
     VkDeviceMemory memory = VK_NULL_HANDLE;  // null: released, the slot free for the next block
@@ -8098,7 +8469,7 @@ void heap_add_block_locked(VkDeviceMemory memory, std::uint32_t type) {
     HeapBlock nb;
     nb.memory = memory;
     nb.type = type;
-    nb.free[0] = kHeapBlock;
+    nb.free[0] = image_heap_block_bytes();
     nb.empty_since = std::chrono::steady_clock::now();
     for (std::size_t k = 0; k < g_heap.size(); ++k) {
         HeapBlock& b = g_heap[k];
@@ -8149,7 +8520,7 @@ VkDeviceSize heap_free_locked(std::uint32_t type, std::size_t* live) {
     std::size_t n = 0;
     for (const HeapBlock& b : g_heap) {
         if (b.memory == VK_NULL_HANDLE || b.type != type) continue;
-        free += kHeapBlock - b.used;
+        free += image_heap_block_bytes() - b.used;
         ++n;
     }
     if (live) *live = n;
@@ -8168,8 +8539,8 @@ VkDeviceSize heap_spare_room_locked(std::uint32_t type) {
     VkDeviceSize empty = 0, holes[2] = {};
     for (const HeapBlock& b : g_heap) {
         if (b.memory == VK_NULL_HANDLE || b.type != type) continue;
-        if (b.cls < 0) empty += kHeapBlock - b.used;
-        else holes[b.cls == kHeapTextures ? 1 : 0] += kHeapBlock - b.used;
+        if (b.cls < 0) empty += image_heap_block_bytes() - b.used;
+        else holes[b.cls == kHeapTextures ? 1 : 0] += image_heap_block_bytes() - b.used;
     }
     const VkDeviceSize for_textures = holes[1] + (g_heap_overflow ? holes[0] : 0);
     return empty + std::min(holes[0], for_textures);
@@ -8233,7 +8604,7 @@ bool heap_place_locked(const VkMemoryRequirements& req, std::uint32_t type, bool
             order.clear();
             for (std::size_t k = 0; k < g_heap.size(); ++k) {
                 const HeapBlock& b = g_heap[k];
-                if (b.memory != VK_NULL_HANDLE && b.type == type && kHeapBlock - b.used >= req.size && heap_class_fits(b.cls, cls) &&
+                if (b.memory != VK_NULL_HANDLE && b.type == type && image_heap_block_bytes() - b.used >= req.size && heap_class_fits(b.cls, cls) &&
                     static_cast<int>(k) != g_heap_avoid)
                     order.push_back(k);
             }
@@ -8256,7 +8627,7 @@ bool heap_place_locked(const VkMemoryRequirements& req, std::uint32_t type, bool
             // No room: another block, made here on the command processor
             // (5-10 ms) because the keeper's spare ran out (memory_keeper).
             VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            mai.allocationSize = kHeapBlock;
+            mai.allocationSize = image_heap_block_bytes();
             mai.memoryTypeIndex = type;
             VkDeviceMemory mem = VK_NULL_HANDLE;
             MemOwner own_mem("image heap blocks");
@@ -8273,7 +8644,7 @@ bool heap_place_locked(const VkMemoryRequirements& req, std::uint32_t type, bool
                 g_heap_cp_play_max_us = std::max(g_heap_cp_play_max_us, us);
             }
             host_log("gpu: image heap block made on the command processor (%zu live, %llu MiB each, %.1f ms, %s)%s", heap_live_blocks_locked(),
-                     static_cast<unsigned long long>(kHeapBlock >> 20), us / 1000.0,
+                     static_cast<unsigned long long>(image_heap_block_bytes() >> 20), us / 1000.0,
                      in_play ? "in play" : loading ? "during a load" : "before the world",
                      g.mem_props.memoryTypes[type].heapIndex == g.local_heap ? "" : " in host memory");
         }
@@ -8307,7 +8678,7 @@ std::uint64_t image_heap_vram_free_locked(int cls) {
     for (const HeapBlock& b : g_heap) {
         if (b.memory == VK_NULL_HANDLE || g.mem_props.memoryTypes[b.type].heapIndex != g.local_heap) continue;
         if (cls >= 0 && !heap_class_fits(b.cls, cls)) continue;
-        free += kHeapBlock - b.used;
+        free += image_heap_block_bytes() - b.used;
     }
     return free;
 }
@@ -8321,7 +8692,7 @@ int image_heap_drain_candidate_locked(std::uint64_t* class_free, std::uint64_t* 
     for (std::size_t k = 0; k < g_heap.size(); ++k) {
         const HeapBlock& b = g_heap[k];
         if (b.memory == VK_NULL_HANDLE || b.cls != kHeapTextures || g.mem_props.memoryTypes[b.type].heapIndex != g.local_heap) continue;
-        free += kHeapBlock - b.used;
+        free += image_heap_block_bytes() - b.used;
         ++blocks;
         if (std::find(skip.begin(), skip.end(), static_cast<int>(k)) != skip.end()) continue;
         if (best < 0 || b.used < g_heap[static_cast<std::size_t>(best)].used) best = static_cast<int>(k);
@@ -8339,13 +8710,13 @@ int image_heap_target_drain_candidate_locked(std::uint64_t* used, std::uint64_t*
         const HeapBlock& b = g_heap[k];
         if (b.memory == VK_NULL_HANDLE || b.cls != kHeapTargets || g.mem_props.memoryTypes[b.type].heapIndex != g.local_heap) continue;
         ++blocks;
-        room += kHeapBlock - b.used;
+        room += image_heap_block_bytes() - b.used;
         if (best < 0 || b.used < g_heap[static_cast<std::size_t>(best)].used) best = static_cast<int>(k);
     }
     if (best < 0 || blocks < 2) return -1;
     const HeapBlock& b = g_heap[static_cast<std::size_t>(best)];
     if (used) *used = b.used;
-    if (room_elsewhere) *room_elsewhere = room - (kHeapBlock - b.used);
+    if (room_elsewhere) *room_elsewhere = room - (image_heap_block_bytes() - b.used);
     return best;
 }
 
@@ -8463,7 +8834,14 @@ void cache_budget_init() {
 #endif
     const int integrated = g.integrated ? 1 : 0;
     const std::string budget_cfg = config_value("gpu.cache_budget_mb"), lean_cfg = config_value("gpu.heap_lean");
-    const std::uint64_t mib = apu_memory::cache_budget_mib(std::getenv("BBHOST_CACHE_BUDGET_MB"), budget_cfg.c_str(), integrated, kWindowsHost);
+    std::uint64_t mib = apu_memory::cache_budget_mib(std::getenv("BBHOST_CACHE_BUDGET_MB"), budget_cfg.c_str(), integrated, kWindowsHost);
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    // Start trimming optional caches before consuming the adapter budget.
+    if (const std::uint64_t budget_mib = g.local_budget >> 20; budget_mib > 256) {
+        const std::uint64_t ceiling = budget_mib - 256;
+        mib = mib ? std::min(mib, ceiling) : ceiling;
+    }
+#endif
     g_cache_budget.store(mib << 20, std::memory_order_relaxed);
     g_heap_lean.store(apu_memory::heap_lean(std::getenv("BBHOST_HEAP_LEAN"), lean_cfg.c_str(), integrated, kWindowsHost),
                       std::memory_order_relaxed);
@@ -8558,7 +8936,7 @@ bool image_memory_alloc(const VkMemoryRequirements& req, ImageMemory& out, bool 
     // target in host memory is written and read across the bus every frame:
     // two at 4K held a 12 GB card's session at 3 fps.
     bool held_back = false;
-    if (texture && may_grow && local != UINT32_MAX && vram_within_reserve(req.size <= kHeapLargest ? kHeapBlock : req.size)) {
+    if (texture && may_grow && local != UINT32_MAX && vram_within_reserve(req.size <= kHeapLargest ? image_heap_block_bytes() : req.size)) {
         may_grow = false;
         held_back = true;
     }
@@ -8678,7 +9056,7 @@ std::string image_heap_report() {
         VkDeviceSize free_vram = 0, free_host = 0;
         for (const HeapBlock& b : g_heap) {
             if (b.memory == VK_NULL_HANDLE) continue;
-            (g.mem_props.memoryTypes[b.type].heapIndex == g.local_heap ? free_vram : free_host) += kHeapBlock - b.used;
+            (g.mem_props.memoryTypes[b.type].heapIndex == g.local_heap ? free_vram : free_host) += image_heap_block_bytes() - b.used;
         }
         host_log("  video memory: headroom %lld MiB, reserve %llu MiB; image heap free %llu MiB in video memory, %llu MiB in host "
                  "blocks; textures kept out of the reserve %llu, untile scratch chunks %llu%s",
@@ -8761,11 +9139,11 @@ std::string video_memory_report_locked(bool at_exit) {
     for (const HeapBlock& b : g_heap) {
         if (b.memory == VK_NULL_HANDLE || g.mem_props.memoryTypes[b.type].heapIndex != g.local_heap) continue;
         used_vram += b.used;
-        free_vram += kHeapBlock - b.used;
+        free_vram += image_heap_block_bytes() - b.used;
         ++blocks_vram;
         const int k = b.cls == kHeapTargets ? 0 : b.cls == kHeapTextures ? 1 : 2;
         cls_used[k] += b.used;
-        cls_free[k] += kHeapBlock - b.used;
+        cls_free[k] += image_heap_block_bytes() - b.used;
         ++cls_blocks[k];
     }
     ShadowCensus sc;
@@ -8895,7 +9273,7 @@ std::string video_memory_report_locked(bool at_exit) {
             if (k < c.by_block.size()) by = c.by_block[k];
             char one[160];
             std::snprintf(one, sizeof(one), "%s#%zu %llu/%llu/%llu/%llu/%llu/%llu free %llu (largest %llu, %zu holes)", tb.empty() ? "" : "; ", k,
-                          mib(by[0]), mib(by[1]), mib(by[2]), mib(by[3]), mib(by[4]), mib(by[5]), mib(kHeapBlock - b.used), mib(largest),
+                          mib(by[0]), mib(by[1]), mib(by[2]), mib(by[3]), mib(by[4]), mib(by[5]), mib(image_heap_block_bytes() - b.used), mib(largest),
                           b.free.size());
             tb += one;
         }
@@ -8985,9 +9363,21 @@ void start_memory_reserve() {
 #endif
     // With tight memory (memory_tight) only what is needed: the spares are
     // what a Steam Deck's world ran out of.
-    const std::uint64_t reserve = env("BBHOST_STAGING_RESERVE_MB", g.tight ? 256 : 768) << 20;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    const bool xbox = xbox_owned_guest_memory();
+#else
+    constexpr bool xbox = false;
+#endif
+    const std::uint64_t reserve = env("BBHOST_STAGING_RESERVE_MB", xbox ? 64 : g.tight ? 256 : 768) << 20;
     const std::uint64_t floor =
         std::min(apu_memory::staging_floor_mib(std::getenv("BBHOST_STAGING_FLOOR_MB"), g.integrated ? 1 : 0, kWindowsHost) << 20, reserve);
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    // The command processor can allocate staging on its first upload. Leave
+    // room for the game's startup heaps before it has any uploads to make.
+    constexpr std::uint64_t boot_staging = 0;
+#else
+    const std::uint64_t boot_staging = floor;
+#endif
     // Small video memory (small_vram) too: a spare block is 256 MiB of it
     // the targets cannot have.
     const bool few = g.tight || g.small_vram;
@@ -8996,7 +9386,7 @@ void start_memory_reserve() {
     // area being entered may want the block.
     const std::uint64_t spare_play_full = apu_memory::spare_play_blocks(std::getenv("BBHOST_IMAGE_HEAP_SPARE"), few, false);
     const std::uint64_t spare_play = apu_memory::spare_play_blocks(std::getenv("BBHOST_IMAGE_HEAP_SPARE"), few, heap_lean_on());
-    const std::uint64_t spare_load = std::max(env("BBHOST_IMAGE_HEAP_SPARE_LOADING", few ? 1 : 4), spare_play);
+    const std::uint64_t spare_load = std::max(env("BBHOST_IMAGE_HEAP_SPARE_LOADING", xbox ? 0 : few ? 1 : 4), spare_play);
     g_spare_play_blocks.store(spare_play, std::memory_order_relaxed);
     const bool keeper = env("BBHOST_MEMORY_KEEPER", 1) != 0;
     // BBHOST_STAGING_RETURN, else gpu.staging_return, else the device's default: the memory policy's (host/memory_policy.h).
@@ -9006,9 +9396,16 @@ void start_memory_reserve() {
         host_thread_set_name("bb-reserve");
         // The heap's blocks are of the memory type its first image asked for.
         std::uint32_t type = UINT32_MAX;
+        const auto commit_tight = [&] {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+            return xbox && win_vm_app_commit_tight(384ull << 20);
+#else
+            return false;
+#endif
+        };
         const auto make_staging = [&](std::uint64_t upto) {
             std::uint64_t made = 0;
-            for (;;) {
+            while (!commit_tight()) {
                 {
                     std::lock_guard<GpuMutex> lk(g.mu);
                     if (g.staging_free_bytes + staging_chunk_bytes() > std::min(upto, kStagingKeepBytes)) break;
@@ -9026,20 +9423,20 @@ void start_memory_reserve() {
         };
         const auto make_blocks = [&](std::uint64_t spare_blocks) {
             std::size_t added = 0;
-            for (;;) {
+            while (!commit_tight()) {
                 {
                     std::lock_guard<GpuMutex> lk(g.mu);
-                    if (type == UINT32_MAX || heap_spare_room_locked(type) >= spare_blocks * kHeapBlock) break;
+                    if (type == UINT32_MAX || heap_spare_room_locked(type) >= spare_blocks * image_heap_block_bytes()) break;
                 }
                 if (steady_ms() - g_vram_refused_ms.load(std::memory_order_relaxed) < 10000) break;  // video memory is full
                 // No spare out of the reserve, during a load either: the
                 // coming area's targets want that room more. None in play
                 // over the caches' budget (a load's spares are still made:
                 // the area's first frame would make them itself).
-                if (vram_within_reserve(kHeapBlock)) break;
-                if (!g_loading_screen.load(std::memory_order_relaxed) && cache_budget_pressing(kHeapBlock)) break;
+                if (vram_within_reserve(image_heap_block_bytes())) break;
+                if (!g_loading_screen.load(std::memory_order_relaxed) && cache_budget_pressing(image_heap_block_bytes())) break;
                 VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-                mai.allocationSize = kHeapBlock;
+                mai.allocationSize = image_heap_block_bytes();
                 mai.memoryTypeIndex = type;
                 VkDeviceMemory mem = VK_NULL_HANDLE;
                 MemOwner own_mem("image heap blocks");
@@ -9085,10 +9482,10 @@ void start_memory_reserve() {
         host_log("gpu: memory keeper: image heap spare %llu block(s) in play, %llu during loads; upload staging %llu MiB at the start, "
                  "%llu MiB from a load on%s",
                  static_cast<unsigned long long>(spare_play), static_cast<unsigned long long>(spare_load),
-                 static_cast<unsigned long long>(floor >> 20), static_cast<unsigned long long>(reserve >> 20),
+                 static_cast<unsigned long long>(boot_staging >> 20), static_cast<unsigned long long>(reserve >> 20),
                  staging_return ? ", given back to the start's in play (BBHOST_STAGING_RETURN, gpu.staging_return)"
                                 : ", kept in play (BBHOST_STAGING_RETURN=1 or gpu.staging_return = true gives it back)");
-        make_staging(floor);
+        make_staging(boot_staging);
         shadow_keeper_started();
         // One piece of memory goes back at a time, two seconds apart: freeing
         // half a gigabyte of upload staging in one go (eight vkFreeMemory of
@@ -9164,7 +9561,7 @@ void start_memory_reserve() {
             // Over the caches' budget the same for the image heap's empty
             // blocks; upload staging and untile scratch still go back two
             // seconds apart (their frees are what stalls the frames).
-            const bool reserve_short = vram_within_reserve();
+            const bool reserve_short = vram_within_reserve() || commit_tight();
             const bool short_now = reserve_short || cache_budget_pressing();
             const bool may_give = short_now || now - last_given >= std::chrono::seconds(2);
             const bool may_give_paced = reserve_short || now - last_given >= std::chrono::seconds(2);
@@ -9178,7 +9575,7 @@ void start_memory_reserve() {
                         // A block of host memory, made while video memory was
                         // full, goes back once empty; one of video memory only
                         // above the spare.
-                        if (b.type == type && !short_now && free < (spare_now + 1) * kHeapBlock) continue;
+                        if (b.type == type && !short_now && free < (spare_now + 1) * image_heap_block_bytes()) continue;
                         gone.push_back(b.memory);
                         b.memory = VK_NULL_HANDLE;
                         b.free.clear();
@@ -9190,7 +9587,7 @@ void start_memory_reserve() {
                 // uploads, goes back in play once no upload has taken a chunk
                 // for 10 s, a chunk a turn (BBHOST_SCRATCH_RETURN=0 keeps up
                 // to 256 MiB, as before).
-                if (scratch_return && gone.empty() && may_give_paced && g.scratch_free_bytes > kScratchChunkBytes && !g.scratch_free.empty() &&
+                if (scratch_return && gone.empty() && may_give_paced && g.scratch_free_bytes > scratch_chunk_bytes() && !g.scratch_free.empty() &&
                     steady_ms() - g_scratch_used_ms.load(std::memory_order_relaxed) >= 10000) {
                     scratch_gone = g.scratch_free.back();
                     g.scratch_free_bytes -= scratch_gone.size;
@@ -9332,7 +9729,7 @@ const std::uint8_t* imported_bytes_locked(VkBuffer buffer, VkDeviceSize offset, 
         const Chunk& c = *imp;
         if (c.buffer != buffer) continue;
         const std::uint64_t phys = (static_cast<std::uint64_t>(k) << gcn::kDmemChunkShift) + c.lo + offset;
-        if (!g.mirror || offset > c.size || bytes > c.size - offset || phys + bytes > g.mirror_size) return nullptr;
+        if (offset > c.size || bytes > c.size - offset || phys > g.mirror_size || bytes > g.mirror_size - phys) return nullptr;
         if (guest_va) {
             for (const GuestMapInfo& mi : g.maps) {
                 const std::uint64_t mphys = static_cast<std::uint64_t>(mi.phys);
@@ -9342,13 +9739,21 @@ const std::uint8_t* imported_bytes_locked(VkBuffer buffer, VkDeviceSize offset, 
                 }
             }
         }
-        return static_cast<const std::uint8_t*>(g.mirror) + phys;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        return c.host_view ? static_cast<const std::uint8_t*>(c.host_view) + offset : nullptr;
+#else
+        return g.mirror ? static_cast<const std::uint8_t*>(g.mirror) + phys : nullptr;
+#endif
     }
     for (const auto& [va, c] : g.anon_imports) {
         if (c.buffer != buffer) continue;
         if (offset > c.size || bytes > c.size - offset) return nullptr;
         if (guest_va) *guest_va = va + offset;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        return c.host_view ? static_cast<const std::uint8_t*>(c.host_view) + offset : nullptr;
+#else
         return reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va + offset));
+#endif
     }
     return nullptr;
 }
@@ -9611,6 +10016,15 @@ void submit_locked() {
         g_submit_ending = false;
         return;
     }
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (xbox_owned_guest_memory() && !g_owned_transfers.prepare()) {
+        host_log("gpu: Xbox guest memory could not allocate the submission snapshot");
+        device_lost_locked("preparing guest memory transfers");
+        g.queued = 0;
+        g_submit_ending = false;
+        return;
+    }
+#endif
     if (streamed) {
         stream::EndSubmit es{};
         es.ncmds = si.commandBufferCount;
@@ -9665,6 +10079,12 @@ void submit_locked() {
     textures_submitted(g.slot);
     g.queued = 0;
     ++g.flushes;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (xbox_owned_guest_memory()) {
+        if (cur.in_flight) retire_slot_locked(g.slot);
+        else g_owned_transfers.discard();
+    }
+#endif
     g.slot = (g.slot + 1) % g.slot_count;
     retire_slot_locked(g.slot);
     // The slot's command buffer is current as soon as its last submission has
@@ -9723,6 +10143,9 @@ void host_gpu_gx_buffer_mapped_own(std::uint64_t memory, std::uint64_t, std::uin
 void host_gpu_gx_buffer_gone(std::uint64_t memory, std::uint64_t gen) { twins_buffer_gone(memory, gen); }
 
 void host_gpu_import_prefetch(std::uint64_t va, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (xbox_owned_guest_memory()) return;
+#endif
     if (imports_whole() || !g_prefetch_on || !bytes) return;
     // What the GPU reads in place (host/import_prefetch.h): an unordered-access
     // buffer, a dynamic one, a vertex or index buffer without the buffer
@@ -9765,6 +10188,59 @@ void host_gpu_import_waits(std::uint64_t* n, std::uint64_t* us) {
     if (n) *n = cn;
     if (us) *us = cus;
 }
+
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+extern "C" __declspec(dllexport) int bbhost_uwp_probe_dozen(BbhostVulkanProbe* out) {
+    if (!out || out->size < sizeof(BbhostVulkanProbe))
+        return BBHOST_VK_BAD_ARGUMENTS;
+    auto* full = out->size >= sizeof(BbhostVulkanProbeV2) ? reinterpret_cast<BbhostVulkanProbeV2*>(out) : nullptr;
+    if (full) *full = BbhostVulkanProbeV2{{sizeof(BbhostVulkanProbeV2)}};
+    else *out = BbhostVulkanProbe{sizeof(BbhostVulkanProbe)};
+    try {
+        // The UWP launcher has selected the packaged ICD. Probe without mapping
+        // the title or creating a Vulkan device, queue or swapchain.
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.pApplicationName = "bbhost";
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo create{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        create.pApplicationInfo = &app;
+        struct Instance {
+            VkInstance handle = VK_NULL_HANDLE;
+            ~Instance() { if (handle) vkDestroyInstance(handle, nullptr); }
+        } instance;
+        const VkResult created = vkCreateInstance(&create, nullptr, &instance.handle);
+        if (created != VK_SUCCESS) {
+            out->vulkan_result = created;
+            return BBHOST_VK_INSTANCE_FAILED;
+        }
+        gpu::DeviceScan scan{};
+        std::vector<gpu::Candidate> usable;
+        (void)gpu::choose_device(instance.handle, false, usable, &scan);
+        out->adapter_count = scan.adapters;
+        out->best_api = scan.max_api;
+        out->host_import_count = scan.host_import;
+        out->modern_api_count = scan.modern_api;
+        out->modern_host_import_count = scan.modern_host_import;
+        out->usable_count = static_cast<std::uint32_t>(usable.size());
+        if (full) {
+            full->feature_query_count = scan.feature_queries;
+            full->dual_src_blend_count = scan.dual_src_blend;
+            full->buffer_device_address_count = scan.buffer_device_address;
+            full->dynamic_rendering_count = scan.dynamic_rendering;
+            full->synchronization2_count = scan.synchronization2;
+        }
+        // An adapter that could be queried can qualify even if a second one failed.
+        if (usable.empty()) {
+            out->vulkan_result = scan.result;
+            if (scan.result == VK_SUCCESS && scan.hardware_requirement_error != BBHOST_VK_READY)
+                return scan.hardware_requirement_error;
+        }
+        return BbhostVulkanStatus(*out);
+    } catch (...) {
+        return BBHOST_VK_PROBE_FAILED;
+    }
+}
+#endif
 
 bool host_gpu_init(const char* const* instance_exts, std::uint32_t n_exts, bool want_present) {
     if (g_imports_whole.load(std::memory_order_relaxed) < 0) imports_whole_decide();  // the config is read by now
@@ -9875,12 +10351,22 @@ const memory_policy::Policy& host_gpu_memory_policy() {
         sw.retire = std::getenv("BBHOST_IMPORT_RETIRE");
         const memory_policy::Policy p = memory_policy::decide(d, kWindowsHost, free > 0 ? static_cast<std::uint64_t>(free) : 0, nvidia, sw);
         host_log("gpu: memory: %s", memory_policy::describe(p, sw).c_str());
-        g_retire_mode.store(p.retire, std::memory_order_relaxed);
+        int retire = p.retire;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        if (xbox_owned_guest_memory()) retire = import_retire::kOn;
+#endif
+        g_retire_mode.store(retire, std::memory_order_relaxed);
         return p;
     }();
     g_policy_known.store(true, std::memory_order_release);
     return policy;
 }
+
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+bool host_gpu_guest_memory_import_failed() {
+    return g_guest_memory_import_failed.load(std::memory_order_acquire);
+}
+#endif
 
 bool host_gpu_available() {
     std::lock_guard<GpuMutex> lock(g.mu);
@@ -12589,7 +13075,11 @@ VkDeviceAddress guest_device_address(std::uint64_t va, std::size_t bytes) {
             return c ? c->address + (in - c->lo) : 0;
         }
         auto it = g.anon_imports.find(mi.va);
-        return it == g.anon_imports.end() || !it->second.address ? 0 : it->second.address + off;
+        if (it == g.anon_imports.end() || !it->second.address) return 0;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        if (xbox_owned_guest_memory()) g_owned_transfers.reference(it->second.buffer, off, bytes);
+#endif
+        return it->second.address + off;
     }
     return 0;
 }

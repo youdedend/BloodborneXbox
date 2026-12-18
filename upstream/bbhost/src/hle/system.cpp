@@ -62,6 +62,10 @@
 #include <cstdlib>
 #if defined(_WIN32)
 #include "core/win_vm.h"
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #endif
 #include <cstring>
 #include <ctime>
@@ -143,7 +147,24 @@ GUEST_ABI int hle_appcontent_param_int(int id, int* value) {
     host_log("sceAppContentAppParamGetInt %d -> %d", id, v);
     return 0;
 }
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+struct AddonInfo {
+    char label[17];
+    char padding[3];
+    uint32_t status;
+};
+static_assert(sizeof(AddonInfo) == 24);
+GUEST_ABI int hle_appcontent_addcont(uint32_t service, AddonInfo* list, uint32_t capacity, uint32_t* hits) {
+    if (service || ((!list || !capacity) && !hits)) return static_cast<int>(0x80d90002u);
+    wchar_t value[2]{};
+    const bool installed = GetEnvironmentVariableW(L"BBHOST_XBOX_OLD_HUNTERS", value, 2) == 1 && value[0] == L'1';
+    if (hits) *hits = installed ? 1 : 0;
+    if (installed && list && capacity) list[0] = {"SPEXPANSIONDLC03", {}, 4};
+    return 0;
+}
+#else
 GUEST_ABI int hle_appcontent_addcont(void*, int, int*) { return 0; }
+#endif
 
 // A console delivers a LOGIN event for the initial user after
 // initialisation; games tie the pad's "decide" button to that user.

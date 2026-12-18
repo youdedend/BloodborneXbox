@@ -153,10 +153,9 @@ struct DrainLimits {
     std::uint64_t holes_at, most_used, hot_per_turn;
 };
 
-inline DrainLimits drain_limits(bool lean) {
-    constexpr std::uint64_t kBlock = 256ull << 20;
-    if (lean) return {kBlock / 2, 192ull << 20, 32ull << 20};
-    return {kBlock * 3 / 2, 128ull << 20, 16ull << 20};
+inline DrainLimits drain_limits(bool lean, std::uint64_t block = 256ull << 20) {
+    if (lean) return {block / 2, block * 3 / 4, block / 8};
+    return {block * 3 / 2, block / 2, block / 16};
 }
 
 // The image heap's spare blocks in play: BBHOST_IMAGE_HEAP_SPARE (`env`, a

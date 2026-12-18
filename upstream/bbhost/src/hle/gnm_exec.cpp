@@ -17,6 +17,12 @@
 #include "hle/wait_reg_mem.h"
 #include "engine/gx_resources.h"
 #include "host/gpu.h"
+#if defined(BBHOST_BLOODBORNE_X_GEOMETRY)
+#include "bloodborne_bbhost_geometry.h"
+#endif
+#if defined(BBHOST_BLOODBORNE_X_NATIVE_RENDERER)
+#include "native_menu_seam.h"
+#endif
 #include "host/slow_calls.h"
 
 // Local change, marked BBX_UWP: MSVC's standard library does not drag <array>
@@ -48,6 +54,51 @@
 #endif
 
 namespace {
+
+// Defined below: the command-processor thread's queue id (-1 off the CP). The
+// native routing guard inside submit_draw reads it before its definition.
+extern thread_local int t_queue_id;
+
+bool submit_draw(const GpuDraw& input) {
+#if defined(BBHOST_BLOODBORNE_X_GEOMETRY)
+    static const bool diagnostic = [] {
+        const auto* requested = std::getenv("BBHOST_NATIVE_GEOMETRY_CHECK");
+        return requested && std::strcmp(requested, "1") == 0;
+    }();
+    if (diagnostic) {
+        // Cap how many draws are logged. Override with BBHOST_GEOMETRY_DRAW_LIMIT
+        // to capture the full draw stream (the menu loop alone issues ~60/s).
+        static const unsigned drawLimit = [] {
+            const auto* env = std::getenv("BBHOST_GEOMETRY_DRAW_LIMIT");
+            const auto parsed = env ? std::strtoul(env, nullptr, 10) : 0UL;
+            return parsed > 0 ? static_cast<unsigned>(parsed) : 128u;
+        }();
+        static std::atomic<unsigned> reported{0};
+        const auto id = reported.fetch_add(1, std::memory_order_relaxed);
+        if (id < drawLimit) {
+            GuestPm4::Command geometry{};
+            const auto result = bloodborne::d3d12::DecodeBbhostGeometry(input, geometry);
+            const auto* gx = input.gx_render && !input.gx_partial ? input.gx : nullptr;
+            const auto primitive = gx ? gx->prim : input.uconfig ? input.uconfig[GuestPm4::kPrimitiveType] : 0;
+            host_log("native geometry: draw=%u result=%u source=%s prim=%u count=%u instances=%u indexed=%u index_bytes=%u",
+                     id, static_cast<unsigned>(result), gx ? "gx" : "pm4", primitive, input.index_count,
+                     input.instance_count, input.index_va != 0, geometry.indexBytes);
+        }
+    }
+#endif
+#if defined(BBHOST_BLOODBORNE_X_NATIVE_RENDERER)
+    // Task-3 native-renderer seam: route the decoded draw to the native D3D12
+    // frame runner (source/native_menu_seam.cpp). Returns true when native took
+    // the draw (buffered for the frame flush); false falls through to host_gpu_draw
+    // below -- decode-unsupported shapes, rect-list draws (no geometry shader until
+    // task 5), or once the session spike/device-loss latch trips. Gate off == this
+    // block returns false every draw, i.e. byte-for-byte the pre-seam behavior.
+    // M3 defensive guard (task 4): only the graphics queue (id 0) routes natively;
+    // t_queue_id is thread-local, set per CP job and by the sync path, -1 elsewhere.
+    if (t_queue_id == 0 && bloodborne::d3d12::native_route_draw(input)) return true;
+#endif
+    return host_gpu_draw(input);
+}
 
 constexpr std::uint32_t kNop = 0x10;
 constexpr std::uint32_t kIndirectBufferConst = 0x33;
@@ -519,7 +570,7 @@ void native_draw(const GpuDrawInputs* in, const char* kind) {
         d.index_count = a[0] ? a[0] : 1;
         d.instance_count = a[1] ? a[1] : 1;
     }
-    if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
+    if (!submit_draw(d)) g_draw_failed.fetch_add(1);
 }
 
 void trace_draw(const char* kind, std::uint32_t count, std::uint64_t index_va, std::uint32_t instances = 0,
@@ -579,7 +630,7 @@ void trace_draw(const char* kind, std::uint32_t count, std::uint64_t index_va, s
                 d.index_type = o->index_type;
             }
         }
-        if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
+        if (!submit_draw(d)) g_draw_failed.fetch_add(1);
     }
     if (!g_trace_draws || n >= 400) return;
     const std::uint32_t* sh = t_regs.sh;
@@ -2779,7 +2830,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     if (yd.state_built && !yin->complete && cp_registers()) {
                         hle_gx_wrapper_compare(*yin, yd.index_count, yd.index_va, d.index_type, 1, t_regs.uconfig[0x242], t_regs.sh, t_regs.ctx);
                     }
-                    if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
+                    if (!submit_draw(d)) g_draw_failed.fetch_add(1);
                     break;
                 }
             }
@@ -3380,6 +3431,14 @@ void cp_thread(Queue* q, int id) {
             more_queued = !q->jobs.empty();
         }
         if (every_job || !more_queued) host_gpu_submit();
+#if defined(BBHOST_BLOODBORNE_X_NATIVE_RENDERER)
+        // Task-3 frame boundary: this graphics job's draws have all run (submit_draw
+        // buffered the decodable ones) and the host work is submitted; flush the
+        // native frame here -- one batched ExecuteCommandLists per frame inside the
+        // runner's Present. Queue 0 is the graphics queue, the only one whose draws
+        // reach submit_draw, so nativePending is touched only on this thread.
+        if (id == 0) bloodborne::d3d12::native_flush_frame();
+#endif
         if (job.done) {
             job.done();
         }
@@ -3487,6 +3546,12 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
         apply_arena_frees();
         host_gpu_flush();
         t_queue_id = saved;
+#if defined(BBHOST_BLOODBORNE_X_NATIVE_RENDERER)
+        // Task-3 frame boundary (BBHOST_SYNC_GNM=1 inline path): the job's draws ran
+        // on this thread; flush the native frame before the done callback. This block
+        // is already graphics-only (sync_gfx && queue_id == 0).
+        bloodborne::d3d12::native_flush_frame();
+#endif
         if (done) {
             done();
         }

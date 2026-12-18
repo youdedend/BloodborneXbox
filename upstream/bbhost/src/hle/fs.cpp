@@ -35,6 +35,11 @@
 
 #if defined(_WIN32)
 #include <direct.h>
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "core/win_vm.h"
+#endif
 #include <io.h>
 #include <fcntl.h>
 #else
@@ -102,6 +107,30 @@ const bool g_overlay_index_on = [] {
 std::atomic<std::uint64_t> g_app0_lookups{0}, g_overlay_probes{0}, g_overlay_skips{0};
 std::string g_generated;  // hle_fs_set_generated_root
 OverlayIndex g_generated_index;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+std::vector<std::string> g_profile_mods;
+std::vector<std::string> g_requested_profile_mods;
+bool g_has_requested_profile_mods = false;
+
+bool set_profile_mods(const char* const* paths, uint32_t count) {
+    if (!paths) {
+        if (count) return false;
+        g_requested_profile_mods.clear();
+        g_has_requested_profile_mods = false;
+        return true;
+    }
+    if (count > 128) return false;
+    std::vector<std::string> next;
+    next.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!paths[i] || !*paths[i]) return false;
+        next.emplace_back(paths[i]);
+    }
+    g_requested_profile_mods = std::move(next);
+    g_has_requested_profile_mods = true;
+    return true;
+}
+#endif
 // hle_fs_add_generated_root: fixed slots published by the count, as the
 // plugins' layers are.
 constexpr int kMaxGeneratedLayers = 4;
@@ -125,10 +154,26 @@ std::mutex g_plugin_layer_mu;  // writers
 struct OverlayLayer {
     const std::string* dir;
     const OverlayIndex* index;  // null: no index, probe the disk
+    bool game_content_only = false;
 };
+std::string content_relative_path(const std::string& path) {
+    constexpr char prefix[] = "dvdroot_ps4/";
+    if (path.size() < sizeof(prefix) ||
+        !std::equal(path.begin(), path.begin() + sizeof(prefix) - 1, prefix,
+                    [](unsigned char a, char b) { return (a == '\\' ? '/' : std::tolower(a)) == b; })) {
+        return {};
+    }
+    return path.substr(sizeof(prefix) - 1);
+}
+
 thread_local bool t_without_plugins = false;  // hle_fs_map_path_base
 std::vector<OverlayLayer> overlay_layers() {
-    std::vector<OverlayLayer> v{{&g_mods, nullptr}};
+    std::vector<OverlayLayer> v;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    v.reserve(g_profile_mods.size() + 1);
+    for (const auto& dir : g_profile_mods) v.push_back({&dir, nullptr, true});
+#endif
+    v.push_back({&g_mods, nullptr});
     if (!t_without_plugins) {
         const int n = g_plugin_layer_count.load(std::memory_order_acquire);
         for (int i = 0; i < n; ++i) v.push_back({&g_plugin_layers[static_cast<std::size_t>(i)], nullptr});
@@ -612,9 +657,11 @@ std::string guest_to_host(const char* guest) {
             }
         }
         if (layer_of.index) g_overlay_probes.fetch_add(1, std::memory_order_relaxed);
-        std::string over = confine(join_path(*layer, rest));
+        const std::string path = layer_of.game_content_only ? content_relative_path(rest) : rest;
+        if (path.empty()) continue;
+        std::string over = confine(join_path(*layer, path));
         if (!over.empty() && !path_exists(over.c_str())) {
-            const std::string ci = resolve_nocase(*layer, rest);
+            const std::string ci = resolve_nocase(*layer, path);
             over = ci.empty() ? std::string() : confine(ci);
         }
         if (!over.empty() && path_exists(over.c_str())) {
@@ -737,6 +784,37 @@ void set_roots(const char* app0, const char* data, const char* tmp, const char* 
     g_data = canonical_dir(data_dir);
     g_tmp = canonical_dir(tmp_dir);
     g_mods = is_dir_path(mods_dir.c_str()) ? canonical_dir(mods_dir) : std::string();
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    g_profile_mods.clear();
+    const auto mount_profile_mod = [&](const std::string& root) {
+        if (!is_dir_path(root.c_str())) return;
+        const auto wrapped = join_path(root, "dvdroot_ps4");
+        auto content = canonical_dir(is_dir_path(wrapped.c_str()) ? wrapped : root);
+        if (content.empty()) return;
+        g_allowed_roots.push_back(content);
+        g_profile_mods.push_back(std::move(content));
+    };
+    if (g_has_requested_profile_mods) {
+        for (const auto& root : g_requested_profile_mods) mount_profile_mod(root);
+        if (g_profile_mods.size() != g_requested_profile_mods.size()) {
+            host_log("FS profile mods: %zu configured folders were unavailable",
+                     g_requested_profile_mods.size() - g_profile_mods.size());
+        }
+    } else {
+        std::vector<char> paths(32768);
+        const auto count = GetEnvironmentVariableA("BB_XBOX_MOD_PATHS", paths.data(), static_cast<DWORD>(paths.size()));
+        if (count && count < paths.size()) {
+            const std::string_view list(paths.data(), count);
+            for (std::size_t pos = 0; pos < list.size();) {
+                const auto end = list.find('\n', pos);
+                mount_profile_mod(std::string(list.substr(pos, end == list.npos ? end : end - pos)));
+                if (end == list.npos) break;
+                pos = end + 1;
+            }
+        }
+    }
+    host_log("FS profile mod overlays=%zu", g_profile_mods.size());
+#endif
     host_log("FS app0=%s data=%s tmp=%s", g_app0.c_str(), g_data.c_str(), g_tmp.c_str());
     if (!g_update.empty()) {
         host_log("FS update=%s (the game's update: its files are read in place of the game folder's)", g_update.c_str());
@@ -813,6 +891,39 @@ void snapshot_dir(HostFile& hf) {
         hf.dents.emplace_back(entry.name, static_cast<std::uint8_t>(entry.is_dir ? 4 : 8));
     }
 }
+
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+void merge_profile_directory(HostFile& file, const char* guest) {
+    if (g_profile_mods.empty() || !guest) return;
+    std::string path(guest);
+    slashify(path);
+    if (!guest_prefix(path, "/app0") || path.size() <= 6 || has_dotdot(path)) return;
+    const std::string app_relative = path.substr(6);
+    const std::string mod_relative = content_relative_path(app_relative);
+    if (mod_relative.empty() && _stricmp(app_relative.c_str(), "dvdroot_ps4") != 0) return;
+    std::unordered_set<std::string> listed;
+    for (const auto& entry : file.dents) {
+        std::string key;
+        if (overlay_key(entry.first, &key)) listed.insert(std::move(key));
+    }
+    const auto merge = [&](const std::string& root, const std::string& relative) {
+        if (root.empty()) return;
+        auto dir = confine(join_path(root, relative));
+        if (dir.empty() || dir == file.host_path || !is_dir_path(dir.c_str())) return;
+        HostFile layer;
+        layer.host_path = std::move(dir);
+        snapshot_dir(layer);
+        for (auto& entry : layer.dents) {
+            std::string key;
+            if (entry.first == "." || entry.first == ".." || !overlay_key(entry.first, &key)) continue;
+            if (listed.insert(std::move(key)).second) file.dents.push_back(std::move(entry));
+        }
+    };
+    for (const auto& root : g_profile_mods) merge(root, mod_relative);
+    merge(g_update, app_relative);
+    merge(g_app0, app_relative);
+}
+#endif
 
 bool fs_trace() {
     static const bool on = [] {
@@ -899,6 +1010,9 @@ GUEST_ABI int hle_kernel_open(const char* path, int flags, int mode) {
     hf.is_dir = is_dir;
     if (hf.is_dir) {
         snapshot_dir(hf);
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        merge_profile_directory(hf, path);
+#endif
     } else {
         const int fd = hostfs::Open(host, host_open_flags(flags), mode ? mode : 0666);
         if (fd < 0) {
@@ -1187,6 +1301,12 @@ void hle_fs_set_roots(const char* app0, const char* data, const char* tmp, const
     set_roots(app0, data, tmp, eboot_path, mods, explicit_update, has_explicit_update);
 }
 
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+bool hle_fs_configure_profile_mods(const char* const* paths, uint32_t count) {
+    return set_profile_mods(paths, count);
+}
+#endif
+
 const char* hle_fs_mods_root() { return g_mods.c_str(); }
 const char* hle_fs_app0_root() { return g_app0.c_str(); }
 const char* hle_fs_update_root() { return g_update.c_str(); }
@@ -1296,9 +1416,12 @@ std::string hle_fs_overlay_file(const char* rel) {
     for (const OverlayLayer& layer_of : overlay_layers()) {
         const std::string* layer = layer_of.dir;
         if (layer->empty() || !rel) continue;
-        const std::string p = join_path(*layer, rel[0] == '/' ? rel + 1 : rel);
-        if (path_exists(p.c_str())) return p;
-        const std::string ci = resolve_nocase(*layer, rel[0] == '/' ? rel + 1 : rel);
+        const std::string relative(rel[0] == '/' ? rel + 1 : rel);
+        const std::string content = layer_of.game_content_only ? content_relative_path(relative) : relative;
+        if (content.empty() || has_dotdot(content)) continue;
+        const std::string p = confine(join_path(*layer, content));
+        if (!p.empty() && path_exists(p.c_str())) return p;
+        const std::string ci = confine(resolve_nocase(*layer, content));
         if (!ci.empty()) return ci;
     }
     return {};

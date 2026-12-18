@@ -7,8 +7,13 @@
 #include "log.h"
 #include "net/account.h"
 #include "net/session.h"
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#include "hunter_runtime_bridge.h"
+#endif
 
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <set>
 
@@ -20,6 +25,58 @@
 #endif
 
 namespace net {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+namespace {
+std::atomic<BbHunterRequest> g_request{};
+}
+
+extern "C" __declspec(dllexport) int bb_uwp_configure_hunter(
+    const char* name, const char* token, BbHunterRequest request) {
+    if (!name || !*name || !token || !*token || !request) return 0;
+    net::account_set(name, token);
+    g_request.store(request, std::memory_order_release);
+    return 1;
+}
+
+HttpResult uwp_http_request(const std::string& url, const char* method, const UwpHeaders& headers,
+                            const void* body, std::size_t size, uint32_t timeout_ms) {
+    HttpResult result;
+    const auto request = g_request.load(std::memory_order_acquire);
+    if (!request) {
+        result.error = "Hunter's Dream account is unavailable in the launcher";
+        return result;
+    }
+    std::vector<BbHunterHeader> fields;
+    fields.reserve(headers.size() + 3);
+    const auto same_name = [](const std::string& a, const char* b) { return _stricmp(a.c_str(), b) == 0; };
+    for (const auto& [name, value] : headers) {
+        if (!same_name(name, "Host") && !same_name(name, "X-BB-Token") &&
+            !same_name(name, "X-BBHost-Ruleset") && !same_name(name, "X-BBHost-Adopt") &&
+            !same_name(name, "Content-Length") && !same_name(name, "Transfer-Encoding") &&
+            !same_name(name, "Connection") && !same_name(name, "Authorization") && !same_name(name, "Cookie")) {
+            fields.push_back({name.c_str(), value.c_str()});
+        }
+    }
+    const std::string token = account_token(), ruleset = plugins_ruleset(), adopts = plugins_adopts();
+    if (!token.empty()) fields.push_back({"X-BB-Token", token.c_str()});
+    fields.push_back({"X-BBHost-Ruleset", ruleset.c_str()});
+    if (!adopts.empty()) fields.push_back({"X-BBHost-Adopt", adopts.c_str()});
+    const auto append = [](void* ctx, const void* chunk, std::size_t len) -> int {
+        auto& out = *static_cast<std::string*>(ctx);
+        if (len > BB_HUNTER_MAX_HTTP_BODY - out.size()) return 0;
+        try {
+            out.append(static_cast<const char*>(chunk), len);
+            return 1;
+        } catch (...) {
+            return 0;
+        }
+    };
+    result.status = request(url.c_str(), method, fields.data(), fields.size(), body, size,
+                            timeout_ms, append, &result.body);
+    if (!result.status) result.error = "Hunter's Dream request failed";
+    return result;
+}
+#endif
 
 namespace {
 
@@ -148,6 +205,19 @@ HttpResult perform(const std::string& url, const std::string* post, const HttpCa
     curl_slist_free_all(headers);
     return r;
 }
+#elif defined(BBHOST_BLOODBORNE_X_UWP)
+HttpResult perform(const std::string& url, const std::string* post, const HttpCall& call) {
+    if (call.abandon && call.abandon()) {
+        HttpResult result;
+        result.abandoned = true;
+        return result;
+    }
+    UwpHeaders headers{{"Accept", "application/json"}, {"User-Agent", "bbhost/" BBHOST_VERSION}};
+    if (post) headers.emplace_back("Content-Type", "application/json");
+    return uwp_http_request(url, post ? "POST" : "GET", headers,
+                            post ? post->data() : nullptr, post ? post->size() : 0,
+                            static_cast<uint32_t>(call.timeout_ms > 0 ? call.timeout_ms : 5000));
+}
 #else
 HttpResult perform(const std::string& url, const std::string*, const HttpCall&) {
     HttpResult r;
@@ -186,6 +256,9 @@ bool parse_reply(const std::string& what, const HttpResult& r, json::Value& out,
 }  // namespace
 
 std::string np_server_base() {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    return "https://thehuntersdream.com:18671";
+#endif
     const HostConfig& c = config();
     if (!c.np_server.empty()) {
         return c.np_server;

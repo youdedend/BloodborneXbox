@@ -174,8 +174,8 @@ GUEST_ABI int hle_ime_init(const std::uint8_t* param, const void*) {
         std::uint64_t title_va = 0;
         std::memcpy(&title_va, param + 72, 8);
         title = utf16_to_utf8(reinterpret_cast<const std::uint16_t*>(static_cast<std::uintptr_t>(title_va)), 64);
-        host_log("sceImeDialogInit: \"%s\" max %u chars, type %u, enter label %u, option 0x%x, current \"%s\"", title.c_str(),
-                 se.max_chars, type, enter_label, option, utf16_to_utf8(se.buffer, se.max_chars).c_str());
+        host_log("sceImeDialogInit: max %u chars, type %u, enter label %u, option 0x%x",
+                 se.max_chars, type, enter_label, option);
     }
     if (se.max_chars == 0 || se.max_chars > 256) se.max_chars = 32;
     se.charset = ime_charset(type, enter_label);
@@ -185,7 +185,11 @@ GUEST_ABI int hle_ime_init(const std::uint8_t* param, const void*) {
     // left the chalice glyph search and the network password impossible to
     // use - and only a run with no window to type in (headless) cancels it.
     const bool name = se.max_chars == kNameChars;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    se.windowed = host_window_active();
+#else
     se.windowed = host_window_active() && (g_ime_type || !name);
+#endif
     if (se.windowed) {
         // Start from whatever the game already has. The name, when it has
         // nothing, starts from player.name, so Enter on its own is a valid
@@ -197,7 +201,7 @@ GUEST_ABI int hle_ime_init(const std::uint8_t* param, const void*) {
         if (suggestion) initial = g_default_name;
         host_text_entry_begin(initial.c_str(), se.max_chars, (option & kImeOptionPassword) != 0, title.c_str(), se.charset,
                               suggestion);
-        host_log("sceImeDialog: type the text in the game window (the box over the game shows it); Enter accepts, Escape cancels, Ctrl+V pastes");
+        host_log("sceImeDialog: waiting for host text dialog");
     } else if (name) {
         host_log("sceImeDialog: %s; answering with \"%s\" (player.name)",
                  host_window_active() ? "player.ime = \"auto\"" : "no window to type in", g_default_name.c_str());
@@ -242,10 +246,7 @@ GUEST_ABI int hle_ime_status() {
         // away and left the name-entry screen stuck. sceImeDialogInit already
         // reads this same pointer unguarded, so writing it is no less safe.
         utf8_to_utf16(text, se.buffer, se.max_chars);
-        host_log("sceImeDialog: wrote \"%s\" (%u chars max) to %p", text.c_str(), se.max_chars,
-                 static_cast<void*>(se.buffer));
-    } else if (se.end_status == 0) {
-        host_log("sceImeDialog: accepted \"%s\" but the game gave no text buffer", text.c_str());
+        host_log("sceImeDialog: accepted, but the game gave no text buffer");
     }
     se.done = true;
     return se.status = kImeFinished;

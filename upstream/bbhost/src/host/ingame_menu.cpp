@@ -1,5 +1,6 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "host/ingame_menu.h"
+#include "host/vulkan_rendering.h"
 
 #if defined(BBHOST_HAVE_SDL3)
 #include "bbhost_version.h"
@@ -904,7 +905,7 @@ bool ingame_menu_init(VkInstance instance, VkPhysicalDevice phys, VkDevice devic
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     ui::init_ingame(1.0f);
     ImGui_ImplVulkan_InitInfo info{};
-    info.ApiVersion = VK_API_VERSION_1_3;
+    info.ApiVersion = gpu::rendering_api_version;
     info.Instance = instance;
     info.PhysicalDevice = phys;
     info.Device = device;
@@ -1089,9 +1090,9 @@ void ingame_menu_record(VkCommandBuffer cmd, VkImageView view, VkExtent2D extent
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &colour;
-    vkCmdBeginRendering(cmd, &ri);
+    gpu::cmd_begin_rendering(cmd, &ri);
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
-    vkCmdEndRendering(cmd);
+    gpu::cmd_end_rendering(cmd);
 }
 
 #else  // a build without a window: no menu

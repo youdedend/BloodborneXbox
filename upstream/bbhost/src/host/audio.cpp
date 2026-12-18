@@ -1,5 +1,8 @@
 #include "host/audio.h"
 #include "host/audio_crush.h"
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#include "host/xbox_audio.h"
+#endif
 #include "core/portable.h"
 #include "log.h"
 
@@ -45,6 +48,9 @@ namespace {
 // thread in SDL_GetAudioStreamQueued / SDL_PutAudioStreamData).
 struct Out {
     SDL_AudioStream* stream = nullptr;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    std::shared_ptr<XboxAudioStream> xbox;
+#endif
     unsigned frame_bytes = 0;
     unsigned write_bytes = 0;
     unsigned freq = 0, channels = 0;
@@ -77,6 +83,21 @@ struct Out {
     AudioCrushState crush;
     std::vector<unsigned char> crushed;
 };
+
+int queued_bytes(const Out& out) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (out.xbox) return out.xbox->queued_bytes();
+#endif
+    return SDL_GetAudioStreamQueued(out.stream);
+}
+
+void close_output(Out& out) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (out.xbox) out.xbox->close();
+#endif
+    if (out.stream) SDL_DestroyAudioStream(out.stream);
+    if (out.dump) std::fclose(out.dump);
+}
 
 void SDLCALL on_device_get(void* userdata, SDL_AudioStream*, int additional_amount, int total_amount) {
 #if defined(BBX_UWP)
@@ -214,9 +235,18 @@ int host_audio_open(unsigned freq, unsigned channels, bool is_float, unsigned fr
     int h = g_next++;
     Out& o = g_outs[h];
     o.stream = st;
-    SDL_SetAudioStreamGetCallback(st, on_device_get, &o);
-    SDL_ResumeAudioStreamDevice(st);
+    if (st) {
+        SDL_SetAudioStreamGetCallback(st, on_device_get, &o);
+        SDL_ResumeAudioStreamDevice(st);
+    }
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    o.xbox = std::move(xbox);
+#endif
     o.frame_bytes = channels * (is_float ? 4u : 2u);
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    // XAudio2 normally pulls 10 ms of samples at a time.
+    if (o.xbox) o.max_pull = static_cast<int>(((freq + 99) / 100) * o.frame_bytes);
+#endif
     o.write_bytes = o.frame_bytes * frames_per_write;
     o.freq = freq;
     o.channels = channels;
@@ -266,7 +296,7 @@ void host_audio_write(int handle, const void* data, unsigned frames) {
         // The window's statistics (see Out). An underrun is counted from the
         // tenth write on: the first ones fill an empty queue by design.
         if (o->total_writes == 0) o->window_start = start;
-        if (o->total_writes >= 10 && SDL_GetAudioStreamQueued(o->stream) == 0) ++o->underruns;
+        if (o->total_writes >= 10 && queued_bytes(*o) == 0) ++o->underruns;
         if (o->total_writes) {
             o->longest_gap_ms = std::max(o->longest_gap_ms, std::chrono::duration<double, std::milli>(start - o->last_write).count());
         }
@@ -327,19 +357,26 @@ void host_audio_write(int handle, const void* data, unsigned frames) {
     // few seconds (its mixer thread on busy cores), and with 32 ms queued
     // each of those was 5 ms of silence.
     if (!o->closing.load()) {
-        SDL_PutAudioStreamData(o->stream, data, static_cast<int>(bytes));
-        const int queued = SDL_GetAudioStreamQueued(o->stream);
+        int queued;
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        if (o->xbox) queued = o->xbox->submit(data, bytes);
+        else
+#endif
+        {
+            SDL_PutAudioStreamData(o->stream, data, static_cast<int>(bytes));
+            queued = queued_bytes(*o);
+        }
         const double cap = 0.4 * static_cast<double>(o->freq) * o->frame_bytes;  // 400 ms
         const double target = std::min(cap, static_cast<double>(std::max<int>(3 * static_cast<int>(o->write_bytes),
                                                                               o->max_pull.load(std::memory_order_relaxed) +
                                                                                   4 * static_cast<int>(o->write_bytes))));
-        o->queued_avg += (static_cast<double>(queued) - o->queued_avg) / 16.0;
+        if (queued >= 0) o->queued_avg += (static_cast<double>(queued) - o->queued_avg) / 16.0;
         const auto now = std::chrono::steady_clock::now();
-        if (queued < target / 2) {
+        if (queued >= 0 && queued < target / 2) {
             o->due = now;
         } else {
             const double period_us = 1e6 * frames / static_cast<double>(o->freq ? o->freq : 48000);
-            const double adj = std::clamp((o->queued_avg - target) / target * 0.02, -0.02, 0.02);
+            const double adj = queued < 0 ? 0.0 : std::clamp((o->queued_avg - target) / target * 0.02, -0.02, 0.02);
             if (o->due.time_since_epoch().count() == 0 || now - o->due > std::chrono::milliseconds(50)) o->due = now;
             o->due += std::chrono::microseconds(static_cast<long long>(period_us * (1.0 + adj)));
             if (o->due > now) host_sleep_until(o->due);
@@ -399,8 +436,7 @@ void host_audio_close(int handle) {
     });
     auto found = g_outs.find(handle);
     if (found != g_outs.end()) {
-        SDL_DestroyAudioStream(found->second.stream);
-        if (found->second.dump) std::fclose(found->second.dump);
+        close_output(found->second);
         g_outs.erase(found);
     }
 #else
@@ -412,6 +448,9 @@ void host_audio_pause_all() {
 #if defined(BBHOST_HAVE_SDL3)
     std::lock_guard<std::mutex> lock(g_mu);
     for (auto& [handle, o] : g_outs) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+        if (o.xbox) o.xbox->pause();
+#endif
         if (o.stream) SDL_PauseAudioStreamDevice(o.stream);
     }
 #endif
@@ -431,11 +470,13 @@ void host_audio_shutdown() {
         return true;
     });
     for (auto& [handle, o] : g_outs) {
-        SDL_DestroyAudioStream(o.stream);
-        if (o.dump) std::fclose(o.dump);
+        close_output(o);
     }
     g_outs.clear();
     g_writers_done.notify_all();  // a close waiting on one of these finds it gone
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (XboxAudioStream::enabled()) XboxAudioStream::release_warmup();
+#endif
     if (g_audio_init) {
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
         g_audio_init = false;

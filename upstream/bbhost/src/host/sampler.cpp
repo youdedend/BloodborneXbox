@@ -855,6 +855,7 @@ void scan_threads(const std::vector<std::string>& prefixes, std::vector<Watched>
     if (!seen_names.empty()) host_log("sampler: threads seen:%s", seen_names.c_str());
 }
 
+#if !defined(BBHOST_BLOODBORNE_X_UWP)
 void write_maps(const std::string& path) {
     FILE* f = std::fopen(path.c_str(), "w");
     if (!f) return;
@@ -878,6 +879,7 @@ void write_maps(const std::string& path) {
     }
     std::fclose(f);
 }
+#endif
 
 // Every thread of this process but the caller: named, its stack unwound as
 // a sample is, while it is suspended; formatted and logged after it runs
@@ -1134,7 +1136,9 @@ void sampler_start(std::uint64_t guest_lo, std::uint64_t guest_hi) {
             }
             if (now - last_maps > std::chrono::seconds(5)) {
                 std::fflush(f);
+#if !defined(BBHOST_BLOODBORNE_X_UWP)
                 write_maps(out + ".maps");
+#endif
                 last_maps = now;
             }
         }

@@ -987,6 +987,32 @@ bool menu_pointer_in_menu() {
     return menu_open() || now_ms() - g_focus_ms.load(std::memory_order_relaxed) < 400;
 }
 
+// BBHOST_FRONT_DIAG: dump the game's front-end menu-flow state so a title screen
+// that never reacts can be told apart from one that does. Reads the two global
+// input blockers the flow's update (sub_1edfec0) checks first - the menu flow's
+// +0xa78 and the input-block object's +0x2e4 - the open menu (+0xa88, zero while
+// the flow just polls the button that opens a menu), the started byte (+0xb11),
+// the list-focus tick, and the region's confirm button. Throttled by the caller:
+// the pad read runs every frame.
+void menu_pointer_front_diag() {
+    std::uint64_t flow = 0, blockB = 0, blockA = 0, menu = 0;
+    std::uint8_t started = 1;
+    std::uint32_t blockBv = 0;
+    safe_read(guest(kMenuFlow), &flow, sizeof(flow));
+    if (flow) {
+        safe_read(flow + 0xa78, &blockA, sizeof(blockA));
+        safe_read(flow + kFlowMenu, &menu, sizeof(menu));
+        safe_read(flow + kFlowStarted, &started, sizeof(started));
+    }
+    safe_read(guest(kInputBlockB), &blockB, sizeof(blockB));
+    if (blockB) safe_read(blockB + 0x2e4, &blockBv, sizeof(blockBv));
+    host_log("front-diag: front_end=%d menu_open=%d input_blocked=%d flow=%llx blockA=%llx open_menu=%llx started=%u blockB=%llx blockBv=%u tick=%llu confirm=%04x",
+             front_end() ? 1 : 0, menu_open() ? 1 : 0, input_blocked() ? 1 : 0,
+             static_cast<unsigned long long>(flow), static_cast<unsigned long long>(blockA),
+             static_cast<unsigned long long>(menu), started, static_cast<unsigned long long>(blockB),
+             blockBv, static_cast<unsigned long long>(menu_pointer_tick()), menu_confirm_button());
+}
+
 void menu_sound_post(int id, int priority) {
     static int said = 0;          // 0: none posted yet; 1: the first posted, its fate not yet logged; 2: logged
     static std::int64_t first_ms = 0;

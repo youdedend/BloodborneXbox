@@ -47,9 +47,16 @@ std::uint64_t hle_kernel_dmem_size();
 // first allocation): its size, rounded to 16 MiB, between 6 GiB and the
 // window reserved for it (7.75 GiB). False once it exists at another size.
 bool hle_kernel_set_dmem_size(std::uint64_t bytes);
-// A second, complete mapping of the direct memory backing (the GPU imports
-// it in chunks): mmap of the memfd on Linux, a view of the section on Windows.
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+bool hle_kernel_select_pagefile_dmem();
+bool hle_kernel_commit_dmem(std::uint64_t offset, std::uint64_t bytes);
+void* hle_kernel_open_dmem_view(std::uint64_t offset, std::uint64_t bytes);
+void hle_kernel_close_dmem_view(void* view);
+void* hle_kernel_open_flexible_view(std::uint64_t va, std::uint64_t len, std::uint64_t mapping_id);
+#else
+// A second, complete mapping of the direct memory backing, imported in chunks.
 void* hle_kernel_dmem_mirror();
+#endif
 // The image slide (0 before the eboot is bound), for diagnostics that print
 // ELF addresses.
 std::uint64_t hle_image_slide();
@@ -65,6 +72,9 @@ struct GuestMapInfo {
     std::int64_t phys;  // -1: anonymous (flexible) memory
     bool dmem;
     int prot;           // SCE_KERNEL_PROT_* bits
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    std::uint64_t mapping_id = 0;  // a new allocation may reuse the same VA
+#endif
 };
 void hle_kernel_snapshot_maps(std::vector<GuestMapInfo>& out);
 std::uint64_t hle_kernel_maps_generation();  // changes whenever the map list does

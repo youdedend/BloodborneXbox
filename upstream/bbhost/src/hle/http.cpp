@@ -12,6 +12,7 @@
 #include "bbhost_version.h"
 #include "host/plugins.h"
 #include "net/account.h"
+#include "net/http.h"
 #include "replay/json.h"
 
 #include <algorithm>
@@ -369,6 +370,22 @@ void perform(const std::string& url, int method, const Effective& eff, std::vect
             }
         }
     }
+#elif defined(BBHOST_BLOODBORNE_X_UWP)
+    (void)content_len;
+    (void)rewritten;
+    const char* verb = method == 1 ? "POST" : method == 2 ? "HEAD" : method == 4 ? "PUT" : "GET";
+    net::UwpHeaders headers;
+    for (const auto& header : eff.headers) {
+        const auto colon = header.find(':');
+        if (colon == std::string::npos) continue;
+        const auto start = header.find_first_not_of(" \t", colon + 1);
+        headers.emplace_back(header.substr(0, colon), start == std::string::npos ? std::string{} : header.substr(start));
+    }
+    headers.emplace_back("User-Agent", (eff.ua.empty() ? std::string{} : eff.ua + " ") + "bbhost/" BBHOST_VERSION);
+    const auto reply = net::uwp_http_request(url, verb, headers, post.data(), post.size(), 15000);
+    const long status = reply.status;
+    const int err = reply.error.empty() ? 0 : kHttpNetwork;
+    std::vector<std::uint8_t> body(reply.body.begin(), reply.body.end());
 #else
     (void)method;
     (void)eff;

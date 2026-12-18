@@ -45,6 +45,7 @@
 // to bb-submit (R4).
 
 #include "host/gpu_internal.h"
+#include "host/vulkan_rendering.h"
 #include "host/gpu_markers.h"
 #include "host/gxvk_lists.h"
 #include "host/list_resolve.h"
@@ -617,7 +618,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
         p.rendering.pDepthAttachment = p.has_depth ? &p.depth_att : nullptr;
         p.rendering.pStencilAttachment = p.has_stencil ? &p.stencil_att : nullptr;
         op_marker(cmd, Op::kBeginRendering, p.rendering.colorAttachmentCount, p.has_depth, extent_word(p.rendering.renderArea));
-        vkCmdBeginRendering(cmd, &p.rendering);
+        gpu::cmd_begin_rendering(cmd, &p.rendering);
         t_secondary_pass = secondary_only(p.rendering.flags);
     }
     // (A packet with a pass change, copies or a transfer is never chained: its own work comes between.)
@@ -850,7 +851,7 @@ void replay_block(const Block& b) {
             ri.pDepthAttachment = r->has_depth ? att + r->ncolor : nullptr;
             ri.pStencilAttachment = r->has_stencil ? att + r->ncolor + r->has_depth : nullptr;
             op_marker(cmd, Op::kBeginRendering, r->ncolor, r->has_depth, extent_word(r->area));
-            vkCmdBeginRendering(cmd, &ri);
+            gpu::cmd_begin_rendering(cmd, &ri);
             t_secondary_pass = secondary_only(r->flags);
             break;
         }
@@ -1929,7 +1930,7 @@ void Rec::begin_rendering(const VkRenderingInfo& ri) {
     if (ri.pDepthAttachment) chained |= ri.pDepthAttachment->pNext != nullptr;
     if (ri.pStencilAttachment) chained |= ri.pStencilAttachment->pNext != nullptr;
     if (!stream_on() || (chained && warn_pnext("a rendering begin"))) {
-        vkCmdBeginRendering(in_place(REC_SITE), &ri);
+        gpu::cmd_begin_rendering(in_place(REC_SITE), &ri);
         return;
     }
     const std::uint32_t natt = ri.colorAttachmentCount + (ri.pDepthAttachment ? 1 : 0) + (ri.pStencilAttachment ? 1 : 0);

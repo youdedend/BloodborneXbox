@@ -4,6 +4,7 @@
 // with the swapchain.
 
 #include "host/overlay.h"
+#include "host/vulkan_rendering.h"
 #include "host/gpu.h"
 
 #include "host/overlay_font.h"
@@ -473,8 +474,8 @@ bool host_overlay_draw(VkDevice device, VkCommandBuffer cmd, VkImage image, VkIm
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &att;
-    vkCmdBeginRendering(cmd, &ri);
+    gpu::cmd_begin_rendering(cmd, &ri);
     const bool drew = host_overlay_record(cmd, area, display_w, display_h) != 0;
-    vkCmdEndRendering(cmd);
+    gpu::cmd_end_rendering(cmd);
     return drew;
 }

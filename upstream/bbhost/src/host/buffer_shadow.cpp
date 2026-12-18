@@ -1933,13 +1933,30 @@ void shadow_locate_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
                 return;
             }
             // The placement's own map (staged_at is its offset in the buffer, for the copy).
-            const void* page_src = static_cast<const std::uint8_t*>(g.mirror) + static_cast<std::uint64_t>(chunk) * kChunkBytes +
-                                   (static_cast<std::uint64_t>(p) << kPageShift);
+            const auto physical = static_cast<std::uint64_t>(chunk) * kChunkBytes +
+                                  (static_cast<std::uint64_t>(p) << kPageShift);
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+            void* page_src = hle_kernel_open_dmem_view(physical, kPageBytes);
+            if (!page_src) {
+                pg.watch = WriteWatch{};
+                pg.alias_watch = WriteWatch{};
+                pg.alias_va = 0;
+                if (pg.window_uploads) --pg.window_uploads;
+                flush();
+                bump(g_imports);
+                t_locate_why = kLocNoCopy;
+                return;
+            }
+            std::memcpy(sb.map, page_src, kPageBytes);
+            hle_kernel_close_dmem_view(page_src);
+#else
+            const void* page_src = static_cast<const std::uint8_t*>(g.mirror) + physical;
             if (StagedCopies::get().on()) {
                 StagedCopies::get().push(sb.map, page_src, kPageBytes);  // done before the submission (shadow_end_uploads_locked)
             } else {
                 std::memcpy(sb.map, page_src, kPageBytes);
             }
+#endif
             if (sb.buffer != src_buffer) {
                 flush();
                 src_buffer = sb.buffer;

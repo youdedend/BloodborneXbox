@@ -7,6 +7,11 @@
 #include "replay/json.h"
 
 #include <functional>
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#include <cstdint>
+#include <utility>
+#include <vector>
+#endif
 #include <string>
 
 namespace net {
@@ -36,6 +41,12 @@ struct HttpCall {
     // by address with the test's datagrams (IPv4 alone; net/nat_check.h).
     bool ipv4_only = false;
 };
+
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+using UwpHeaders = std::vector<std::pair<std::string, std::string>>;
+HttpResult uwp_http_request(const std::string& url, const char* method, const UwpHeaders& headers,
+                            const void* body, std::size_t size, uint32_t timeout_ms);
+#endif
 
 // online.np_server from the config, else "<online.scheme>://<online.host>:18671".
 std::string np_server_base();

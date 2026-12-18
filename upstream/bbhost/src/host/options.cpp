@@ -1155,7 +1155,9 @@ void targets_follow_settings(const char* what, bool ssr_on) {
 // answer once.
 float refresh_hz_now() {
     if (const float w = host_window_refresh_hz(); w > 0.0f) return w;
-#if defined(_WIN32)
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    return 0.0f; // The launcher owns the display; its ABI does not report refresh rate.
+#elif defined(_WIN32)
     static std::atomic<float> hz{0.0f};
     static std::atomic<std::int64_t> asked{0};
     const std::int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1208,9 +1210,20 @@ bool frame_rate_fit(int* cap, int* custom, int* custom_fps, int limit) {
 void res_keep();
 void set_index(int id, int index, bool from_file);
 
+bool xbox_desktop_window_option(int id) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    if (id == kWindowMode || id == kStayBorderless) {
+        wchar_t mode[2]{};
+        return GetEnvironmentVariableW(L"BBHOST_UWP_XBOX_OPTIONS", mode, 2) == 1 && mode[0] == L'1';
+    }
+#endif
+    return false;
+}
+
 // Applied every time one changes, and once at load, so there is one path to
 // the live state instead of a copy in each caller.
 void apply(int id) {
+    if (xbox_desktop_window_option(id)) return;
     const Setting& s = g_set[id];
     switch (id) {
         case kWindowMode: {
@@ -1462,11 +1475,13 @@ void save() {
         std::fprintf(f, "%s = \"%s\"\n", s.key, s.values[static_cast<std::size_t>(index)]);
     }
     host_bindings_save(f);
+#if !defined(BBHOST_BLOODBORNE_X_UWP)
     // The account: its name and token.
     if (net::account_logged_in()) {
         std::fprintf(f, "[account]\nname = \"%s\"\ntoken = \"%s\"\n", net::account_name().c_str(),
                      net::account_token().c_str());
     }
+#endif
     std::fclose(f);
     g_dirty = false;
     host_log("options: saved %s", path.c_str());
@@ -1588,6 +1603,7 @@ void rebuild_settings() {
 }
 
 void set_index(int id, int index, bool from_file) {
+    if (xbox_desktop_window_option(id)) return;
     Setting& s = g_set[id];
     const int n = static_cast<int>(s.values.size());
     index = ((index % n) + n) % n;
@@ -1699,6 +1715,7 @@ void host_options_load() {
     // kit's 1280x800, fullscreen; video.model_detail, video.texture_quality),
     // by the entry's name.
     const auto seed = [](int id, const std::string& value) {
+        if (xbox_desktop_window_option(id)) return;
         for (std::size_t k = 0; !value.empty() && k < g_set[id].values.size(); ++k)
             if (value == g_set[id].values[k]) g_set[id].index = static_cast<int>(k);
     };
@@ -1784,7 +1801,7 @@ void host_options_load() {
             // Looked at again once the file's version is known (below).
             if (key == "frame_cap") frame_cap_val = val;
             if (key == "text_scale") text_scale_saved = true;
-            if (key == "window_mode") window_mode_val = val;
+            if (key == "window_mode" && !xbox_desktop_window_option(kWindowMode)) window_mode_val = val;
             // HD motion blur quality's were Quarter, Half and Full until 2026-11-05.
             if (key == "hd_motion_blur_res") val = val == "Quarter" ? "Low" : val == "Half" ? "Medium" : val == "Full" ? "High" : val;
             // Texture quality's entries were 1.0x, 0.5x and 0.25x until 2026-11-05.
@@ -1809,7 +1826,7 @@ void host_options_load() {
                 }
             }
             for (int id = 0; id < kSettingCount; ++id) {
-                if (key != g_set[id].key) {
+                if (key != g_set[id].key || xbox_desktop_window_option(id)) {
                     continue;
                 }
                 for (std::size_t v = 0; v < g_set[id].values.size(); ++v) {
@@ -1869,11 +1886,13 @@ void host_options_load() {
             host_log("options: frame_cap \"%s\" (a cap that ran the game at 60) reads as the frame rate 60",
                      frame_cap_val.c_str());
         }
+#if !defined(BBHOST_BLOODBORNE_X_UWP)
         if (!acct_name.empty() && !acct_token.empty()) {
             net::account_set(acct_name, acct_token);
             g_field[0] = acct_name;
             host_log("options: account %s from %s", acct_name.c_str(), path.c_str());
         }
+#endif
         // After the account: save() writes everything it holds, and saving
         // before the account was set dropped the [account] section - a
         // dev-server tester was signed out (2026-10-02).
@@ -1893,6 +1912,7 @@ void host_options_load() {
         save();
         host_log("options: the patch text-scale-50 was on; Text scale reads as %s", "50%");
     }
+#if !defined(BBHOST_BLOODBORNE_X_UWP)
     // BBHOST_ACCOUNT=name:token, for a scripted run that must not touch the file.
     if (const char* e = std::getenv("BBHOST_ACCOUNT"); e && e[0]) {
         const std::string v = e;
@@ -1901,6 +1921,7 @@ void host_options_load() {
             g_field[0] = v.substr(0, c);
         }
     }
+#endif
     // The environment switches the track was brought up with still win, so a
     // run started with one behaves the way it says on the command line.
     if (const char* e = std::getenv("BBHOST_MOUSE_MENU"); e && e[0]) {
@@ -2664,6 +2685,7 @@ const char* anti_alias_note() {
 // Character motion with Upscaling and Frame generation both off, HD motion
 // blur quality with HD motion blur off.
 bool row_hidden(int id) {
+    if (xbox_desktop_window_option(id)) return true;
     if (id == kHdMotionBlurRes) return !reads_on(g_set[kHdMotionBlur], shown_index(kHdMotionBlur));
     if (id == kDlssPreset) return shown_index(kUpscaler) <= 1;  // (Off, TAA: no preset)
     if (id == kTaaStrength) return shown_index(kUpscaler) != 1;  // (TAA's alone)
@@ -3115,7 +3137,80 @@ int host_options_selftest(const std::string& dir) {
     return failed ? 1 : 0;
 }
 
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+// Export the pinned runtime's menu data at build time. The launcher can edit
+// a profile without loading the renderer or touching any live game state.
+extern "C" __declspec(dllexport) int bbhost_uwp_write_options_catalog(const wchar_t* file) {
+    if (!file || !*file) return 1;
+    std::ofstream out(std::filesystem::path(file), std::ios::binary | std::ios::trunc);
+    if (!out) return 1;
+    out << "bbhost-settings\t1\t" << kOptionsVersion << '\n';
+    std::array<bool, kSettingCount> emitted{};
+    const auto emit = [&](const char* page, int id) {
+        if (emitted[id]) return;
+        emitted[id] = true;
+        const auto& s = g_set[id];
+        const int default_index = id == kSkillIssue ? static_cast<int>(HostConfig{}.skill_issue) : s.index;
+        out << "options\t" << page << '\t' << s.key << '\t' << s.label << '\t'
+            << (s.note ? s.note : "") << '\t' << default_index;
+        for (const auto* value : s.values) out << '\t' << value;
+        out << '\n';
+    };
+    const char* page = "Game";
+    for (const auto& row : g_rows) {
+        if (row.kind == Row::Header) {
+            const std::string_view name(row.text);
+            page = name == "INPUT" ? "Controls" : name == "GRAPHICS" ? "Graphics" :
+                   name == "PC ENHANCEMENTS" ? "Enhancements" : name == "SETTINGS" ? "Menu" : "Game";
+        } else if (row.kind == Row::Option) {
+            emit(page, row.setting);
+            if (row.setting == kFrameCap) {
+                emit(page, kFrameCapCustom);
+                emit(page, kFrameCapCustomFps);
+            }
+            if (row.setting == kCameraHeight) emit(page, kCameraTuning);
+            if (row.setting == kUpscaler) emit(page, kUpscaleQuality);
+            if (row.setting == kCharMotion) emit(page, kMotionVectors);
+        }
+    }
+    for (int id = 0; id < kSettingCount; ++id) {
+        if (id != kDebugMenu && !emitted[id]) return 2;
+    }
+    const char* const mouse[] = {"", "Mouse1", "Mouse2", "Mouse3", "Mouse4", "Mouse5", "WheelUp", "WheelDown"};
+    for (int a = 0; a < kBindCount; ++a) {
+        const auto& bind = host_binding_info(a);
+        std::string value = bind.def_key ? bind.def_key : "";
+        if (bind.def_mouse) {
+            if (!value.empty()) value += ", ";
+            value += mouse[bind.def_mouse];
+        }
+        out << "keys\tKeyboard and mouse\t" << bind.key << '\t' << bind.label << '\t'
+            << bind.help << '\t' << host_binding_in_menus(a) << '\t' << (value.empty() ? "none" : value) << '\n';
+        const int pad = host_pad_input_of(a);
+        if (pad < 0 || a == kBindEffects) continue;
+        out << "pad\tController bindings\t" << bind.key << '\t' << bind.label << '\t' << bind.help << '\t' << pad;
+        for (int p = 0; p < kPadInputs; ++p) {
+            std::string_view name(host_pad_input_name(p));
+            if (name.starts_with("D-pad ")) name.remove_prefix(6);
+            out << '\t' << name;
+        }
+        out << '\n';
+    }
+#if defined(BBHOST_HAVE_SDL3)
+    for (int scan = 1; scan < SDL_SCANCODE_COUNT; ++scan) {
+        const char* name = SDL_GetScancodeName(static_cast<SDL_Scancode>(scan));
+        if (name && *name) out << "keyname\t" << name << '\n';
+    }
+#endif
+    out.close();
+    return out ? 0 : 1;
+}
+#endif
+
 bool host_steam_deck() {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    return false;
+#else
     static const bool deck = [] {
         if (const char* e = std::getenv("BBHOST_STEAM_DECK"); e && e[0]) return e[0] == '1';
         // The firmware's vendor and product: Valve's Jupiter (the LCD Deck) or
@@ -3146,6 +3241,7 @@ bool host_steam_deck() {
         return vendor == "Valve" && (product == "Jupiter" || product == "Galileo");
     }();
     return deck;
+#endif
 }
 
 namespace {

@@ -6,3 +6,17 @@ not vendored = third_party/{dlss,dxc,fidelityfx,imgui,upscaler_bridge} (SDK payl
                UWP backend does not use), .git, docs, tools, tests, assets
 local edits = every change carries a `BBX_UWP` or `BBX_UWP PORT` marker; see
                `tools/fetch_upstream.sh --diff` for the list
+
+merge (2026-12-18) = second parent "bbx-158-source-20261218.zip" (Google Drive), an
+               upstream release-"158" snapshot of this lineage: 44 files changed and 9
+               added relative to the pin above (src/host/xbox_audio.*, guest_gpu_pages.h,
+               owned_guest_memory.h, vulkan_rendering.h, gamma/depth shaders...).
+               Its origin could not be matched to any droogie/bbhost ref (all 1840
+               commits/tags/branches scanned) nor to an indexed GitHub repo; it carries
+               a BBHOST_BLOODBORNE_X_UWP-guarded UWP runtime of its own (pager/
+               disk-backed win_vm, bbhost-uwp-runtime.dll entry points).
+               Merge policy: every conflict resolved in favour of the port's BBX_UWP
+               edits; core/win_vm.{h,cpp} kept entirely as the port's (the fork's
+               pager APIs stay unimplemented and are never called); BBHOST_BLOODBORNE_X_UWP
+               is NOT defined by this build, so the fork's guarded blocks are compiled
+               out. `commit` above remains the three-way base for future merges.

@@ -3,8 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
-// Host audio output over SDL. Returns 0 when no device is available; the
-// caller then paces the mixer by time instead.
+// Host audio output over XAudio2 on Xbox and SDL elsewhere. Returns 0
+// when an output cannot be created, so the caller can pace the mixer.
 int host_audio_open(unsigned freq, unsigned channels, bool is_float, unsigned frames_per_write);
 // Queue one buffer (frames * channels samples). Blocks while more than a few
 // buffers are queued so the guest mixer runs at real-time rate.

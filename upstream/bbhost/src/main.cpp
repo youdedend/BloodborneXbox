@@ -3,6 +3,9 @@
 #include "decomp/decomp.h"
 #include "engine/mouse_camera.h"
 #include "core/config.h"
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#include "core/win_vm.h"
+#endif
 #include "core/config_move.h"
 #include "core/host_clock.h"
 #include "core/portable.h"
@@ -25,6 +28,9 @@
 #include "hle/hle.h"
 #include "hle/modules.h"
 #include "host/gpu.h"
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#include "bbhost_startup_contract.h"
+#endif
 #include "host/options.h"
 #include "host/updater.h"
 #if defined(BBHOST_HAVE_SDL3)
@@ -37,6 +43,9 @@
 #include "host/plugins.h"
 #include "host/sampler.h"
 #include "host/audio.h"
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#include "host/xbox_audio.h"
+#endif
 #include "host/foreign_hooks.h"
 #include "host/frame_stats.h"
 #include "host/perf_meter.h"
@@ -65,6 +74,9 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+#include "uwp_host.h"
+#endif
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <io.h>
@@ -188,7 +200,7 @@ extern "C" int __llvm_profile_write_file(void);
 #endif
 // An instrumented build's profile (BBHOST_PGO=generate), which the profile
 // runtime writes at exit - and the ends below skip the exit handlers.
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(BBHOST_BLOODBORNE_X_UWP)
 // An earlier bbhost.exe stuck for good: a present that never came back out of
 // the graphics driver keeps its process from ending - one thread left in a
 // kernel wait, and the guest's memory, which the driver keeps locked while it
@@ -602,6 +614,10 @@ bool std_handle_is_file_or_pipe(DWORD which) {
     return type == FILE_TYPE_DISK || type == FILE_TYPE_PIPE;
 }
 void log_console(bool on) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    (void)on;
+    return;
+#else
     // stdout goes to the console only when it was started with nowhere of
     // its own. The setup window's "Compile shaders now" child prints its
     // progress to a pipe the window reads (host/shader_compile.h): reopening
@@ -627,6 +643,7 @@ void log_console(bool on) {
         FreeConsole();
         g_log_console = false;
     }
+#endif
 }
 #endif
 
@@ -1118,13 +1135,19 @@ void hle_watch_arm_reads(std::uint64_t lo, std::uint64_t hi) {
 void hle_watch_report() {}
 #endif
 
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+static int bbhost_uwp_main(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
 #if defined(_WIN32)
     hle_kernel_reserve_guest_windows();  // before anything else can take those addresses
     write_watch_install();               // the vectored handler for write-protected texture memory
     win_crash_install();                 // the crash report, behind it
     legacy_cpu_install_handler();        // BMI1/MOVBE left unrewritten, and the int3s of rewritten ones, first in line
+#if !defined(BBHOST_BLOODBORNE_X_UWP)
     SetConsoleCtrlHandler(on_console_ctrl, TRUE);
+#endif
     host_log("bbhost %s (%s, Windows x86-64)", BBHOST_VERSION, BBHOST_GIT_REV);
     log_cpu();
     if (!legacy_cpu_check_floor()) return 4;  // below AVX, SSE4.2 and POPCNT: said, and nothing runs
@@ -1141,7 +1164,9 @@ int main(int argc, char** argv) {
                      static_cast<double>(ms.ullTotalPageFile) / kGiB, static_cast<double>(ms.ullAvailPageFile) / kGiB);
         }
     }
+#if !defined(BBHOST_BLOODBORNE_X_UWP)
     warn_stuck_instances();
+#endif
     // The manifest (res/bbhost.manifest) makes UTF-8 the code page every
     // narrow path is in; a Windows 10 before version 1903 leaves the old one.
     if (const UINT cp = GetACP(); cp != CP_UTF8) {
@@ -1312,7 +1337,9 @@ int main(int argc, char** argv) {
     // Updates (host/updater.h): an older build's update leftover removed, a
     // release build's check begun on a thread of its own (not in a headless
     // run, nor when the setup window has checked).
+#if !defined(BBHOST_BLOODBORNE_X_UWP)
     if (!compile_session) updater::start();
+#endif
     const char* eboot = cfg.eboot.c_str();
     // Text entry defaults to typing in the window (the PC equivalent of the
     // PS4 on-screen keyboard); player.ime = "auto" answers with player.name
@@ -1326,6 +1353,9 @@ int main(int argc, char** argv) {
     // and they seed from bbhost.toml, so a run with no options file behaves
     // exactly as it did.
     host_options_load();
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    config_set_online("thehuntersdream.com", "https", true, true, "https://thehuntersdream.com");
+#endif
     config_set_skip_intro(host_settings().skip_logos);
     // The PC enhancements are read the same way, once: each installs (or its
     // patch applies) while the guest is prepared, so a change waits for the
@@ -1401,7 +1431,9 @@ int main(int argc, char** argv) {
     legacy_cpu_rewrite(&image);
     sampler_start(image.mem.slide, image.mem.slide + image.mem.size);  // BBHOST_SAMPLE
     perf_meter_start(image.mem.slide, image.mem.slide + image.mem.size, image.sha256 == kEboot109Sha256);  // which stage limits
+#if !defined(BBHOST_BLOODBORNE_X_UWP)
     sampler_watchdog_start(image.mem.slide, image.mem.slide + image.mem.size);  // every thread's stack when the flips stop
+#endif
 #if defined(_WIN32)
     win_crash_note_image(image.mem.slide, image.mem.slide + image.mem.size);
 #endif
@@ -1426,11 +1458,26 @@ int main(int argc, char** argv) {
     if (!cfg.headless) {
         windowed = host_window_start(cfg.width, cfg.height, "Bloodborne (bbhost)");
         if (!windowed) {
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+            host_log("Xbox composition startup failed");
+            engine_bind(nullptr);
+            win_crash_note_image(0, 0);
+            unload_elf(&image);
+            return host_gpu_guest_memory_import_failed()
+                       ? BBHOST_RUN_GUEST_MEMORY_IMPORT_FAILED
+                       : BBHOST_RUN_GRAPHICS_START_FAILED;
+#else
             host_log("running headless");
+#endif
         } else {
             host_options_apply();  // the display settings, now that there is one
         }
     }
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+    // A failed composition launch returns to the launcher with this DLL still loaded.
+    // Start monitoring flips only once a presenter actually exists.
+    if (windowed) sampler_watchdog_start(image.mem.slide, image.mem.slide + image.mem.size);
+#endif
     legacy_cpu_verify("before the guest starts");  // no patch or hook wrote into a rewritten site
     host_log("calling _start 0x%llx (CRT runs _init, stack=0x%zx)",
              static_cast<unsigned long long>(image.entry), kGuestMainStack);
@@ -1441,3 +1488,78 @@ int main(int argc, char** argv) {
     unload_elf(&image);
     return 0;
 }
+
+#if defined(BBHOST_BLOODBORNE_X_UWP)
+extern "C" int bbhost_uwp_set_host(const BbUwpHost* host);
+extern "C" __declspec(dllexport) void bbhost_uwp_record_app_commit(uint64_t used, uint64_t limit, uint64_t expected) {
+    win_vm_record_app_commit(used, limit, expected);
+}
+bool hle_fs_configure_profile_mods(const char* const* paths, uint32_t count);
+
+extern "C" __declspec(dllexport) int bbhost_uwp_run_candidate_v2(
+    const char* game_data, const char* eboot, const char* profile_storage,
+    const char* driver_manifest, const char* pipeline_list, const char* shader_cache, const BbUwpHost* host) {
+    if (!game_data || !*game_data || !eboot || !*eboot || !profile_storage || !*profile_storage ||
+        !driver_manifest || !*driver_manifest || !shader_cache || !*shader_cache) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    const int host_result = bbhost_uwp_set_host(host);
+    if (host_result) return host_result;
+
+    // bbhost reads the CRT environment; the Vulkan loader reads the process environment.
+    if (!SetEnvironmentVariableA("VK_DRIVER_FILES", driver_manifest) ||
+        !SetEnvironmentVariableA("VK_LOADER_LAYERS_DISABLE", "~implicit~") ||
+        _putenv_s("BBHOST_CONFIG_DIR", profile_storage) ||
+        _putenv_s("BBHOST_PRECOMPILE", "1") ||
+        _putenv_s("BBHOST_PRECOMPILE_THREADS", "2") ||
+        _putenv_s("BBHOST_PRECOMPILE_BOOT_THREADS", "3") ||
+        _putenv_s("BBHOST_HLSL_THREADS", "1") ||
+        _putenv_s("BBHOST_UWP_SHADER_CACHE", shader_cache) ||
+        _putenv_s("BBHOST_PIPELINE_CACHE", "1") ||
+        _putenv_s("BBHOST_PIPELINE_MANIFEST", "1") ||
+        _putenv_s("BBHOST_PIPELINE_LIST", pipeline_list ? pipeline_list : "")) {
+        return ERROR_INVALID_DATA;
+    }
+    FILE* diagnostic = nullptr;
+    const std::string log_path = std::string(profile_storage) + "/bbhost.log";
+    if (!freopen_s(&diagnostic, log_path.c_str(), "wb", stderr) && diagnostic) {
+        std::setvbuf(diagnostic, nullptr, _IONBF, 0);
+        wchar_t executable[MAX_PATH]{};
+        const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+        if (length && length < MAX_PATH) {
+            const auto package = std::filesystem::path(executable).parent_path().filename();
+            std::fprintf(diagnostic, "[bbhost] installed package %ls\n", package.c_str());
+        }
+    }
+    if (_putenv_s("BBHOST_LOG", "1")) return ERROR_INVALID_DATA;
+    const auto storage = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(profile_storage)));
+    std::ifstream pager_config(storage / "pager.txt");
+    win_vm_configure_pager(storage.c_str(), pager_config.peek() == '0' ? 0 : 2ull << 30);
+    std::string arguments[]{"bbhost", "--no-setup", "--app0", game_data,
+                            "--eboot", eboot, "--data", profile_storage};
+    char* argv[sizeof(arguments) / sizeof(arguments[0]) + 1]{};
+    for (std::size_t i = 0; i < std::size(arguments); ++i) argv[i] = arguments[i].data();
+    XboxAudioStream::warmup();
+    return bbhost_uwp_main(static_cast<int>(std::size(arguments)), argv);
+}
+
+extern "C" __declspec(dllexport) int bbhost_uwp_run_candidate_v3(
+    const char* game_data, const char* eboot, const char* profile_storage,
+    const char* driver_manifest, const char* pipeline_list, const char* shader_cache,
+    const char* const* mod_paths, uint32_t mod_count, const BbUwpHost* host) {
+    if (!game_data || !*game_data || !eboot || !*eboot || !profile_storage || !*profile_storage ||
+        !driver_manifest || !*driver_manifest || !shader_cache || !*shader_cache) return ERROR_INVALID_PARAMETER;
+    try {
+        const char* empty_list = nullptr;
+        if (!mod_count) mod_paths = &empty_list;
+        if (!hle_fs_configure_profile_mods(mod_paths, mod_count)) return ERROR_INVALID_PARAMETER;
+        const int result = bbhost_uwp_run_candidate_v2(game_data, eboot, profile_storage, driver_manifest,
+                                                       pipeline_list, shader_cache, host);
+        hle_fs_configure_profile_mods(nullptr, 0);
+        return result;
+    } catch (...) {
+        hle_fs_configure_profile_mods(nullptr, 0);
+        return ERROR_GEN_FAILURE;
+    }
+}
+#endif
